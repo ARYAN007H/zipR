@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -126,7 +126,6 @@ impl ZiprRegistry {
         let dirs_created = AtomicU64::new(0);
         let bytes_written = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
-        let created_dirs: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
 
         self.extract_layer_parallel(
             root.as_ref(),
@@ -134,7 +133,6 @@ impl ZiprRegistry {
             options,
             0,
             max_depth,
-            &created_dirs,
             &files_extracted,
             &dirs_created,
             &bytes_written,
@@ -159,7 +157,6 @@ impl ZiprRegistry {
         options: &ExtractOptions,
         depth: usize,
         max_depth: usize,
-        created_dirs: &Mutex<HashSet<PathBuf>>,
         files_extracted: &AtomicU64,
         dirs_created: &AtomicU64,
         bytes_written: &AtomicU64,
@@ -168,7 +165,7 @@ impl ZiprRegistry {
     ) -> Result<()> {
         let entries = container.entries();
 
-        // Pre-create unique parent directories ONCE for this layer to minimize syscalls.
+        // Pre-create unique parent directories locally (zero cross-thread mutex contention).
         let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
         let mut work_items: Vec<(usize, PathBuf)> = Vec::with_capacity(entries.len());
 
@@ -187,15 +184,26 @@ impl ZiprRegistry {
             }
         }
 
-        {
-            let mut created = created_dirs.lock().expect("dir cache lock");
-            for d in unique_dirs {
-                if !created.contains(&d) {
+        if !unique_dirs.is_empty() {
+            let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
+            dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+            let mut created_local: HashSet<PathBuf> = HashSet::new();
+            let mut count = 0u64;
+            for d in dirs_vec {
+                if !created_local.contains(&d) {
                     fs::create_dir_all(&d)?;
-                    created.insert(d);
-                    dirs_created.fetch_add(1, Ordering::Relaxed);
+                    let mut cur = d.as_path();
+                    while cur != layer_dest {
+                        created_local.insert(cur.to_path_buf());
+                        match cur.parent() {
+                            Some(p) => cur = p,
+                            None => break,
+                        }
+                    }
+                    count += 1;
                 }
             }
+            dirs_created.fetch_add(count, Ordering::Relaxed);
         }
 
         let total_files = work_items.len() as u64;
@@ -230,32 +238,37 @@ impl ZiprRegistry {
                 }
             }
 
-            if depth < max_depth
-                && is_extractable_nested_archive(&entry.name, &data).is_some()
-                && let Ok(nested) = self.open_source(
-                    ArchiveSource::from_bytes(entry.name.clone(), data.clone()),
-                    options.password.as_deref(),
-                )
-            {
-                let nested_dir_name = strip_nested_ext(&entry.name);
-                let nested_dest = target
-                    .parent()
-                    .unwrap_or(layer_dest)
-                    .join(nested_dir_name);
-                fs::create_dir_all(&nested_dest)?;
-                return self.extract_layer_parallel(
-                    nested.as_ref(),
-                    &nested_dest,
-                    options,
-                    depth + 1,
-                    max_depth,
-                    created_dirs,
-                    files_extracted,
-                    dirs_created,
-                    bytes_written,
-                    skipped,
-                    progress,
-                );
+            if depth < max_depth && is_extractable_nested_archive(&entry.name, &data).is_some() {
+                let nested_src = ArchiveSource::from_bytes(entry.name.clone(), data);
+                if let Ok(nested) = self.open_source(nested_src.clone(), options.password.as_deref()) {
+                    let nested_dir_name = strip_nested_ext(&entry.name);
+                    let nested_dest = target
+                        .parent()
+                        .unwrap_or(layer_dest)
+                        .join(nested_dir_name);
+                    fs::create_dir_all(&nested_dest)?;
+                    return self.extract_layer_parallel(
+                        nested.as_ref(),
+                        &nested_dest,
+                        options,
+                        depth + 1,
+                        max_depth,
+                        files_extracted,
+                        dirs_created,
+                        bytes_written,
+                        skipped,
+                        progress,
+                    );
+                }
+                if options.conflict == ConflictPolicy::Skip && target.exists() {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let bytes = nested_src.as_bytes();
+                write_fast_file(target, bytes)?;
+                bytes_written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                files_extracted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
 
             if options.conflict == ConflictPolicy::Skip && target.exists() {
@@ -264,7 +277,8 @@ impl ZiprRegistry {
             }
 
             write_fast_file(target, &data)?;
-            let done_b = bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+            let done_b =
+                bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
             let done_f = files_extracted.fetch_add(1, Ordering::Relaxed) + 1;
 
             if depth == 0
