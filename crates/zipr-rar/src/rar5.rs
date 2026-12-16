@@ -797,8 +797,7 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> R
         let mut avail = dist;
         while remaining > 0 {
             let take = remaining.min(avail);
-            let cur_start = out.len() - dist;
-            out.extend_from_within(cur_start..cur_start + take);
+            out.extend_from_within(start..start + take);
             remaining -= take;
             avail += take;
         }
@@ -888,5 +887,19 @@ mod tests {
 
         let decoded = decode_rar5_lzss(&full, 3, 1 << 17).unwrap();
         assert_eq!(decoded, b"ABA");
+    }
+
+    #[test]
+    fn copy_match_overlapping_geometric_doubling() {
+        let mut out: Vec<u8> = (0..254u8).collect();
+        let dist = 113;
+        let len = 340;
+        let mut expected = out.clone();
+        for _ in 0..len {
+            let b = expected[expected.len() - dist];
+            expected.push(b);
+        }
+        copy_match(&mut out, dist, len, 1 << 20).unwrap();
+        assert_eq!(out, expected);
     }
 }
