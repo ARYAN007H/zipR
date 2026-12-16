@@ -169,7 +169,7 @@ impl ZiprRegistry {
         start: Instant,
     ) -> Result<Option<ExtractSummary>> {
         let reader = BufReader::with_capacity(
-            128 * 1024,
+            256 * 1024,
             flate2::read::MultiGzDecoder::new(Cursor::new(source.as_bytes())),
         );
         let mut tar = tar::Archive::new(reader);
@@ -199,7 +199,9 @@ impl ZiprRegistry {
         let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
         let aborted = AtomicBool::new(false);
 
-        let (tx, rx) = flume::bounded::<TarWriteItem>(64);
+        const POOL_CAP: usize = 64;
+        let (tx, rx) = flume::bounded::<TarWriteItem>(POOL_CAP);
+        let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(POOL_CAP);
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -209,13 +211,14 @@ impl ZiprRegistry {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let rx_w = rx.clone();
+                let pool_tx_w = pool_tx.clone();
                 let files_ref = &files_extracted;
                 let bytes_ref = &bytes_written;
                 let err_ref = &first_err;
                 let abort_ref = &aborted;
                 let preserve_perms = options.preserve_permissions;
                 s.spawn(move || {
-                    while let Ok(item) = rx_w.recv() {
+                    while let Ok(mut item) = rx_w.recv() {
                         if abort_ref.load(Ordering::Relaxed) {
                             continue;
                         }
@@ -235,9 +238,8 @@ impl ZiprRegistry {
                                     );
                                 }
                             }
-                            let done_b =
-                                bytes_ref.fetch_add(item.data.len() as u64, Ordering::Relaxed)
-                                    + item.data.len() as u64;
+                            let n = item.data.len() as u64;
+                            let done_b = bytes_ref.fetch_add(n, Ordering::Relaxed) + n;
                             let done_f = files_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             if let Some(p_tx) = progress
                                 && done_f.is_multiple_of(128)
@@ -252,6 +254,10 @@ impl ZiprRegistry {
                             }
                             Ok(())
                         })();
+                        if item.data.capacity() <= 4 * 1024 * 1024 {
+                            item.data.clear();
+                            let _ = pool_tx_w.try_send(item.data);
+                        }
                         if let Err(e) = res {
                             abort_ref.store(true, Ordering::Relaxed);
                             if let Ok(mut g) = err_ref.lock()
@@ -263,6 +269,7 @@ impl ZiprRegistry {
                     }
                 });
             }
+            drop(pool_tx);
 
             let prod_res: Result<()> = (|| {
                 for item_res in iter {
@@ -331,10 +338,18 @@ impl ZiprRegistry {
                         target_base
                     };
 
-                    let hint = entry.size().min(16 * 1024 * 1024) as usize;
+                    let raw_size = entry.size();
                     let mode = entry.header().mode().ok();
-                    let mut buf = Vec::with_capacity(hint);
-                    entry.read_to_end(&mut buf)?;
+                    let mut buf = pool_rx.try_recv().unwrap_or_default();
+                    buf.clear();
+                    if raw_size <= 16 * 1024 * 1024 {
+                        let len = raw_size as usize;
+                        buf.resize(len, 0);
+                        entry.read_exact(&mut buf)?;
+                    } else {
+                        buf.reserve(64 * 1024);
+                        entry.read_to_end(&mut buf)?;
+                    }
 
                     if max_depth > 0
                         && looks_like_archive_ext(&vfs_path)
