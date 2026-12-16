@@ -1,0 +1,648 @@
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+
+use sevenz_rust2::{Archive as SevenZArchive, BlockDecoder, Password as SevenZPassword};
+use tar::Archive as TarArchive;
+use zip::{CompressionMethod, ZipArchive};
+use zipr_codecs::{
+    decompress_bytes, decompress_gzip, decompress_raw_deflate, decode_unix_compress_z,
+};
+use zipr_core::{
+    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, SolidBlockCache, VfsEntry,
+    ZiprError, read_to_end_capped,
+};
+
+#[derive(Debug, Clone, Copy)]
+enum FastZipMethod {
+    Store,
+    Deflate,
+    Zstd,
+    Bzip2,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ZipEntryMeta {
+    data_start: usize,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    method: FastZipMethod,
+    encrypted: bool,
+}
+
+/// High-throughput ZIP container:
+/// Parses central directory & local file `data_start` offsets ONCE on open(),
+/// enabling lock-free O(1) slice decompression across Rayon threads via SIMD `zlib-rs`.
+pub struct ZipContainer {
+    source: ArchiveSource,
+    entries: Vec<VfsEntry>,
+    metas: Vec<ZipEntryMeta>,
+}
+
+impl ZipContainer {
+    pub fn open(source: ArchiveSource) -> Result<Self> {
+        let bytes = source.as_bytes();
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| ZiprError::CorruptHeader(format!("ZIP header error: {e}")))?;
+        let count = archive.len();
+        let mut entries = Vec::with_capacity(count);
+        let mut metas = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let file = archive
+                .by_index_raw(i)
+                .map_err(|e| ZiprError::CorruptHeader(format!("ZIP entry #{i}: {e}")))?;
+            let is_dir = file.is_dir();
+            let raw_name = file
+                .name()
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| format!("entry_{i}"));
+            let mut entry = VfsEntry::from_raw_path(i as u64, &raw_name, is_dir);
+            entry.size = if is_dir { 0 } else { file.size() };
+            entry.packed_size = file.compressed_size();
+            entry.crc32 = Some(file.crc32());
+            entry.permissions = file.unix_mode();
+            entry.encrypted = file.encrypted();
+            entry.codec = match file.compression() {
+                CompressionMethod::Stored => CodecId::Store,
+                CompressionMethod::Deflated => CodecId::Deflate,
+                CompressionMethod::Deflate64 => CodecId::Deflate64,
+                CompressionMethod::Bzip2 => CodecId::Bzip2,
+                CompressionMethod::Zstd => CodecId::Zstd,
+                CompressionMethod::Lzma => CodecId::Lzma,
+                _ => CodecId::Unknown,
+            };
+            let data_start_opt = file.data_start();
+            let data_start = data_start_opt.unwrap_or(0) as usize;
+            entry.data_offset = data_start as u64;
+            entry.data_len = file.compressed_size();
+
+            let fast_method = if data_start_opt.is_some() {
+                match file.compression() {
+                    CompressionMethod::Stored => FastZipMethod::Store,
+                    CompressionMethod::Deflated => FastZipMethod::Deflate,
+                    CompressionMethod::Zstd => FastZipMethod::Zstd,
+                    CompressionMethod::Bzip2 => FastZipMethod::Bzip2,
+                    _ => FastZipMethod::Fallback,
+                }
+            } else {
+                FastZipMethod::Fallback
+            };
+
+            metas.push(ZipEntryMeta {
+                data_start,
+                compressed_size: file.compressed_size() as usize,
+                uncompressed_size: entry.size as usize,
+                method: fast_method,
+                encrypted: file.encrypted(),
+            });
+            entries.push(entry);
+        }
+
+        Ok(Self {
+            source,
+            entries,
+            metas,
+        })
+    }
+}
+
+impl ArchiveContainer for ZipContainer {
+    fn format(&self) -> FormatId {
+        FormatId::Zip
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    #[inline]
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let idx = entry_id as usize;
+        let meta = self
+            .metas
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if self.entries[idx].is_dir {
+            return Ok(Vec::new());
+        }
+
+        let bytes = self.source.as_bytes();
+        // Fast O(1) lock-free path for unencrypted standard ZIP methods
+        if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
+            let end = meta.data_start.saturating_add(meta.compressed_size);
+            if end > bytes.len() {
+                return Err(ZiprError::CorruptHeader("ZIP entry compressed slice out of bounds".into()));
+            }
+            let raw = &bytes[meta.data_start..end];
+            let mut decoded = match meta.method {
+                FastZipMethod::Store => {
+                    let take = max_bytes.unwrap_or(raw.len()).min(raw.len());
+                    return Ok(raw[..take].to_vec());
+                }
+                FastZipMethod::Deflate => decompress_raw_deflate(raw, Some(meta.uncompressed_size))?,
+                FastZipMethod::Zstd => {
+                    decompress_bytes(CodecId::Zstd, raw, Some(meta.uncompressed_size))?
+                }
+                FastZipMethod::Bzip2 => {
+                    decompress_bytes(CodecId::Bzip2, raw, Some(meta.uncompressed_size))?
+                }
+                FastZipMethod::Fallback => unreachable!(),
+            };
+            if let Some(limit) = max_bytes {
+                decoded.truncate(limit);
+            }
+            return Ok(decoded);
+        }
+
+        // Encrypted or fallback path via `zip` crate
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| ZiprError::CorruptHeader(format!("ZIP open error: {e}")))?;
+        let mut file = if meta.encrypted {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            archive
+                .by_index_decrypt(idx, pw.as_bytes())
+                .map_err(|_| ZiprError::InvalidPassword)?
+        } else {
+            archive
+                .by_index(idx)
+                .map_err(|e| ZiprError::Codec {
+                    codec: "ZIP".into(),
+                    message: e.to_string(),
+                })?
+        };
+        Ok(read_to_end_capped(&mut file, max_bytes)?)
+    }
+}
+
+/// 7-Zip (.7z) container backed by `sevenz-rust2` + LRU `SolidBlockCache` for instant random preview.
+pub struct SevenZContainer {
+    source: ArchiveSource,
+    entries: Vec<VfsEntry>,
+    entry_block_index: Vec<Option<usize>>,
+    entry_names: Vec<String>,
+    solid_cache: SolidBlockCache,
+    archive_key: u64,
+}
+
+impl SevenZContainer {
+    pub fn open(source: ArchiveSource, password: Option<&str>) -> Result<Self> {
+        let bytes = source.as_bytes();
+        let pw = password
+            .map(SevenZPassword::from)
+            .unwrap_or_else(SevenZPassword::empty);
+        let mut cursor = Cursor::new(bytes);
+        let archive = SevenZArchive::read(&mut cursor, &pw)
+            .map_err(|e| ZiprError::CorruptHeader(format!("7z header error: {e}")))?;
+
+        let mut entries = Vec::with_capacity(archive.files.len());
+        let mut entry_block_index = Vec::with_capacity(archive.files.len());
+        let mut entry_names = Vec::with_capacity(archive.files.len());
+
+        // Map file_index -> solid block_index via archive.stream_map
+        let mut file_to_block = vec![None; archive.files.len()];
+        for (block_idx, folder) in archive.blocks.iter().enumerate() {
+            let _ = folder;
+            for (fi, mapped) in file_to_block.iter_mut().enumerate() {
+                if archive.stream_map.file_block_index.get(fi).copied().flatten() == Some(block_idx)
+                {
+                    *mapped = Some(block_idx);
+                }
+            }
+        }
+
+        for (i, f) in archive.files.iter().enumerate() {
+            let mut e = VfsEntry::from_raw_path(i as u64, &f.name, f.is_directory);
+            e.size = if f.is_directory { 0 } else { f.size };
+            e.packed_size = f.compressed_size;
+            e.crc32 = if f.has_crc { Some(f.crc as u32) } else { None };
+            e.codec = CodecId::Lzma2;
+            e.solid_group = file_to_block[i].map(|b| b as u32);
+            entries.push(e);
+            entry_block_index.push(file_to_block[i]);
+            entry_names.push(f.name.clone());
+        }
+
+        let key = crc32fast::hash(bytes.get(..1024).unwrap_or(bytes)) as u64;
+        Ok(Self {
+            source,
+            entries,
+            entry_block_index,
+            entry_names,
+            solid_cache: SolidBlockCache::new(32, 128 * 1024 * 1024),
+            archive_key: key,
+        })
+    }
+
+    fn decode_block_entries(
+        &self,
+        block_idx: usize,
+        password: Option<&str>,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let bytes = self.source.as_bytes();
+        let pw = password
+            .map(SevenZPassword::from)
+            .unwrap_or_else(SevenZPassword::empty);
+        let mut cursor = Cursor::new(bytes);
+        let archive = SevenZArchive::read(&mut cursor, &pw)
+            .map_err(|e| ZiprError::CorruptHeader(format!("7z reopen error: {e}")))?;
+        let mut cursor2 = Cursor::new(bytes);
+        let dec = BlockDecoder::new(1, block_idx, &archive, &pw, &mut cursor2);
+        let out: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+        dec.for_each_entries(&mut |entry, reader| {
+            let mut buf = Vec::with_capacity(entry.size as usize);
+            reader.read_to_end(&mut buf)?;
+            if !entry.is_directory
+                && let Ok(mut guard) = out.lock()
+            {
+                guard.push((entry.name.clone(), buf));
+            }
+            Ok(true)
+        })
+        .map_err(|e| ZiprError::Codec {
+            codec: "7z".into(),
+            message: e.to_string(),
+        })?;
+        Ok(out.into_inner().unwrap_or_default())
+    }
+}
+
+impl ArchiveContainer for SevenZContainer {
+    fn format(&self) -> FormatId {
+        FormatId::SevenZ
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let idx = entry_id as usize;
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if entry.is_dir {
+            return Ok(Vec::new());
+        }
+        let target_name = &self.entry_names[idx];
+
+        if let Some(block_idx) = self.entry_block_index[idx] {
+            if let Some(cached) = self.solid_cache.get(self.archive_key, idx as u32) {
+                let mut v = cached.as_ref().clone();
+                if let Some(limit) = max_bytes {
+                    v.truncate(limit);
+                }
+                return Ok(v);
+            }
+            let decoded_block = self.decode_block_entries(block_idx, password)?;
+            let mut found = None;
+            for (name, data) in decoded_block {
+                if name == *target_name {
+                    found = Some(data.clone());
+                }
+                if let Some(match_id) = self.entry_names.iter().position(|n| n == &name) {
+                    self.solid_cache
+                        .insert(self.archive_key, match_id as u32, Arc::new(data));
+                }
+            }
+            if let Some(mut v) = found {
+                if let Some(limit) = max_bytes {
+                    v.truncate(limit);
+                }
+                return Ok(v);
+            }
+        }
+
+        // Fallback full-archive scan
+        let bytes = self.source.as_bytes();
+        let pw = password
+            .map(SevenZPassword::from)
+            .unwrap_or_else(SevenZPassword::empty);
+        let mut out = None;
+        sevenz_rust2::decompress_with_extract_fn_and_password(
+            Cursor::new(bytes),
+            ".",
+            pw,
+            |e, reader, _| {
+                if e.name == *target_name {
+                    let data = read_to_end_capped(reader, max_bytes)?;
+                    out = Some(data);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )
+        .map_err(|e| ZiprError::Codec {
+            codec: "7z".into(),
+            message: e.to_string(),
+        })?;
+        out.ok_or_else(|| ZiprError::EntryNotFound(target_name.clone()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TarSpan {
+    offset: usize,
+    size: usize,
+}
+
+/// POSIX/GNU TAR container with O(1) slice extraction.
+pub struct TarContainer {
+    source: ArchiveSource,
+    entries: Vec<VfsEntry>,
+    spans: Vec<TarSpan>,
+}
+
+impl TarContainer {
+    pub fn open(source: ArchiveSource) -> Result<Self> {
+        let bytes = source.as_bytes();
+        let mut tar = TarArchive::new(Cursor::new(bytes));
+        let mut entries = Vec::new();
+        let mut spans = Vec::new();
+
+        let iter = tar
+            .entries()
+            .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+        for (i, item) in iter.enumerate() {
+            let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+            let path = entry
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!("entry_{i}"));
+            let is_dir = entry.header().entry_type().is_dir();
+            let size = if is_dir { 0 } else { entry.size() };
+            let offset = entry.raw_file_position() as usize;
+
+            let mut vfs = VfsEntry::from_raw_path(i as u64, &path, is_dir);
+            vfs.size = size;
+            vfs.packed_size = size;
+            vfs.codec = CodecId::Store;
+            vfs.modified_unix = entry.header().mtime().ok().map(|m| m as i64);
+            vfs.permissions = entry.header().mode().ok();
+            vfs.is_symlink = entry.header().entry_type().is_symlink();
+            if let Ok(Some(link)) = entry.link_name() {
+                vfs.symlink_target = Some(link.to_string_lossy().into_owned());
+            }
+            vfs.data_offset = offset as u64;
+            vfs.data_len = size;
+
+            entries.push(vfs);
+            spans.push(TarSpan {
+                offset,
+                size: size as usize,
+            });
+        }
+
+        Ok(Self {
+            source,
+            entries,
+            spans,
+        })
+    }
+}
+
+impl ArchiveContainer for TarContainer {
+    fn format(&self) -> FormatId {
+        FormatId::Tar
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let idx = entry_id as usize;
+        let span = self
+            .spans
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if self.entries[idx].is_dir {
+            return Ok(Vec::new());
+        }
+        let bytes = self.source.as_bytes();
+        let end = span.offset.saturating_add(span.size).min(bytes.len());
+        if span.offset > bytes.len() {
+            return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
+        }
+        let take = max_bytes.unwrap_or(end - span.offset).min(end - span.offset);
+        Ok(bytes[span.offset..span.offset + take].to_vec())
+    }
+}
+
+/// Single-stream decompression container (XZ, LZMA, GZIP, BZip2, Zstd, Brotli, LZ4, .Z, Base64, Split).
+pub struct SingleStreamContainer {
+    format: FormatId,
+    source: ArchiveSource,
+    inner_name: String,
+    entries: Vec<VfsEntry>,
+    decoded: Mutex<Option<Arc<Vec<u8>>>>,
+}
+
+impl SingleStreamContainer {
+    pub fn open(format: FormatId, source: ArchiveSource) -> Result<Self> {
+        let name = source.name().to_string();
+        let inner_name = strip_stream_ext(&name);
+        let packed_size = source.len() as u64;
+        let codec = match format {
+            FormatId::Xz => CodecId::Lzma2,
+            FormatId::Lzma => CodecId::Lzma,
+            FormatId::Gzip => CodecId::Deflate,
+            FormatId::Bzip2 => CodecId::Bzip2,
+            FormatId::Zstd => CodecId::Zstd,
+            FormatId::Brotli => CodecId::Brotli,
+            FormatId::Lz4 => CodecId::Lz4,
+            FormatId::CompressZ => CodecId::Lzw,
+            _ => CodecId::Store,
+        };
+
+        // Pre-decompress once if small/medium or on demand
+        let mut entry = VfsEntry::from_raw_path(0, &inner_name, false);
+        entry.packed_size = packed_size;
+        entry.codec = codec;
+        entry.size = packed_size;
+
+        let container = Self {
+            format,
+            source,
+            inner_name,
+            entries: vec![entry],
+            decoded: Mutex::new(None),
+        };
+        // Eagerly decode size for streams <= 64 MiB so UI & VFS display true uncompressed size
+        if packed_size <= 64 * 1024 * 1024
+            && let Ok(bytes) = container.decode_all()
+            && let Some(first) = container.entries.first().cloned()
+        {
+            let mut updated = first;
+            updated.size = bytes.len() as u64;
+            return Ok(Self {
+                format: container.format,
+                source: container.source,
+                inner_name: container.inner_name,
+                entries: vec![updated],
+                decoded: Mutex::new(Some(bytes)),
+            });
+        }
+
+        Ok(container)
+    }
+
+    fn decode_all(&self) -> Result<Arc<Vec<u8>>> {
+        if let Ok(guard) = self.decoded.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
+        let raw = self.source.as_bytes();
+        let data = match self.format {
+            FormatId::Gzip => decompress_gzip(raw)?,
+            FormatId::Xz => decompress_bytes(CodecId::Lzma2, raw, None)?,
+            FormatId::Lzma => decompress_bytes(CodecId::Lzma, raw, None)?,
+            FormatId::Bzip2 => decompress_bytes(CodecId::Bzip2, raw, None)?,
+            FormatId::Zstd => decompress_bytes(CodecId::Zstd, raw, None)?,
+            FormatId::Brotli => decompress_bytes(CodecId::Brotli, raw, None)?,
+            FormatId::Lz4 => decompress_bytes(CodecId::Lz4, raw, None)?,
+            FormatId::CompressZ => decode_unix_compress_z(raw)?,
+            FormatId::Base64 => decode_pem_or_base64(raw)?,
+            FormatId::Split => raw.to_vec(),
+            other => {
+                return Err(ZiprError::UnsupportedFormat(other.descriptor().name.into()));
+            }
+        };
+        let arc = Arc::new(data);
+        if let Ok(mut guard) = self.decoded.lock() {
+            *guard = Some(arc.clone());
+        }
+        Ok(arc)
+    }
+}
+
+impl ArchiveContainer for SingleStreamContainer {
+    fn format(&self) -> FormatId {
+        self.format
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        if entry_id != 0 {
+            return Err(ZiprError::EntryNotFound(entry_id.to_string()));
+        }
+        let decoded = self.decode_all()?;
+        let take = max_bytes.unwrap_or(decoded.len()).min(decoded.len());
+        Ok(decoded[..take].to_vec())
+    }
+}
+
+fn strip_stream_ext(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for (suffix, repl) in [
+        (".tar.gz", ".tar"),
+        (".tgz", ".tar"),
+        (".tar.xz", ".tar"),
+        (".txz", ".tar"),
+        (".tar.zst", ".tar"),
+        (".tzst", ".tar"),
+        (".tar.bz2", ".tar"),
+        (".tbz2", ".tar"),
+        (".tbz", ".tar"),
+        (".gz", ""),
+        (".xz", ""),
+        (".lzma", ""),
+        (".bz2", ""),
+        (".zst", ""),
+        (".br", ""),
+        (".lz4", ""),
+        (".z", ""),
+        (".001", ""),
+    ] {
+        if lower.ends_with(suffix) {
+            let base = &name[..name.len() - suffix.len()];
+            return if repl.is_empty() {
+                if base.is_empty() {
+                    "stream.bin".into()
+                } else {
+                    base.to_string()
+                }
+            } else {
+                format!("{base}{repl}")
+            };
+        }
+    }
+    format!("{name}.out")
+}
+
+fn decode_pem_or_base64(raw: &[u8]) -> Result<Vec<u8>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut b64 = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("-----BEGIN ") || trimmed.starts_with("-----END ") || trimmed.is_empty() {
+            continue;
+        }
+        b64.push_str(trimmed);
+    }
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rev = [255u8; 256];
+    for (i, &c) in TABLE.iter().enumerate() {
+        rev[c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in b64.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let v = rev[b as usize];
+        if v == 255 {
+            continue;
+        }
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,21 @@
+[package]
+name = "zipr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core VFS abstractions, parallel execution primitives, solid-block caching, path security, and instant preview classifier for zipR"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+rayon.workspace = true
+memmap2.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
+lru.workspace = true
+walkdir.workspace = true
+flume.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,324 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use zipr_codecs::run_live_benchmark;
+use zipr_core::{
+    ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, PreviewKind, classify_preview,
+    human_size,
+};
+use zipr_format::ZiprPackOptions;
+use zipr_formats::{PackFormat, ZiprRegistry, pack_directory};
+
+#[derive(Parser)]
+#[command(
+    name = "zipr",
+    version,
+    about = "zipR — Ultra-fast parallel Rust archive manager (full 7-Zip parity + clean-room RAR4/RAR5 + .zipr)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OutFormat {
+    Zipr,
+    Zip,
+    #[value(name = "7z")]
+    SevenZ,
+    Tar,
+    #[value(name = "tar.zst")]
+    TarZst,
+    #[value(name = "tar.gz")]
+    TarGz,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List entries inside any supported archive or disk image
+    List {
+        archive: PathBuf,
+        #[arg(short, long)]
+        password: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract entries in parallel using Rayon & SIMD codecs
+    Extract {
+        archive: PathBuf,
+        #[arg(short = 'o', long = "out", default_value = ".")]
+        dest: PathBuf,
+        #[arg(short, long)]
+        password: Option<String>,
+        #[arg(short, long, help = "Recursively unpack nested archives in-memory")]
+        recursive: bool,
+        #[arg(long, default_value_t = 8)]
+        max_depth: usize,
+        #[arg(long, help = "Skip CRC32/BLAKE3 verification for maximum raw throughput")]
+        no_verify: bool,
+    },
+    /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, or .tar.gz
+    Pack {
+        source: PathBuf,
+        dest: PathBuf,
+        #[arg(short, long, value_enum, default_value = "zipr")]
+        format: OutFormat,
+        #[arg(short, long)]
+        password: Option<String>,
+        #[arg(short, long, default_value_t = 3)]
+        level: u32,
+        #[arg(long)]
+        no_dedup: bool,
+    },
+    /// Instant preview of an entry (syntax language / hex / executable summary)
+    Preview {
+        archive: PathBuf,
+        entry: String,
+        #[arg(short, long)]
+        password: Option<String>,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+    },
+    /// Verify archive integrity checksums across all entries in parallel
+    Verify {
+        archive: PathBuf,
+        #[arg(short, long)]
+        password: Option<String>,
+    },
+    /// Run live multi-codec compression/decompression throughput benchmark
+    Bench {
+        #[arg(long, default_value_t = 8)]
+        mb: usize,
+    },
+    /// Display all supported archive, installer, and filesystem formats
+    Formats {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let registry = ZiprRegistry::default();
+
+    match cli.command {
+        Commands::List {
+            archive,
+            password,
+            json,
+        } => {
+            let container = registry.open_path(&archive, password.as_deref())?;
+            if json {
+                let stats = container.stats();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "stats": stats,
+                        "entries": container.entries(),
+                    }))?
+                );
+            } else {
+                let stats = container.stats();
+                println!(
+                    "{} ({}) — {} entries ({} files, {} dirs), {} -> {}",
+                    container.source_name(),
+                    stats.format.descriptor().name,
+                    stats.entry_count,
+                    stats.file_count,
+                    stats.dir_count,
+                    human_size(stats.total_packed),
+                    human_size(stats.total_uncompressed),
+                );
+                println!("{:<10} {:<10} {:<10} PATH", "SIZE", "PACKED", "CODEC");
+                for e in container.entries() {
+                    let kind = if e.is_dir { "<DIR>" } else { "" };
+                    println!(
+                        "{:<10} {:<10} {:<10} {}{}",
+                        if e.is_dir {
+                            "-".into()
+                        } else {
+                            human_size(e.size)
+                        },
+                        if e.is_dir {
+                            kind.into()
+                        } else {
+                            human_size(e.packed_size)
+                        },
+                        e.codec.label(),
+                        e.path,
+                        if e.encrypted { " [ENC]" } else { "" }
+                    );
+                }
+            }
+        }
+        Commands::Extract {
+            archive,
+            dest,
+            password,
+            recursive,
+            max_depth,
+            no_verify,
+        } => {
+            let mut opts = ExtractOptions::new(&dest);
+            opts.password = password;
+            opts.conflict = ConflictPolicy::Overwrite;
+            opts.verify_checksums = !no_verify;
+
+            let summary = if recursive {
+                let src = ArchiveSource::open_file(&archive)?;
+                registry.extract_recursive(src, &opts, max_depth, None)?
+            } else {
+                let container = registry.open_path(&archive, opts.password.as_deref())?;
+                container.extract_to(&opts, None)?
+            };
+
+            println!(
+                "Extracted {} files ({} dirs, {}) in {} ms",
+                summary.files_extracted,
+                summary.dirs_created,
+                human_size(summary.bytes_written),
+                summary.elapsed_ms
+            );
+        }
+        Commands::Pack {
+            source,
+            dest,
+            format,
+            password,
+            level,
+            no_dedup,
+        } => {
+            let fmt = match format {
+                OutFormat::Zipr => PackFormat::Zipr(ZiprPackOptions {
+                    codec: CodecId::Zstd,
+                    level,
+                    deduplicate: !no_dedup,
+                    password,
+                    ..Default::default()
+                }),
+                OutFormat::Zip => PackFormat::Zip,
+                OutFormat::SevenZ => PackFormat::SevenZ,
+                OutFormat::Tar => PackFormat::Tar,
+                OutFormat::TarZst => PackFormat::TarZstd,
+                OutFormat::TarGz => PackFormat::TarGz,
+            };
+            let summary = pack_directory(&source, &dest, fmt)?;
+            println!(
+                "Packed {} files ({} -> {}) in {} ms",
+                summary.files,
+                human_size(summary.raw_bytes),
+                human_size(summary.packed_bytes),
+                summary.elapsed_ms
+            );
+        }
+        Commands::Preview {
+            archive,
+            entry,
+            password,
+            max_bytes,
+        } => {
+            let container = registry.open_path(&archive, password.as_deref())?;
+            let found = container
+                .entries()
+                .iter()
+                .find(|e| e.path == entry || e.name == entry)
+                .ok_or_else(|| anyhow::anyhow!("Entry '{entry}' not found"))?;
+            let data = container.read_entry_bytes(found.id, password.as_deref(), Some(max_bytes))?;
+            match classify_preview(&found.name, found.size, &data, max_bytes) {
+                PreviewKind::Code {
+                    language,
+                    text,
+                    line_count,
+                    ..
+                } => {
+                    println!("[Code: {language} | {line_count} lines]");
+                    println!("{text}");
+                }
+                PreviewKind::Markdown { raw, .. } => {
+                    println!("[Markdown Preview]");
+                    println!("{raw}");
+                }
+                PreviewKind::Image { mime, bytes } => {
+                    println!("[Image: {mime} | {} bytes]", bytes.len());
+                }
+                PreviewKind::HexDump {
+                    total_size,
+                    slice,
+                    executable,
+                } => {
+                    println!("[Binary/Hex | {total_size} bytes]");
+                    if let Some(exe) = executable {
+                        println!(
+                            "Executable: {} {} {}-bit {} sections={:?}",
+                            exe.kind, exe.arch, exe.bits, exe.endianness, exe.section_count
+                        );
+                    }
+                    for line in zipr_core::format_hex_lines(&slice[..slice.len().min(256)], 0) {
+                        println!("{line}");
+                    }
+                }
+                PreviewKind::NestedArchiveHint { extension, bytes } => {
+                    println!(
+                        "[Nested Archive .{extension} | {} buffered bytes]",
+                        bytes.len()
+                    );
+                }
+                PreviewKind::Encrypted => println!("[Encrypted entry — provide --password]"),
+                PreviewKind::Directory { path } => println!("[Directory: {path}]"),
+            }
+        }
+        Commands::Verify { archive, password } => {
+            let t0 = Instant::now();
+            let container = registry.open_path(&archive, password.as_deref())?;
+            let tmp = tempfile::tempdir()?;
+            let mut opts = ExtractOptions::new(tmp.path());
+            opts.password = password;
+            opts.verify_checksums = true;
+            let summary = container.extract_to(&opts, None)?;
+            println!(
+                "Verified {} files ({}) with 0 checksum errors in {} ms",
+                summary.files_extracted,
+                human_size(summary.bytes_written),
+                t0.elapsed().as_millis()
+            );
+        }
+        Commands::Bench { mb } => {
+            println!("Running live SIMD codec benchmark ({mb} MiB payload)...");
+            let rows = run_live_benchmark(mb.max(1) * 1024 * 1024)?;
+            println!(
+                "{:<10} {:>14} {:>16} {:>10} {:>12}",
+                "CODEC", "COMPRESS", "DECOMPRESS", "RATIO", "PACKED"
+            );
+            for r in rows {
+                println!(
+                    "{:<10} {:>11.1} MB/s {:>13.1} MB/s {:>9.1}% {:>12}",
+                    r.codec.label(),
+                    r.compress_mb_s,
+                    r.decompress_mb_s,
+                    r.ratio * 100.0,
+                    human_size(r.compressed_bytes as u64)
+                );
+            }
+        }
+        Commands::Formats { json } => {
+            let descs: Vec<_> = FormatId::all().iter().map(|f| f.descriptor()).collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&descs)?);
+            } else {
+                println!("zipR Format Matrix ({} supported formats):", descs.len());
+                for d in descs {
+                    println!(
+                        "  {:<28} [{:?}] {}",
+                        d.name,
+                        d.category,
+                        d.extensions.join(", ")
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

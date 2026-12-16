@@ -1,0 +1,586 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::num::NonZeroUsize;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lru::LruCache;
+use memmap2::Mmap;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, ZiprError};
+use crate::format::{CodecId, FormatId};
+
+#[derive(Clone)]
+pub enum ArchiveSource {
+    Mapped {
+        mmap: Arc<Mmap>,
+        name: String,
+    },
+    Memory {
+        data: Arc<Vec<u8>>,
+        name: String,
+    },
+}
+
+impl ArchiveSource {
+    pub fn open_file(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string());
+        if len == 0 {
+            return Ok(Self::Memory {
+                data: Arc::new(Vec::new()),
+                name,
+            });
+        }
+        let mmap = unsafe { Mmap::map(&file) }?;
+        Ok(Self::Mapped {
+            mmap: Arc::new(mmap),
+            name,
+        })
+    }
+
+    pub fn from_bytes(name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self::Memory {
+            data: Arc::new(bytes),
+            name: name.into(),
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped { mmap, .. } => mmap.as_ref(),
+            Self::Memory { data, .. } => data.as_slice(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Mapped { name, .. } | Self::Memory { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VfsEntry {
+    pub id: u64,
+    pub path: String,
+    pub name: String,
+    pub parent: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size: u64,
+    pub packed_size: u64,
+    pub codec: CodecId,
+    pub modified_unix: Option<i64>,
+    pub permissions: Option<u32>,
+    pub crc32: Option<u32>,
+    pub blake3: Option<[u8; 32]>,
+    pub encrypted: bool,
+    pub solid_group: Option<u32>,
+    pub data_offset: u64,
+    pub data_len: u64,
+}
+
+impl VfsEntry {
+    pub fn from_raw_path(id: u64, raw_path: &str, is_dir: bool) -> Self {
+        let normalized = normalize_vfs_path(raw_path);
+        let (parent, name) = match normalized.rsplit_once('/') {
+            Some((p, n)) => (p.to_string(), n.to_string()),
+            None => (String::new(), normalized.clone()),
+        };
+        Self {
+            id,
+            path: normalized,
+            name,
+            parent,
+            is_dir,
+            is_symlink: false,
+            symlink_target: None,
+            size: 0,
+            packed_size: 0,
+            codec: CodecId::Store,
+            modified_unix: None,
+            permissions: None,
+            crc32: None,
+            blake3: None,
+            encrypted: false,
+            solid_group: None,
+            data_offset: 0,
+            data_len: 0,
+        }
+    }
+
+    pub fn compression_ratio(&self) -> f64 {
+        if self.size == 0 {
+            return 1.0;
+        }
+        self.packed_size as f64 / self.size as f64
+    }
+}
+
+pub fn normalize_vfs_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let trimmed = replaced.trim_matches('/');
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    pub dest_dir: PathBuf,
+    pub password: Option<String>,
+    pub conflict: ConflictPolicy,
+    pub verify_checksums: bool,
+    pub preserve_permissions: bool,
+    pub selected_ids: Option<Vec<u64>>,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl ExtractOptions {
+    pub fn new(dest_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dest_dir: dest_dir.into(),
+            password: None,
+            conflict: ConflictPolicy::Overwrite,
+            verify_checksums: true,
+            preserve_permissions: false,
+            selected_ids: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressUpdate {
+    pub completed_files: u64,
+    pub total_files: u64,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub current_entry: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtractSummary {
+    pub files_extracted: u64,
+    pub dirs_created: u64,
+    pub bytes_written: u64,
+    pub skipped: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveStats {
+    pub format: FormatId,
+    pub entry_count: usize,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub total_uncompressed: u64,
+    pub total_packed: u64,
+    pub encrypted_entries: usize,
+    pub is_solid: bool,
+}
+
+pub trait ArchiveContainer: Send + Sync {
+    fn format(&self) -> FormatId;
+    fn source_name(&self) -> &str;
+    fn entries(&self) -> &[VfsEntry];
+
+    fn stats(&self) -> ArchiveStats {
+        let entries = self.entries();
+        let mut file_count = 0usize;
+        let mut dir_count = 0usize;
+        let mut total_uncompressed = 0u64;
+        let mut total_packed = 0u64;
+        let mut encrypted_entries = 0usize;
+        let mut is_solid = false;
+
+        for e in entries {
+            if e.is_dir {
+                dir_count += 1;
+            } else {
+                file_count += 1;
+                total_uncompressed = total_uncompressed.saturating_add(e.size);
+                total_packed = total_packed.saturating_add(e.packed_size);
+            }
+            if e.encrypted {
+                encrypted_entries += 1;
+            }
+            if e.solid_group.is_some() {
+                is_solid = true;
+            }
+        }
+
+        ArchiveStats {
+            format: self.format(),
+            entry_count: entries.len(),
+            file_count,
+            dir_count,
+            total_uncompressed,
+            total_packed,
+            encrypted_entries,
+            is_solid,
+        }
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>>;
+
+    /// High-throughput parallel extraction: deduplicates and pre-creates parent directories
+    /// ONCE before launching Rayon worker threads so workers avoid redundant kernel dir locks.
+    fn extract_to(
+        &self,
+        options: &ExtractOptions,
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+    ) -> Result<ExtractSummary> {
+        let start = std::time::Instant::now();
+        fs::create_dir_all(&options.dest_dir)?;
+
+        let filter_set: Option<HashSet<u64>> = options
+            .selected_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect());
+
+        let selected: Vec<&VfsEntry> = self
+            .entries()
+            .iter()
+            .filter(|e| {
+                filter_set
+                    .as_ref()
+                    .map(|set| set.contains(&e.id))
+                    .unwrap_or(true)
+            })
+            .collect();
+
+        // Pre-sanitize all paths and collect unique directories ONCE.
+        let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(selected.len());
+
+        for entry in selected {
+            if entry.path.is_empty() {
+                continue;
+            }
+            let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
+            if entry.is_dir {
+                unique_dirs.insert(target);
+            } else {
+                if let Some(parent) = target.parent() {
+                    unique_dirs.insert(parent.to_path_buf());
+                }
+                file_targets.push((entry, target));
+            }
+        }
+
+        // Create deepest directories first? Actually create_dir_all on leaf dirs minimizes syscalls!
+        let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
+        dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        let mut created_set: HashSet<PathBuf> = HashSet::new();
+        let mut dirs_created = 0u64;
+        for d in dirs_vec {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            if !created_set.contains(&d) {
+                fs::create_dir_all(&d)?;
+                let mut cur = d.as_path();
+                while cur != options.dest_dir {
+                    created_set.insert(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                dirs_created += 1;
+            }
+        }
+
+        let total_files = file_targets.len() as u64;
+        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let completed_files = AtomicU64::new(0);
+        let processed_bytes = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let files_extracted = AtomicU64::new(0);
+
+        file_targets.par_iter().try_for_each(|(entry, target_ref)| -> Result<()> {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let mut target = target_ref.clone();
+            if options.conflict != ConflictPolicy::Overwrite && target.exists() {
+                match options.conflict {
+                    ConflictPolicy::Skip => {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    ConflictPolicy::Rename => {
+                        target = unique_rename_path(&target);
+                    }
+                    ConflictPolicy::Overwrite => {}
+                }
+            }
+
+            let data = self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
+            if options.verify_checksums {
+                if let Some(expected_crc) = entry.crc32 {
+                    let actual_crc = crc32fast::hash(&data);
+                    if actual_crc != expected_crc {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: format!("{expected_crc:08x}"),
+                            actual: format!("{actual_crc:08x}"),
+                        });
+                    }
+                }
+                if let Some(expected_b3) = entry.blake3 {
+                    let actual_b3 = *blake3::hash(&data).as_bytes();
+                    if actual_b3 != expected_b3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: hex_prefix(&expected_b3),
+                            actual: hex_prefix(&actual_b3),
+                        });
+                    }
+                }
+            }
+
+            fs::write(&target, &data)?;
+            #[cfg(unix)]
+            if options.preserve_permissions {
+                if let Some(mode) = entry.permissions {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = mode & 0o777;
+                    if safe_mode != 0 {
+                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
+                    }
+                }
+            }
+
+            let done_b = processed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed)
+                + data.len() as u64;
+            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+            files_extracted.fetch_add(1, Ordering::Relaxed);
+
+            if let Some(tx) = progress
+                && (done_f.is_multiple_of(64) || done_f == total_files)
+            {
+                let _ = tx.try_send(ProgressUpdate {
+                    completed_files: done_f,
+                    total_files,
+                    processed_bytes: done_b,
+                    total_bytes,
+                    current_entry: entry.path.clone(),
+                });
+            }
+            Ok(())
+        })?;
+
+        Ok(ExtractSummary {
+            files_extracted: files_extracted.load(Ordering::Relaxed),
+            dirs_created,
+            bytes_written: processed_bytes.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+pub struct SolidBlockCache {
+    max_bytes: usize,
+    current_bytes: AtomicU64,
+    cache: Mutex<LruCache<(u64, u32), Arc<Vec<u8>>>>,
+}
+
+impl SolidBlockCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).expect("non-zero cache capacity");
+        Self {
+            max_bytes,
+            current_bytes: AtomicU64::new(0),
+            cache: Mutex::new(LruCache::new(cap)),
+        }
+    }
+
+    pub fn get(&self, archive_key: u64, block_id: u32) -> Option<Arc<Vec<u8>>> {
+        let mut guard = self.cache.lock().ok()?;
+        guard.get(&(archive_key, block_id)).cloned()
+    }
+
+    pub fn insert(&self, archive_key: u64, block_id: u32, payload: Arc<Vec<u8>>) {
+        let len = payload.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            while (self.current_bytes.load(Ordering::Relaxed) as usize) + len > self.max_bytes {
+                if let Some((_, evicted)) = guard.pop_lru() {
+                    self.current_bytes
+                        .fetch_sub(evicted.len() as u64, Ordering::Relaxed);
+                } else {
+                    break;
+                }
+            }
+            if let Some(prev) = guard.put((archive_key, block_id), payload) {
+                self.current_bytes
+                    .fetch_sub(prev.len() as u64, Ordering::Relaxed);
+            }
+            self.current_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct VfsMountStack {
+    layers: Vec<Arc<dyn ArchiveContainer>>,
+}
+
+impl VfsMountStack {
+    pub fn new(root: Arc<dyn ArchiveContainer>) -> Self {
+        Self { layers: vec![root] }
+    }
+
+    pub fn push(&mut self, child: Arc<dyn ArchiveContainer>) {
+        self.layers.push(child);
+    }
+
+    pub fn pop(&mut self) -> bool {
+        if self.layers.len() > 1 {
+            self.layers.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_to(&mut self, depth: usize) {
+        if depth < self.layers.len() {
+            self.layers.truncate(depth + 1);
+        }
+    }
+
+    pub fn current(&self) -> &Arc<dyn ArchiveContainer> {
+        self.layers.last().expect("mount stack always has root")
+    }
+
+    pub fn breadcrumbs(&self) -> Vec<(usize, String, FormatId)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.source_name().to_string(), c.format()))
+            .collect()
+    }
+}
+
+pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
+    if entry_path.contains('\0') {
+        return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+    }
+    let normalized = entry_path.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+    }
+    Ok(dest_dir.join(clean))
+}
+
+fn unique_rename_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = path
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for idx in 1..10_000 {
+        let candidate = parent.join(format!("{stem} ({idx}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem}_copy{ext}"))
+}
+
+fn hex_prefix(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    format!("{val:.1} {}", UNITS[idx])
+}
+
+pub fn read_to_end_capped<R: Read>(mut reader: R, max_bytes: Option<usize>) -> io::Result<Vec<u8>> {
+    match max_bytes {
+        Some(limit) => {
+            let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+            let mut chunk = [0u8; 8192];
+            while buf.len() < limit {
+                let to_read = (limit - buf.len()).min(chunk.len());
+                let n = reader.read(&mut chunk[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(buf)
+        }
+        None => {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+    }
+}

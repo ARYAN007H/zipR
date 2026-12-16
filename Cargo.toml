@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zipr-core",
+    "crates/zipr-codecs",
+    "crates/zipr-format",
+    "crates/zipr-rar",
+    "crates/zipr-formats",
+    "crates/zipr-cli",
+    "crates/zipr-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["zipR Contributors"]
+repository = "https://github.com/ARYAN007H/zipR"
+description = "Ultra-fast Rust & GPUI archive manager with full 7-Zip parity, clean-room RAR4/RAR5, and parallel .zipr format"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rayon = "1.12"
+memmap2 = "0.9"
+blake3 = "1.8"
+crc32fast = "1.5"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
+aes = "0.8"
+cbc = "0.1"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zlib-rs = "0.6"
+zstd = "0.14"
+lzma-rust2 = { version = "0.26", features = ["encoder", "xz"] }
+ppmd-rust = "1.6"
+bzip2 = "0.6"
+brotli = "9.1"
+lz4_flex = "0.14"
+tar = "0.4"
+zip = "9.9"
+sevenz-rust2 = { version = "0.28", features = ["aes256", "bzip2", "compress", "ppmd", "brotli", "deflate", "lz4", "zstd"] }
+lru = "0.16"
+walkdir = "2.5"
+tempfile = "3.23"
+image = "0.25"
+syntect = "5.3"
+clap = { version = "4.5", features = ["derive"] }
+flume = "0.12"
+gpui = "0.3"
+gpui_platform = "0.3"
+gpui-component = { version = "1.0", features = ["syntect"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true

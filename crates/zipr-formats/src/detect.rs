@@ -1,0 +1,319 @@
+use std::path::Path;
+
+use zipr_core::{FormatId, Result, ZiprError};
+use zipr_format::{ZIPR_FOOTER_MAGIC, ZIPR_HEADER_MAGIC};
+use zipr_rar::{RAR4_MAGIC, RAR5_MAGIC};
+
+/// Multi-layer magic + structural offset + extension format detector covering all 59 zipR formats.
+pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
+    if bytes.len() >= 64
+        && &bytes[0..6] == ZIPR_HEADER_MAGIC
+        && &bytes[bytes.len() - 64..bytes.len() - 58] == ZIPR_FOOTER_MAGIC
+    {
+        return Ok(FormatId::Zipr);
+    }
+
+    if bytes.starts_with(RAR5_MAGIC) {
+        return Ok(FormatId::Rar5);
+    }
+    if bytes.starts_with(RAR4_MAGIC) {
+        return Ok(FormatId::Rar4);
+    }
+    if bytes.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Ok(FormatId::SevenZ);
+    }
+    if bytes.starts_with(b"\xFD7zXZ\x00") {
+        return Ok(FormatId::Xz);
+    }
+    if bytes.starts_with(b"\x28\xB5\x2F\xFD") {
+        return Ok(FormatId::Zstd);
+    }
+    if bytes.starts_with(b"\x04\x22\x4D\x18") {
+        return Ok(FormatId::Lz4);
+    }
+    if bytes.starts_with(b"\x1F\x8B") {
+        return Ok(FormatId::Gzip);
+    }
+    if bytes.starts_with(b"BZh") && bytes.len() >= 4 && matches!(bytes[3], b'1'..=b'9') {
+        return Ok(FormatId::Bzip2);
+    }
+    if bytes.starts_with(b"\x1F\x9D") {
+        return Ok(FormatId::CompressZ);
+    }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x01\x02")
+    {
+        return Ok(FormatId::Zip);
+    }
+    if bytes.starts_with(b"MSWIM\0\0\0") || bytes.starts_with(b"WLPWM\0\0\0") {
+        return Ok(FormatId::Wim);
+    }
+    if bytes.starts_with(b"MSCF\0\0\0\0") {
+        return Ok(FormatId::Cab);
+    }
+    if bytes.starts_with(b"ITSF\x03\0\0\0") {
+        return Ok(FormatId::Chm);
+    }
+    if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return Ok(FormatId::MsiCom);
+    }
+    if bytes.starts_with(b"!<arch>\n") {
+        if let Some(name) = filename
+            && name.to_ascii_lowercase().ends_with(".deb")
+        {
+            return Ok(FormatId::Deb);
+        }
+        if bytes.len() > 68 && &bytes[8..21] == b"debian-binary" {
+            return Ok(FormatId::Deb);
+        }
+        return Ok(FormatId::Ar);
+    }
+    if bytes.starts_with(b"\xED\xAB\xEE\xDB") {
+        return Ok(FormatId::Rpm);
+    }
+    if bytes.starts_with(b"070701") || bytes.starts_with(b"070702") || bytes.starts_with(b"070707") {
+        return Ok(FormatId::Cpio);
+    }
+    if bytes.starts_with(b"\x60\xEA") {
+        return Ok(FormatId::Arj);
+    }
+    if bytes.starts_with(b"xar!") {
+        return Ok(FormatId::Xar);
+    }
+    if bytes.starts_with(b"SZDD\x88\xF0\x27\x33") {
+        return Ok(FormatId::Mslz);
+    }
+    if bytes.starts_with(b"\x3A\xFF\x26\xED") {
+        return Ok(FormatId::Sparse);
+    }
+    if bytes.starts_with(b"hsqs") || bytes.starts_with(b"sqsh") {
+        return Ok(FormatId::SquashFs);
+    }
+    if bytes.len() >= 4 && u32::from_le_bytes(bytes[0..4].try_into().expect("4")) == 0x28CD_3D45 {
+        return Ok(FormatId::CramFs);
+    }
+    if bytes.starts_with(b"vhdxfile") {
+        return Ok(FormatId::Vhdx);
+    }
+    if bytes.starts_with(b"QFI\xFB") {
+        return Ok(FormatId::Qcow2);
+    }
+    if bytes.starts_with(b"KDMV") {
+        return Ok(FormatId::Vmdk);
+    }
+    if bytes.len() >= 68 && &bytes[64..68] == b"\x7F\x10\xDA\xBE" {
+        return Ok(FormatId::Vdi);
+    }
+    if bytes.starts_with(b"AVB0") {
+        return Ok(FormatId::Avb);
+    }
+    if bytes.starts_with(b"\x7FELF") {
+        return Ok(FormatId::Elf);
+    }
+    if bytes.starts_with(b"FWS") || bytes.starts_with(b"CWS") || bytes.starts_with(b"ZWS") {
+        return Ok(FormatId::Swf);
+    }
+    if bytes.starts_with(b"FLV\x01") {
+        return Ok(FormatId::Flv);
+    }
+    if bytes.len() >= 4 {
+        let m = u32::from_be_bytes(bytes[0..4].try_into().expect("4"));
+        if m == 0xCAFE_BABE {
+            return Ok(FormatId::Mub);
+        }
+        let ml = u32::from_le_bytes(bytes[0..4].try_into().expect("4"));
+        if ml == 0xFEED_FACE || ml == 0xFEED_FACF {
+            return Ok(FormatId::MachO);
+        }
+    }
+    if bytes.len() >= 22 && &bytes[2..7] == b"-lh" {
+        return Ok(FormatId::Lzh);
+    }
+    // Check TAR ustar signature at offset 257
+    if bytes.len() >= 512 && &bytes[257..262] == b"ustar" {
+        return Ok(FormatId::Tar);
+    }
+    // Check DMG koly trailer at EOF - 512
+    if bytes.len() >= 512 && &bytes[bytes.len() - 512..bytes.len() - 508] == b"koly" {
+        return Ok(FormatId::Dmg);
+    }
+    // Check VHD conectix footer at EOF - 512
+    if bytes.len() >= 512 && &bytes[bytes.len() - 512..bytes.len() - 504] == b"conectix" {
+        return Ok(FormatId::Vhd);
+    }
+    // Check ISO-9660 PVD at offset 0x8000 (sector 16)
+    if bytes.len() >= 0x8006 && &bytes[0x8001..0x8006] == b"CD001" {
+        return Ok(FormatId::Iso);
+    }
+    // Check UDF NSR02 / NSR03 at sector 16+
+    if bytes.len() >= 0x8806 && (&bytes[0x8801..0x8806] == b"NSR02" || &bytes[0x8801..0x8806] == b"NSR03") {
+        return Ok(FormatId::Udf);
+    }
+    // Check NTFS OEM ID at offset 3
+    if bytes.len() >= 512 && &bytes[3..11] == b"NTFS    " {
+        return Ok(FormatId::Ntfs);
+    }
+    // Check EXT2/3/4 superblock magic 0xEF53 at offset 0x438 (1080)
+    if bytes.len() >= 1082 && bytes[1080] == 0x53 && bytes[1081] == 0xEF {
+        return Ok(FormatId::Ext);
+    }
+    // Check HFS+ signature at offset 1024 ("H+" or "HX")
+    if bytes.len() >= 1026 && (&bytes[1024..1026] == b"H+" || &bytes[1024..1026] == b"HX") {
+        return Ok(FormatId::Hfs);
+    }
+    // Check APFS NXSB at offset 32
+    if bytes.len() >= 40 && &bytes[32..36] == b"NXSB" {
+        return Ok(FormatId::Apfs);
+    }
+    // Check GPT "EFI PART" at offset 512
+    if bytes.len() >= 1024 && &bytes[512..520] == b"EFI PART" {
+        return Ok(FormatId::Gpt);
+    }
+    // Check Apple Partition Map "PM" at offset 512
+    if bytes.len() >= 1024 && &bytes[512..514] == b"PM" {
+        return Ok(FormatId::Apm);
+    }
+    // Check UEFI Firmware Volume "_FVH" at offset 40
+    if bytes.len() >= 48 && &bytes[40..44] == b"_FVH" {
+        return Ok(FormatId::Uefi);
+    }
+    // Check Linux LVM2 "LABELONE" at offset 512
+    if bytes.len() >= 520 && &bytes[512..520] == b"LABELONE" {
+        return Ok(FormatId::Lvm);
+    }
+    // Check Android Dynamic Partitions (LP) at offset 4096
+    if bytes.len() >= 4100
+        && u32::from_le_bytes(bytes[4096..4100].try_into().expect("4")) == 0x414C_5030
+    {
+        return Ok(FormatId::Lp);
+    }
+    // Check FAT boot sector ("FAT12   " / "FAT16   " / "FAT32   ")
+    if bytes.len() >= 512
+        && bytes[510] == 0x55
+        && bytes[511] == 0xAA
+        && (bytes.get(54..59) == Some(b"FAT12")
+            || bytes.get(54..59) == Some(b"FAT16")
+            || bytes.get(82..87) == Some(b"FAT32"))
+    {
+        return Ok(FormatId::Fat);
+    }
+    // Check PE/NSIS executable
+    if bytes.starts_with(b"MZ") {
+        if find_nsis_offset(bytes).is_some() {
+            return Ok(FormatId::Nsis);
+        }
+        return Ok(FormatId::Pe);
+    }
+    // Check MBR signature 0x55AA if not FAT/NTFS/GPT
+    if bytes.len() >= 512 && bytes[510] == 0x55 && bytes[511] == 0xAA {
+        return Ok(FormatId::Mbr);
+    }
+    // Check Intel HEX ASCII
+    if bytes.starts_with(b":") && bytes.iter().take(64).all(|&b| b.is_ascii()) {
+        return Ok(FormatId::Ihex);
+    }
+    // Check PEM / Base64
+    if bytes.starts_with(b"-----BEGIN ") {
+        return Ok(FormatId::Base64);
+    }
+
+    // Extension fallback for raw streams (.lzma, .br, .b64, .001)
+    if let Some(name) = filename
+        && let Some(ext) = Path::new(name).extension().and_then(|s| s.to_str())
+    {
+        let lower = ext.to_ascii_lowercase();
+        match lower.as_str() {
+            "zipr" => return Ok(FormatId::Zipr),
+            "zip" | "zipx" | "jar" | "apk" | "ipa" | "whl" | "docx" | "xlsx" | "epub" => {
+                return Ok(FormatId::Zip);
+            }
+            "7z" => return Ok(FormatId::SevenZ),
+            "tar" => return Ok(FormatId::Tar),
+            "xz" | "txz" => return Ok(FormatId::Xz),
+            "lzma" | "tlz" => return Ok(FormatId::Lzma),
+            "gz" | "tgz" => return Ok(FormatId::Gzip),
+            "bz2" | "tbz2" | "tbz" => return Ok(FormatId::Bzip2),
+            "zst" | "tzst" => return Ok(FormatId::Zstd),
+            "br" => return Ok(FormatId::Brotli),
+            "lz4" => return Ok(FormatId::Lz4),
+            "z" | "taz" => return Ok(FormatId::CompressZ),
+            "b64" | "pem" => return Ok(FormatId::Base64),
+            "001" => return Ok(FormatId::Split),
+            "rar" => return Ok(FormatId::Rar5),
+            "iso" => return Ok(FormatId::Iso),
+            "dmg" => return Ok(FormatId::Dmg),
+            "ntfs" => return Ok(FormatId::Ntfs),
+            "ext2" | "ext3" | "ext4" => return Ok(FormatId::Ext),
+            _ => {}
+        }
+    }
+
+    Err(ZiprError::UnsupportedFormat(
+        filename.unwrap_or("unknown").to_string(),
+    ))
+}
+
+/// Fast check used during recursive nested extraction: avoid misclassifying random text/PNG/ELF as nested archives.
+pub fn is_extractable_nested_archive(filename: &str, bytes: &[u8]) -> Option<FormatId> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Require strong container magic for recursive unwrap
+    if bytes.len() >= 64
+        && &bytes[0..6] == ZIPR_HEADER_MAGIC
+        && &bytes[bytes.len() - 64..bytes.len() - 58] == ZIPR_FOOTER_MAGIC
+    {
+        return Some(FormatId::Zipr);
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        // Don't explode office/apk/jar unless explicitly zip/zipx? Wait: zip-in-zip always has .zip!
+        if matches!(ext.as_str(), "zip" | "zipx" | "") {
+            return Some(FormatId::Zip);
+        }
+    }
+    if bytes.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Some(FormatId::SevenZ);
+    }
+    if bytes.starts_with(RAR5_MAGIC) {
+        return Some(FormatId::Rar5);
+    }
+    if bytes.starts_with(RAR4_MAGIC) {
+        return Some(FormatId::Rar4);
+    }
+    if bytes.len() >= 512 && &bytes[257..262] == b"ustar" {
+        return Some(FormatId::Tar);
+    }
+    if bytes.starts_with(b"\x1F\x8B") && matches!(ext.as_str(), "gz" | "tgz") {
+        return Some(FormatId::Gzip);
+    }
+    if bytes.starts_with(b"\xFD7zXZ\x00") && matches!(ext.as_str(), "xz" | "txz") {
+        return Some(FormatId::Xz);
+    }
+    if bytes.starts_with(b"\x28\xB5\x2F\xFD") && matches!(ext.as_str(), "zst" | "tzst") {
+        return Some(FormatId::Zstd);
+    }
+    if bytes.starts_with(b"BZh") && matches!(ext.as_str(), "bz2" | "tbz2" | "tbz") {
+        return Some(FormatId::Bzip2);
+    }
+    None
+}
+
+pub fn find_nsis_offset(bytes: &[u8]) -> Option<usize> {
+    const NSIS_SIG: &[u8; 16] = b"\xEF\xBE\xAD\xDENullsoftInst";
+    // NSIS headers reside on 512-byte aligned boundaries after the PE overlay.
+    let mut off = 512usize;
+    while off + 28 <= bytes.len() {
+        if &bytes[off + 4..off + 20] == NSIS_SIG {
+            return Some(off);
+        }
+        off += 512;
+    }
+    None
+}

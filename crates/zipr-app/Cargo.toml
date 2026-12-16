@@ -1,0 +1,22 @@
+[package]
+name = "zipr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zipr-gui"
+path = "src/main.rs"
+
+[dependencies]
+zipr-core = { path = "../zipr-core" }
+zipr-codecs = { path = "../zipr-codecs" }
+zipr-format = { path = "../zipr-format" }
+zipr-formats = { path = "../zipr-formats" }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+gpui-component = { workspace = true }
+syntect = { workspace = true }
+image = { workspace = true }
+flume = { workspace = true }
+anyhow = { workspace = true }

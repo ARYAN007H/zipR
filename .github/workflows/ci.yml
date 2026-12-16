@@ -1,0 +1,126 @@
+name: zipR CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-core-and-bench:
+    name: Core Tests, Clippy & 7-Zip vs zipR Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install 7-Zip baseline
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+
+      - name: Check formatting (advisory)
+        run: cargo fmt --all -- --check || true
+
+      - name: Run unit & integration tests (core, codecs, zipr, rar, formats, cli)
+        run: cargo test -p zipr-core -p zipr-codecs -p zipr-format -p zipr-rar -p zipr-formats -p zipr-cli
+
+      - name: Build release CLI binary
+        run: cargo build --release -p zipr-cli
+
+      - name: Benchmark 7z vs zipr on nested ZIP
+        run: |
+          python3 - << 'EOF'
+          import os, subprocess, tempfile, time, zipfile
+
+          with tempfile.TemporaryDirectory() as tmp:
+              inner_dir = os.path.join(tmp, "inner_zips")
+              os.makedirs(inner_dir)
+              chunk = (b"zipR-benchmark-simd-zlib-rs-payload-" * 2048) # ~72 KB compressible
+              for i in range(60):
+                  zp = os.path.join(inner_dir, f"shard_{i:02d}.zip")
+                  with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                      for j in range(25):
+                          zf.writestr(f"dir_{j%5}/file_{j:02d}.txt", chunk)
+
+              outer = os.path.join(tmp, "huge_nested.zip")
+              with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as zf:
+                  for fn in sorted(os.listdir(inner_dir)):
+                      zf.write(os.path.join(inner_dir, fn), fn)
+
+              out_7z = os.path.join(tmp, "out_7z")
+              out_zipr = os.path.join(tmp, "out_zipr")
+              os.makedirs(out_7z)
+
+              t0 = time.perf_counter()
+              subprocess.run(["7z", "x", "-y", f"-o{out_7z}", outer], check=True, stdout=subprocess.DEVNULL)
+              for fn in os.listdir(out_7z):
+                  if fn.endswith(".zip"):
+                      sub = os.path.join(out_7z, fn[:-4])
+                      subprocess.run(["7z", "x", "-y", f"-o{sub}", os.path.join(out_7z, fn)], check=True, stdout=subprocess.DEVNULL)
+                      os.remove(os.path.join(out_7z, fn))
+              dt_7z = time.perf_counter() - t0
+
+              t1 = time.perf_counter()
+              subprocess.run(["./target/release/zipr", "extract", "-r", "-o", out_zipr, outer], check=True)
+              dt_zipr = time.perf_counter() - t1
+
+              print(f"7z nested extract:   {dt_7z:.3f}s")
+              print(f"zipR nested extract: {dt_zipr:.3f}s (speedup: {dt_7z/max(dt_zipr, 1e-6):.1f}x)")
+          EOF
+
+  build-gpui-desktop:
+    name: Build GPUI Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig1-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev \
+            libasound2-dev libssl-dev clang
+
+      - name: Run zipr-app headless state tests
+        run: cargo test -p zipr-app --lib
+
+      - name: Build full workspace release (CLI + GPUI workbench)
+        run: cargo build --release --workspace
+
+      - name: Package release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: zipr-${{ matrix.target }}
+          path: |
+            target/release/zipr
+            target/release/zipr.exe
+            target/release/zipr-gui
+            target/release/zipr-gui.exe
+          if-no-files-found: ignore

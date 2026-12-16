@@ -1,0 +1,19 @@
+[package]
+name = "zipr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zipr"
+path = "src/main.rs"
+
+[dependencies]
+zipr-core = { path = "../zipr-core" }
+zipr-codecs = { path = "../zipr-codecs" }
+zipr-format = { path = "../zipr-format" }
+zipr-formats = { path = "../zipr-formats" }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

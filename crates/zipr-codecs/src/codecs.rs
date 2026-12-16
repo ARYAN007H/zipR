@@ -1,0 +1,247 @@
+use std::io::{Read, Write};
+use std::time::Instant;
+
+use bzip2::Compression as BzLevel;
+use bzip2::read::BzDecoder;
+use bzip2::write::BzEncoder;
+use flate2::{
+    Compression as FlateLevel, Decompress, FlushDecompress, Status,
+    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    write::{DeflateEncoder, GzEncoder},
+};
+use lzma_rust2::{Lzma2Reader, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
+use zipr_core::{CodecId, Result, ZiprError};
+
+/// Fast raw Deflate decompression backed by SIMD `zlib-rs` (via `flate2`), pre-allocating
+/// directly into `Vec::with_capacity(expected_size)` when known to avoid re-allocations.
+#[inline]
+pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+    if let Some(cap) = expected_size {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(cap);
+        let mut dec = Decompress::new(false);
+        let status = dec
+            .decompress_vec(input, &mut out, FlushDecompress::Finish)
+            .map_err(|e| ZiprError::Codec {
+                codec: "Deflate(zlib-rs)".into(),
+                message: e.to_string(),
+            })?;
+        if matches!(status, Status::StreamEnd) || out.len() == cap {
+            return Ok(out);
+        }
+        // Fallback if stream exceeded capacity estimate slightly or needs multi-step flush
+        out.clear();
+        let mut reader = DeflateDecoder::new(input);
+        reader.read_to_end(&mut out)?;
+        return Ok(out);
+    }
+
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
+    let mut reader = DeflateDecoder::new(input);
+    reader.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8>> {
+    match codec {
+        CodecId::Store => Ok(input.to_vec()),
+        CodecId::Zstd => {
+            let lvl = (level as i32).clamp(1, 22);
+            zstd::stream::encode_all(input, lvl).map_err(|e| ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: e.to_string(),
+            })
+        }
+        CodecId::Deflate => {
+            let mut enc = DeflateEncoder::new(Vec::new(), FlateLevel::new(level.clamp(1, 9)));
+            enc.write_all(input)?;
+            Ok(enc.finish()?)
+        }
+        CodecId::Bzip2 => {
+            let mut enc = BzEncoder::new(Vec::new(), BzLevel::new(level.clamp(1, 9)));
+            enc.write_all(input)?;
+            Ok(enc.finish()?)
+        }
+        CodecId::Lz4 => {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            enc.write_all(input)?;
+            enc.finish().map_err(|e| ZiprError::Codec {
+                codec: "LZ4".into(),
+                message: e.to_string(),
+            })
+        }
+        CodecId::Brotli => {
+            let mut out = Vec::new();
+            {
+                let mut enc =
+                    brotli::CompressorWriter::new(&mut out, 4096, level.clamp(1, 11), 22);
+                enc.write_all(input)?;
+            }
+            Ok(out)
+        }
+        CodecId::Lzma => {
+            let opts = LzmaOptions::with_preset(level.clamp(0, 9));
+            let mut enc = LzmaWriter::new_use_header(Vec::new(), &opts, Some(input.len() as u64))
+                .map_err(|e| ZiprError::Codec {
+                    codec: "LZMA".into(),
+                    message: e.to_string(),
+                })?;
+            enc.write_all(input)?;
+            enc.finish().map_err(|e| ZiprError::Codec {
+                codec: "LZMA".into(),
+                message: e.to_string(),
+            })
+        }
+        CodecId::Lzma2 => {
+            let mut opts = XzOptions::with_preset(level.clamp(0, 9));
+            opts.set_check_sum_type(lzma_rust2::CheckType::Crc64);
+            let mut enc = XzWriter::new(Vec::new(), opts).map_err(|e| ZiprError::Codec {
+                codec: "XZ/LZMA2".into(),
+                message: e.to_string(),
+            })?;
+            enc.write_all(input)?;
+            enc.finish().map_err(|e| ZiprError::Codec {
+                codec: "XZ/LZMA2".into(),
+                message: e.to_string(),
+            })
+        }
+        other => Err(ZiprError::Codec {
+            codec: other.label().into(),
+            message: "compression not supported for this codec".into(),
+        }),
+    }
+}
+
+pub fn decompress_bytes(
+    codec: CodecId,
+    input: &[u8],
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>> {
+    match codec {
+        CodecId::Store => Ok(input.to_vec()),
+        CodecId::Zstd => zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: e.to_string(),
+        }),
+        CodecId::Deflate => decompress_raw_deflate(input, expected_size),
+        CodecId::Bzip2 => {
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
+            let mut dec = BzDecoder::new(input);
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        CodecId::Lz4 => {
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 2));
+            let mut dec = lz4_flex::frame::FrameDecoder::new(input);
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        CodecId::Brotli => {
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
+            let mut dec = brotli::Decompressor::new(input, 4096);
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        CodecId::Lzma => {
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
+            let mut dec = LzmaReader::new_mem_limit(input, u32::MAX, None).map_err(|e| {
+                ZiprError::Codec {
+                    codec: "LZMA".into(),
+                    message: e.to_string(),
+                }
+            })?;
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        CodecId::Lzma2 => {
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
+            let mut dec = XzReader::new(input, false);
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        CodecId::Lzw => crate::filters::decode_unix_compress_z(input),
+        other => Err(ZiprError::Codec {
+            codec: other.label().into(),
+            message: "decompression requires container context".into(),
+        }),
+    }
+}
+
+pub fn decompress_raw_lzma2(input: &[u8], dict_size: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut dec = Lzma2Reader::new(input, dict_size.max(4096), None);
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+pub fn compress_gzip(input: &[u8], level: u32) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), FlateLevel::new(level.clamp(1, 9)));
+    enc.write_all(input)?;
+    Ok(enc.finish()?)
+}
+
+pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
+    let mut dec = GzDecoder::new(input);
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+pub fn decompress_zlib(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
+    let mut dec = ZlibDecoder::new(input);
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct CodecBenchRow {
+    pub codec: CodecId,
+    pub compress_mb_s: f64,
+    pub decompress_mb_s: f64,
+    pub ratio: f64,
+    pub compressed_bytes: usize,
+}
+
+/// Real in-process throughput benchmark across codecs (never mocked).
+pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
+    let pattern = b"fn zipr_engine_fast_path(chunk: &[u8]) -> [u8; 32] { blake3::hash(chunk).into() }\n";
+    let mut payload = Vec::with_capacity(sample_bytes);
+    while payload.len() < sample_bytes {
+        let take = (sample_bytes - payload.len()).min(pattern.len());
+        payload.extend_from_slice(&pattern[..take]);
+    }
+    let mb = payload.len() as f64 / (1024.0 * 1024.0);
+
+    let targets = [
+        (CodecId::Lz4, 1),
+        (CodecId::Zstd, 3),
+        (CodecId::Deflate, 6),
+        (CodecId::Brotli, 4),
+        (CodecId::Bzip2, 6),
+        (CodecId::Lzma2, 3),
+    ];
+
+    let mut rows = Vec::with_capacity(targets.len());
+    for (codec, level) in targets {
+        let t0 = Instant::now();
+        let packed = compress_bytes(codec, &payload, level)?;
+        let comp_sec = t0.elapsed().as_secs_f64().max(1e-6);
+
+        let t1 = Instant::now();
+        let unpacked = decompress_bytes(codec, &packed, Some(payload.len()))?;
+        let dec_sec = t1.elapsed().as_secs_f64().max(1e-6);
+        debug_assert_eq!(unpacked.len(), payload.len());
+
+        rows.push(CodecBenchRow {
+            codec,
+            compress_mb_s: mb / comp_sec,
+            decompress_mb_s: mb / dec_sec,
+            ratio: packed.len() as f64 / payload.len().max(1) as f64,
+            compressed_bytes: packed.len(),
+        });
+    }
+    Ok(rows)
+}

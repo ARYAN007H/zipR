@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Web runtime
+/node_modules/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Playwright / Verification / Temp benchmark / AI Studio metadata
+.playwright-cli/
+.aistudio/
+/tmp/
+
+# Secrets (never commit tokens or credentials)
+.env
+.env.*
+!.env.example

@@ -1,0 +1,10 @@
+[package]
+name = "zipr-rar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zipr-core = { path = "../zipr-core" }
+zipr-codecs = { path = "../zipr-codecs" }
+crc32fast = { workspace = true }

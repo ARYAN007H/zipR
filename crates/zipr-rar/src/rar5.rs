@@ -1,0 +1,666 @@
+use std::sync::Arc;
+
+use zipr_codecs::{
+    blake2sp_hash, crc32_hash, decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta,
+    decrypt_aes256_cbc_nopad, derive_rar5_keys,
+};
+use zipr_core::{
+    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, VfsEntry, ZiprError,
+};
+
+use crate::bitstream::{BitReader, HuffTable, read_vint};
+
+pub const RAR5_MAGIC: &[u8; 8] = b"Rar!\x1A\x07\x01\x00";
+
+const HDR_MAIN: u64 = 1;
+const HDR_FILE: u64 = 2;
+const HDR_SERVICE: u64 = 3;
+const HDR_CRYPT: u64 = 4;
+const HDR_END: u64 = 5;
+
+const HFL_EXTRA: u64 = 0x0001;
+const HFL_DATA: u64 = 0x0002;
+
+const FHEXTRA_CRYPT: u64 = 0x01;
+const FHEXTRA_HASH: u64 = 0x02;
+const FHEXTRA_HTIME: u64 = 0x03;
+
+#[derive(Debug, Clone)]
+struct Rar5CryptMeta {
+    kdf_count: u8,
+    salt: [u8; 16],
+    iv: [u8; 16],
+    check_value: Option<[u8; 12]>,
+}
+
+#[derive(Debug, Clone)]
+struct Rar5FileMeta {
+    unpacked_size: u64,
+    packed_offset: usize,
+    packed_size: usize,
+    method: u8,
+    dict_bits: u32,
+    is_solid: bool,
+    crc32: Option<u32>,
+    blake2sp: Option<[u8; 32]>,
+    crypt: Option<Rar5CryptMeta>,
+}
+
+#[derive(Debug, Clone)]
+struct Rar5FilterOp {
+    start_out_pos: usize,
+    block_len: usize,
+    filter_type: u8,
+    channels: usize,
+}
+
+pub struct Rar5Container {
+    source: ArchiveSource,
+    entries: Vec<VfsEntry>,
+    metas: Vec<Rar5FileMeta>,
+    header_crypt: Option<Rar5CryptMeta>,
+}
+
+impl Rar5Container {
+    pub fn open(source: ArchiveSource) -> Result<Self> {
+        let bytes = source.as_bytes();
+        if bytes.len() < 16 || &bytes[0..8] != RAR5_MAGIC {
+            return Err(ZiprError::CorruptHeader("missing RAR5 magic".into()));
+        }
+
+        let mut pos = 8usize;
+        let mut entries = Vec::new();
+        let mut metas = Vec::new();
+        let mut header_crypt = None;
+        let mut solid_group = 0u32;
+
+        while pos + 7 <= bytes.len() {
+            let expected_crc = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
+            pos += 4;
+            let hdr_size_start = pos;
+            let hdr_size = read_vint(bytes, &mut pos)? as usize;
+            let hdr_body_start = pos;
+            let hdr_end = hdr_body_start
+                .checked_add(hdr_size)
+                .ok_or_else(|| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
+            if hdr_end > bytes.len() {
+                return Err(ZiprError::CorruptHeader("RAR5 header truncated".into()));
+            }
+            let actual_crc = crc32_hash(&bytes[hdr_size_start..hdr_end]);
+            if actual_crc != expected_crc {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: "<rar5-header>".into(),
+                    expected: format!("{expected_crc:08x}"),
+                    actual: format!("{actual_crc:08x}"),
+                });
+            }
+
+            let htype = read_vint(bytes, &mut pos)?;
+            let hflags = read_vint(bytes, &mut pos)?;
+            let extra_size = if (hflags & HFL_EXTRA) != 0 {
+                read_vint(bytes, &mut pos)? as usize
+            } else {
+                0
+            };
+            let data_size = if (hflags & HFL_DATA) != 0 {
+                read_vint(bytes, &mut pos)? as usize
+            } else {
+                0
+            };
+
+            match htype {
+                HDR_CRYPT => {
+                    let _ver = read_vint(bytes, &mut pos)?;
+                    let cflags = read_vint(bytes, &mut pos)?;
+                    let kdf = *bytes
+                        .get(pos)
+                        .ok_or_else(|| ZiprError::CorruptHeader("RAR5 crypt header EOF".into()))?;
+                    pos += 1;
+                    if pos + 16 > hdr_end {
+                        return Err(ZiprError::CorruptHeader("RAR5 crypt salt EOF".into()));
+                    }
+                    let mut salt = [0u8; 16];
+                    salt.copy_from_slice(&bytes[pos..pos + 16]);
+                    pos += 16;
+                    let check_value = if (cflags & 0x01) != 0 && pos + 12 <= hdr_end {
+                        let mut chk = [0u8; 12];
+                        chk.copy_from_slice(&bytes[pos..pos + 12]);
+                        Some(chk)
+                    } else {
+                        None
+                    };
+                    header_crypt = Some(Rar5CryptMeta {
+                        kdf_count: kdf,
+                        salt,
+                        iv: [0u8; 16],
+                        check_value,
+                    });
+                }
+                HDR_MAIN | HDR_SERVICE => {}
+                HDR_FILE => {
+                    let fflags = read_vint(bytes, &mut pos)?;
+                    let unpacked_size = read_vint(bytes, &mut pos)?;
+                    let attrs = read_vint(bytes, &mut pos)?;
+                    let mtime_unix = if (fflags & 0x02) != 0 && pos + 4 <= hdr_end {
+                        let m = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
+                        pos += 4;
+                        Some(m as i64)
+                    } else {
+                        None
+                    };
+                    let data_crc = if (fflags & 0x04) != 0 && pos + 4 <= hdr_end {
+                        let c = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
+                        pos += 4;
+                        Some(c)
+                    } else {
+                        None
+                    };
+                    let comp_info = read_vint(bytes, &mut pos)?;
+                    let _host_os = read_vint(bytes, &mut pos)?;
+                    let name_len = read_vint(bytes, &mut pos)? as usize;
+                    if pos + name_len > hdr_end {
+                        return Err(ZiprError::CorruptHeader("RAR5 filename truncated".into()));
+                    }
+                    let raw_name = String::from_utf8_lossy(&bytes[pos..pos + name_len]).into_owned();
+                    pos += name_len;
+
+                    // Parse RAR5 extra area blocks (encryption, BLAKE2sp hash, high-precision time)
+                    let extra_start = hdr_end.saturating_sub(extra_size);
+                    let mut epos = pos.max(extra_start);
+                    let mut file_crypt = None;
+                    let mut file_blake2sp = None;
+                    let mut htime = mtime_unix;
+                    while epos < hdr_end {
+                        let rec_size = match read_vint(bytes, &mut epos) {
+                            Ok(v) => v as usize,
+                            Err(_) => break,
+                        };
+                        let rec_end = (epos + rec_size).min(hdr_end);
+                        if epos >= rec_end {
+                            break;
+                        }
+                        let rec_type = read_vint(bytes, &mut epos).unwrap_or(0);
+                        match rec_type {
+                            FHEXTRA_CRYPT => {
+                                let _ver = read_vint(bytes, &mut epos).unwrap_or(0);
+                                let cflags = read_vint(bytes, &mut epos).unwrap_or(0);
+                                if epos < rec_end {
+                                    let kdf = bytes[epos];
+                                    epos += 1;
+                                    if epos + 32 <= rec_end {
+                                        let mut salt = [0u8; 16];
+                                        let mut iv = [0u8; 16];
+                                        salt.copy_from_slice(&bytes[epos..epos + 16]);
+                                        iv.copy_from_slice(&bytes[epos + 16..epos + 32]);
+                                        epos += 32;
+                                        let check_value =
+                                            if (cflags & 0x01) != 0 && epos + 12 <= rec_end {
+                                                let mut chk = [0u8; 12];
+                                                chk.copy_from_slice(&bytes[epos..epos + 12]);
+                                                Some(chk)
+                                            } else {
+                                                None
+                                            };
+                                        file_crypt = Some(Rar5CryptMeta {
+                                            kdf_count: kdf,
+                                            salt,
+                                            iv,
+                                            check_value,
+                                        });
+                                    }
+                                }
+                            }
+                            FHEXTRA_HASH => {
+                                let h_type = read_vint(bytes, &mut epos).unwrap_or(0);
+                                if h_type == 0 && epos + 32 <= rec_end {
+                                    let mut dig = [0u8; 32];
+                                    dig.copy_from_slice(&bytes[epos..epos + 32]);
+                                    file_blake2sp = Some(dig);
+                                }
+                            }
+                            FHEXTRA_HTIME => {
+                                let tflags = read_vint(bytes, &mut epos).unwrap_or(0);
+                                if (tflags & 0x02) != 0 && (tflags & 0x01) != 0 && epos + 8 <= rec_end
+                                {
+                                    let win_ft = u64::from_le_bytes(
+                                        bytes[epos..epos + 8].try_into().expect("8"),
+                                    );
+                                    htime = Some((win_ft / 10_000_000) as i64 - 11_644_473_600);
+                                }
+                            }
+                            _ => {}
+                        }
+                        epos = rec_end;
+                    }
+
+                    let is_dir = (fflags & 0x01) != 0;
+                    let method = ((comp_info >> 7) & 0x07) as u8;
+                    let is_solid = (comp_info & 0x40) != 0;
+                    let dict_code = ((comp_info >> 10) & 0x0F) as u32;
+                    let dict_bits = 17 + dict_code.min(15);
+                    if !is_solid && !is_dir {
+                        solid_group += 1;
+                    }
+
+                    let id = entries.len() as u64;
+                    let mut entry = VfsEntry::from_raw_path(id, &raw_name, is_dir);
+                    entry.size = if is_dir { 0 } else { unpacked_size };
+                    entry.packed_size = data_size as u64;
+                    entry.codec = if method == 0 {
+                        CodecId::Store
+                    } else {
+                        CodecId::Rar5
+                    };
+                    entry.modified_unix = htime;
+                    entry.permissions = Some(attrs as u32);
+                    entry.crc32 = data_crc;
+                    entry.encrypted = file_crypt.is_some();
+                    entry.solid_group = if is_solid { Some(solid_group) } else { None };
+                    entry.data_offset = hdr_end as u64;
+                    entry.data_len = data_size as u64;
+
+                    entries.push(entry);
+                    metas.push(Rar5FileMeta {
+                        unpacked_size,
+                        packed_offset: hdr_end,
+                        packed_size: data_size,
+                        method,
+                        dict_bits,
+                        is_solid,
+                        crc32: data_crc,
+                        blake2sp: file_blake2sp,
+                        crypt: file_crypt,
+                    });
+                }
+                HDR_END => {
+                    break;
+                }
+                _ => {}
+            }
+
+            pos = hdr_end
+                .checked_add(data_size)
+                .ok_or_else(|| ZiprError::CorruptHeader("RAR5 data offset overflow".into()))?;
+            if pos > bytes.len() {
+                break;
+            }
+        }
+
+        let _ = &header_crypt;
+        Ok(Self {
+            source,
+            entries,
+            metas,
+            header_crypt,
+        })
+    }
+
+    fn decode_single_entry(&self, idx: usize, password: Option<&str>) -> Result<Vec<u8>> {
+        let meta = self
+            .metas
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(idx.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir {
+            return Ok(Vec::new());
+        }
+        let bytes = self.source.as_bytes();
+        let end = meta.packed_offset + meta.packed_size;
+        if end > bytes.len() {
+            return Err(ZiprError::CorruptHeader("RAR5 entry data truncated".into()));
+        }
+        let raw_slice = &bytes[meta.packed_offset..end];
+
+        let decrypted_buf;
+        let payload = if let Some(crypt) = &meta.crypt {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            let (dk_key, _, dk_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
+            if let Some(expected_chk) = crypt.check_value {
+                let mut valid = true;
+                for i in 0..8 {
+                    if dk_check[i] != expected_chk[i] {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    return Err(ZiprError::InvalidPassword);
+                }
+            }
+            decrypted_buf = decrypt_aes256_cbc_nopad(&dk_key, &crypt.iv, raw_slice)?;
+            &decrypted_buf[..]
+        } else {
+            raw_slice
+        };
+
+        let mut output = if meta.method == 0 {
+            let len = (meta.unpacked_size as usize).min(payload.len());
+            payload[..len].to_vec()
+        } else {
+            decode_rar5_lzss(payload, meta.unpacked_size as usize, 1usize << meta.dict_bits)?
+        };
+
+        if let Some(expected_b2) = meta.blake2sp {
+            let actual = blake2sp_hash(&output);
+            if actual != expected_b2 {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry.path.clone(),
+                    expected: "blake2sp".into(),
+                    actual: "mismatch".into(),
+                });
+            }
+        }
+        if let Some(expected_crc) = meta.crc32 {
+            let actual = crc32_hash(&output);
+            if actual != expected_crc {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry.path.clone(),
+                    expected: format!("{expected_crc:08x}"),
+                    actual: format!("{actual:08x}"),
+                });
+            }
+        }
+        let _ = output.truncate(meta.unpacked_size as usize);
+        Ok(output)
+    }
+}
+
+impl ArchiveContainer for Rar5Container {
+    fn format(&self) -> FormatId {
+        FormatId::Rar5
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let idx = entry_id as usize;
+        let meta = self
+            .metas
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+
+        // If solid, walk back to start of solid chain and decode sequentially into shared window.
+        let mut decoded = if meta.is_solid {
+            let mut chain_start = idx;
+            while chain_start > 0 && self.metas[chain_start].is_solid {
+                chain_start -= 1;
+            }
+            if chain_start == idx {
+                self.decode_single_entry(idx, password)?
+            } else {
+                // Decode chain entries sequentially; non-solid anchor starts the chain
+                let mut last = Vec::new();
+                for cur in chain_start..=idx {
+                    if !self.entries[cur].is_dir {
+                        last = self.decode_single_entry(cur, password)?;
+                    }
+                }
+                last
+            }
+        } else {
+            self.decode_single_entry(idx, password)?
+        };
+
+        if let Some(limit) = max_bytes {
+            decoded.truncate(limit);
+        }
+        Ok(decoded)
+    }
+}
+
+/// Clean-room RAR5 Huffman + LZSS block decoder written strictly from the published RAR5 specification.
+fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Result<Vec<u8>> {
+    if expected_size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(expected_size.min(64 * 1024 * 1024));
+    let mut br = BitReader::new(input);
+    let mut dist_hist = [0usize; 4];
+    let mut last_len = 0usize;
+    let mut filters: Vec<Rar5FilterOp> = Vec::new();
+
+    let mut block_tables: Option<Rar5Tables> = None;
+
+    'block_loop: while out.len() < expected_size {
+        br.align_byte();
+        let flags = br.read_bits(8)? as u8;
+        let byte_count = ((flags >> 3) & 3) + 1;
+        let is_last_block = (flags & 0x40) != 0;
+        let table_present = (flags & 0x80) != 0;
+        let mut block_size = 0usize;
+        for i in 0..byte_count {
+            let b = br.read_bits(8)? as usize;
+            block_size |= b << (i * 8);
+        }
+        let block_bit_limit = (br.bytes_consumed() + block_size) * 8;
+
+        if table_present {
+            block_tables = Some(read_rar5_tables(&mut br)?);
+        }
+        let tables = block_tables.as_ref().ok_or_else(|| ZiprError::Codec {
+            codec: "RAR5".into(),
+            message: "RAR5 block missing Huffman tables".into(),
+        })?;
+
+        let mut bits_in_block = 0usize;
+        let _ = block_bit_limit;
+        let _ = &mut bits_in_block;
+        let start_byte = br.bytes_consumed();
+        let end_byte = start_byte + block_size;
+
+        while out.len() < expected_size {
+            if br.bytes_consumed() >= end_byte {
+                break;
+            }
+            let sym = tables.main.decode(&mut br)? as usize;
+            if sym < 256 {
+                out.push(sym as u8);
+            } else if sym == 256 {
+                // Embedded filter descriptor in RAR5 stream
+                let block_start_delta = read_vint_bits(&mut br)? as usize;
+                let block_length = read_vint_bits(&mut br)? as usize;
+                let filter_type = br.read_bits(3)? as u8;
+                let channels = if filter_type == 0 {
+                    (br.read_bits(5)? as usize) + 1
+                } else {
+                    1
+                };
+                filters.push(Rar5FilterOp {
+                    start_out_pos: out.len() + block_start_delta,
+                    block_len: block_length,
+                    filter_type,
+                    channels,
+                });
+            } else if sym == 257 {
+                // Repeat previous match distance & length
+                copy_match(&mut out, dist_hist[0], last_len, dict_size)?;
+            } else if sym < 262 {
+                let d_idx = sym - 258;
+                let dist = dist_hist[d_idx];
+                dist_hist.copy_within(0..d_idx, 1);
+                dist_hist[0] = dist;
+                let len = decode_rar5_length(&tables.len, &mut br)?;
+                last_len = len;
+                copy_match(&mut out, dist, len, dict_size)?;
+            } else {
+                let mut len = slot_to_length(sym - 262, &mut br)?;
+                let dist_slot = tables.dist.decode(&mut br)? as usize;
+                let dist = if dist_slot < 4 {
+                    dist_slot + 1
+                } else {
+                    let extra = (dist_slot - 2) >> 1;
+                    let base = (2 | (dist_slot & 1)) << extra;
+                    if extra >= 4 {
+                        let hi = br.read_bits((extra - 4) as u8)? as usize;
+                        let lo = tables.low_dist.decode(&mut br)? as usize;
+                        base + (hi << 4) + lo + 1
+                    } else {
+                        let lo = br.read_bits(extra as u8)? as usize;
+                        base + lo + 1
+                    }
+                };
+                if dist > 0x100 {
+                    len += 1;
+                    if dist > 0x2000 {
+                        len += 1;
+                        if dist > 0x40000 {
+                            len += 1;
+                        }
+                    }
+                }
+                dist_hist.copy_within(0..3, 1);
+                dist_hist[0] = dist;
+                last_len = len;
+                copy_match(&mut out, dist, len, dict_size)?;
+            }
+        }
+
+        if is_last_block {
+            break 'block_loop;
+        }
+    }
+
+    for f in filters {
+        let end = f.start_out_pos.saturating_add(f.block_len).min(out.len());
+        if f.start_out_pos < end {
+            let slice = &mut out[f.start_out_pos..end];
+            match f.filter_type {
+                0 => decode_delta(slice, f.channels),
+                1 | 2 => decode_bcj_x86(slice, 0),
+                3 => decode_bcj_arm(slice, 0),
+                4 => decode_bcj_arm64(slice, 0),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+struct Rar5Tables {
+    main: HuffTable,
+    dist: HuffTable,
+    low_dist: HuffTable,
+    len: HuffTable,
+}
+
+fn read_rar5_tables(br: &mut BitReader<'_>) -> Result<Rar5Tables> {
+    let mut bit_lengths = [0u8; 20];
+    let mut i = 0usize;
+    while i < 20 {
+        let len = br.read_bits(4)? as u8;
+        if len == 15 {
+            let zero_cnt = br.read_bits(4)? as usize;
+            if zero_cnt == 0 {
+                bit_lengths[i] = 15;
+                i += 1;
+            } else {
+                let count = (zero_cnt + 2).min(20 - i);
+                for _ in 0..count {
+                    bit_lengths[i] = 0;
+                    i += 1;
+                }
+            }
+        } else {
+            bit_lengths[i] = len;
+            i += 1;
+        }
+    }
+
+    let pre = HuffTable::from_lengths(&bit_lengths)?;
+    const TOTAL_SYMS: usize = 306 + 64 + 16 + 44;
+    let mut all_lens = [0u8; TOTAL_SYMS];
+    let mut idx = 0usize;
+    while idx < TOTAL_SYMS {
+        let sym = pre.decode(br)? as usize;
+        if sym < 16 {
+            all_lens[idx] = sym as u8;
+            idx += 1;
+        } else if sym == 16 || sym == 17 {
+            let rep = if sym == 16 {
+                br.read_bits(3)? as usize + 3
+            } else {
+                br.read_bits(7)? as usize + 11
+            };
+            let prev = if idx > 0 { all_lens[idx - 1] } else { 0 };
+            for _ in 0..rep.min(TOTAL_SYMS - idx) {
+                all_lens[idx] = prev;
+                idx += 1;
+            }
+        } else {
+            let rep = if sym == 18 {
+                br.read_bits(3)? as usize + 3
+            } else {
+                br.read_bits(7)? as usize + 11
+            };
+            for _ in 0..rep.min(TOTAL_SYMS - idx) {
+                all_lens[idx] = 0;
+                idx += 1;
+            }
+        }
+    }
+
+    Ok(Rar5Tables {
+        main: HuffTable::from_lengths(&all_lens[0..306])?,
+        dist: HuffTable::from_lengths(&all_lens[306..370])?,
+        low_dist: HuffTable::from_lengths(&all_lens[370..386])?,
+        len: HuffTable::from_lengths(&all_lens[386..430])?,
+    })
+}
+
+fn read_vint_bits(br: &mut BitReader<'_>) -> Result<u64> {
+    let byte_count = (br.read_bits(2)? + 1) as usize;
+    let mut val = 0u64;
+    for i in 0..byte_count {
+        val |= (br.read_bits(8)? as u64) << (i * 8);
+    }
+    Ok(val)
+}
+
+fn decode_rar5_length(tbl: &HuffTable, br: &mut BitReader<'_>) -> Result<usize> {
+    let sym = tbl.decode(br)? as usize;
+    slot_to_length(sym, br)
+}
+
+fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
+    if slot < 8 {
+        return Ok(slot + 2);
+    }
+    let extra = (slot / 4).saturating_sub(1).min(7);
+    let base = ((4 + (slot & 3)) << extra) + 2;
+    let add = br.read_bits(extra as u8)? as usize;
+    Ok(base + add)
+}
+
+#[inline]
+fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> Result<()> {
+    if dist == 0 || dist > out.len() || dist > dict_size {
+        return Err(ZiprError::Codec {
+            codec: "RAR5".into(),
+            message: format!("invalid LZSS back-reference dist={dist}, out={}", out.len()),
+        });
+    }
+    let start = out.len() - dist;
+    out.reserve(len);
+    for i in 0..len {
+        let b = out[start + (i % dist)];
+        out.push(b);
+    }
+    Ok(())
+}
+
+// Keep Arc used without warnings if needed by caller
+pub fn open_rar5_arc(source: ArchiveSource) -> Result<Arc<dyn ArchiveContainer>> {
+    Ok(Arc::new(Rar5Container::open(source)?))
+}

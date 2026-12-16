@@ -1,0 +1,23 @@
+[package]
+name = "zipr-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zipr-core = { path = "../zipr-core" }
+zipr-codecs = { path = "../zipr-codecs" }
+zipr-format = { path = "../zipr-format" }
+zipr-rar = { path = "../zipr-rar" }
+rayon = { workspace = true }
+flume = { workspace = true }
+crc32fast = { workspace = true }
+blake3 = { workspace = true }
+tar = { workspace = true }
+zip = { workspace = true }
+sevenz-rust2 = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
