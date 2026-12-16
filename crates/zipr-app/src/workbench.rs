@@ -44,7 +44,11 @@ impl ZiprWorkbench {
         if key == "k" && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control) {
             self.model.command_palette_open = !self.model.command_palette_open;
             cx.notify();
-        } else if key == "backspace" && event.keystroke.modifiers.is_empty() {
+        } else if key == "backspace"
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+        {
             if !self.model.current_dir.is_empty() {
                 let parent = self
                     .model
