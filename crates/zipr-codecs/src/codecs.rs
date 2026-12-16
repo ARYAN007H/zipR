@@ -6,7 +6,7 @@ use bzip2::read::BzDecoder;
 use bzip2::write::BzEncoder;
 use flate2::{
     Compression as FlateLevel, Compress, Decompress, FlushCompress, FlushDecompress, Status,
-    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder},
     write::{DeflateEncoder, GzEncoder},
 };
 use lzma_rust2::{Lzma2Reader, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
@@ -293,7 +293,7 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
     let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
-    let mut dec = GzDecoder::new(input);
+    let mut dec = MultiGzDecoder::new(input);
     dec.read_to_end(&mut out)?;
     Ok(out)
 }
