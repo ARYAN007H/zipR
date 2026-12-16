@@ -68,9 +68,9 @@ def get_tool_versions(zipr_bin: str) -> dict:
     return {"zipr": zipr_ver, "7z": z7_ver}
 
 
-def run_timed(cmd: list[str]) -> float:
+def run_timed(cmd: list[str], cwd: Path | None = None) -> float:
     t0 = time.perf_counter()
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(cmd, check=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return time.perf_counter() - t0
 
 
@@ -184,7 +184,7 @@ def bench_parallel_zip_pack(tmp: Path, zipr_bin: str) -> dict:
     out_7z_zip = tmp / "packed_7z.zip"
     out_zipr_zip = tmp / "packed_zipr.zip"
 
-    dt_7z = run_timed(["7z", "a", "-tzip", "-mmt=on", str(out_7z_zip), f"{src}/*"])
+    dt_7z = run_timed(["7z", "a", "-tzip", "-mmt=on", str(out_7z_zip), "."], cwd=src)
     dt_zipr = run_timed([zipr_bin, "pack", "-f", "zip", str(src), str(out_zipr_zip)])
 
     # Verify zipR's ZIP output passes 7-Zip's integrity test!
@@ -211,7 +211,7 @@ def bench_zipr_vs_7z_corpus(tmp: Path, zipr_bin: str) -> list[dict]:
     arch_zipr_zstd = tmp / "corpus_zstd.zipr"
     arch_zipr_lz4 = tmp / "corpus_lz4.zipr"
 
-    dt_pack_7z = run_timed(["7z", "a", "-t7z", "-mmt=on", str(arch_7z), f"{src}/*"])
+    dt_pack_7z = run_timed(["7z", "a", "-t7z", "-mmt=on", str(arch_7z), "."], cwd=src)
     dt_pack_zstd = run_timed([zipr_bin, "pack", "-f", "zipr", "--codec", "zstd", str(src), str(arch_zipr_zstd)])
     dt_pack_lz4 = run_timed([zipr_bin, "pack", "-f", "zipr", "--codec", "lz4", str(src), str(arch_zipr_lz4)])
 
@@ -226,7 +226,8 @@ def bench_zipr_vs_7z_corpus(tmp: Path, zipr_bin: str) -> list[dict]:
     assert count_files(str(out_7z)) == count_files(str(out_zstd)) == count_files(str(out_lz4)) == 2000
 
     # Instant listing & single-file random preview/extract from compressed archive
-    target_entry = "pkg_31/mod_14/file_1999.rs"
+    # File 1999: 1999 % 32 == 15, (1999 // 32) % 16 == 14 -> pkg_15/mod_14/file_1999.rs
+    target_entry = "pkg_15/mod_14/file_1999.rs"
     dt_list_7z = run_timed(["7z", "l", str(arch_7z)])
     dt_list_zipr = run_timed([zipr_bin, "list", str(arch_zipr_zstd)])
 

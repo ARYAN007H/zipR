@@ -20,7 +20,6 @@ const FLAG_UTF8: u16 = 1 << 11;
 
 struct PreparedZipEntry {
     name_bytes: Vec<u8>,
-    is_dir: bool,
     method: u16,
     crc32: u32,
     raw_size: u64,
@@ -43,7 +42,6 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                 let ext_attr = ((item.permissions.unwrap_or(0o755) & 0o777) << 16) | 0x10;
                 return Ok(PreparedZipEntry {
                     name_bytes: path.into_bytes(),
-                    is_dir: true,
                     method: METHOD_STORE,
                     crc32: 0,
                     raw_size: 0,
@@ -69,7 +67,6 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
 
             Ok(PreparedZipEntry {
                 name_bytes: path.into_bytes(),
-                is_dir: false,
                 method,
                 crc32,
                 raw_size,
