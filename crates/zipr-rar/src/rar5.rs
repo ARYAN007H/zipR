@@ -1,11 +1,19 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
+use rayon::prelude::*;
 use zipr_codecs::{
     blake2sp_hash, crc32_hash, decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta,
     decrypt_aes256_cbc_nopad, derive_rar5_keys,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, VfsEntry, ZiprError,
+    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
+    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, prepare_extract_targets,
+    unique_rename_path,
 };
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
@@ -417,6 +425,117 @@ impl ArchiveContainer for Rar5Container {
         }
         Ok(decoded)
     }
+
+    fn extract_to(
+        &self,
+        options: &ExtractOptions,
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+    ) -> Result<ExtractSummary> {
+        let start = Instant::now();
+        let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
+
+        let total_files = file_targets.len() as u64;
+        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let completed_files = AtomicU64::new(0);
+        let processed_bytes = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let files_extracted = AtomicU64::new(0);
+
+        // Partition non-solid entries (parallel) vs solid chains (each chain decoded once in O(N)).
+        let mut non_solid = Vec::new();
+        let mut solid_chains: Vec<Vec<(&VfsEntry, &std::path::PathBuf)>> = Vec::new();
+        let mut cur_chain: Vec<(&VfsEntry, &std::path::PathBuf)> = Vec::new();
+
+        for (entry, target_ref) in &file_targets {
+            let idx = entry.id as usize;
+            if self.metas[idx].is_solid {
+                cur_chain.push((*entry, target_ref));
+            } else {
+                if !cur_chain.is_empty() {
+                    solid_chains.push(std::mem::take(&mut cur_chain));
+                }
+                non_solid.push((*entry, target_ref));
+            }
+        }
+        if !cur_chain.is_empty() {
+            solid_chains.push(cur_chain);
+        }
+
+        let write_entry = |entry: &VfsEntry, target_ref: &Path| -> Result<()> {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let target_owned;
+            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
+                match options.conflict {
+                    ConflictPolicy::Skip => {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    ConflictPolicy::Rename => {
+                        target_owned = unique_rename_path(target_ref);
+                        &target_owned
+                    }
+                    ConflictPolicy::Overwrite => target_ref,
+                }
+            } else {
+                target_ref
+            };
+
+            let data = self.decode_single_entry(entry.id as usize, options.password.as_deref())?;
+            let mut f = File::create(target)?;
+            f.write_all(&data)?;
+
+            #[cfg(unix)]
+            if options.preserve_permissions {
+                if let Some(mode) = entry.permissions {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = mode & 0o777;
+                    if safe_mode != 0 {
+                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
+                    }
+                }
+            }
+
+            let len = data.len() as u64;
+            let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
+            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+            files_extracted.fetch_add(1, Ordering::Relaxed);
+
+            if let Some(tx) = progress
+                && (done_f.is_multiple_of(64) || done_f == total_files)
+            {
+                let _ = tx.try_send(ProgressUpdate {
+                    completed_files: done_f,
+                    total_files,
+                    processed_bytes: done_b,
+                    total_bytes,
+                    current_entry: entry.path.clone(),
+                });
+            }
+            Ok(())
+        };
+
+        rayon::try_join(
+            || non_solid.par_iter().try_for_each(|(e, t)| write_entry(e, t)),
+            || {
+                solid_chains.par_iter().try_for_each(|chain| {
+                    for &(e, t) in chain {
+                        write_entry(e, t)?;
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+
+        Ok(ExtractSummary {
+            files_extracted: files_extracted.load(Ordering::Relaxed),
+            dirs_created,
+            bytes_written: processed_bytes.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 /// Clean-room RAR5 Huffman + LZSS block decoder written strictly from the published RAR5 specification.
@@ -643,7 +762,7 @@ fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
     Ok(base + add)
 }
 
-#[inline]
+#[inline(always)]
 fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> Result<()> {
     if dist == 0 || dist > out.len() || dist > dict_size {
         return Err(ZiprError::Codec {
@@ -652,10 +771,24 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> R
         });
     }
     let start = out.len() - dist;
-    out.reserve(len);
-    for i in 0..len {
-        let b = out[start + (i % dist)];
-        out.push(b);
+    if dist >= len {
+        // Non-overlapping match: pure memcpy
+        out.extend_from_within(start..start + len);
+    } else if dist == 1 {
+        // Run-length byte repeat: pure memset
+        let byte = out[start];
+        out.resize(out.len() + len, byte);
+    } else {
+        // Overlapping copy via geometric doubling (O(log(len/dist)) memcpys)
+        let mut remaining = len;
+        let mut avail = dist;
+        while remaining > 0 {
+            let take = remaining.min(avail);
+            let cur_start = out.len() - dist;
+            out.extend_from_within(cur_start..cur_start + take);
+            remaining -= take;
+            avail += take;
+        }
     }
     Ok(())
 }

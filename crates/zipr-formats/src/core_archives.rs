@@ -32,16 +32,153 @@ enum FastZipMethod {
 
 #[derive(Debug, Clone, Copy)]
 struct ZipEntryMeta {
-    data_start: usize,
+    lfh_or_data_offset: usize,
+    resolve_lfh: bool,
     compressed_size: usize,
     uncompressed_size: usize,
     method: FastZipMethod,
     encrypted: bool,
 }
 
+impl ZipEntryMeta {
+    #[inline(always)]
+    fn data_start(&self, bytes: &[u8]) -> Result<usize> {
+        if !self.resolve_lfh {
+            return Ok(self.lfh_or_data_offset);
+        }
+        let off = self.lfh_or_data_offset;
+        if off + 30 > bytes.len() || &bytes[off..off + 4] != b"PK\x03\x04" {
+            return Err(ZiprError::CorruptHeader(
+                "invalid PKZIP local file header".into(),
+            ));
+        }
+        let fname_len = u16::from_le_bytes([bytes[off + 26], bytes[off + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[off + 28], bytes[off + 29]]) as usize;
+        Ok(off + 30 + fname_len + extra_len)
+    }
+}
+
+/// Fast zero-copy PKZIP Central Directory parser: reads EOCD + CD once linearly
+/// without touching any Local File Header during `open()`, letting worker threads
+/// compute exact payload slices in parallel during extraction.
+fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let min_off = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    let mut p = bytes.len() - 22;
+    loop {
+        if bytes[p] == 0x50
+            && bytes[p + 1] == 0x4B
+            && bytes[p + 2] == 0x05
+            && bytes[p + 3] == 0x06
+        {
+            let comment_len = u16::from_le_bytes([bytes[p + 20], bytes[p + 21]]) as usize;
+            if p + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(p);
+                break;
+            }
+        }
+        if p <= min_off {
+            break;
+        }
+        p -= 1;
+    }
+    let eocd = eocd_pos?;
+    let disk_no = u16::from_le_bytes([bytes[eocd + 4], bytes[eocd + 5]]);
+    let cd_disk = u16::from_le_bytes([bytes[eocd + 6], bytes[eocd + 7]]);
+    let disk_entries = u16::from_le_bytes([bytes[eocd + 8], bytes[eocd + 9]]);
+    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+    let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().ok()?) as usize;
+    let cd_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().ok()?) as usize;
+
+    if disk_no != 0
+        || cd_disk != 0
+        || disk_entries != total_entries
+        || total_entries == u16::MAX
+        || cd_size == u32::MAX as usize
+        || cd_offset == u32::MAX as usize
+        || cd_offset.checked_add(cd_size)? > eocd
+    {
+        return None;
+    }
+
+    let count = total_entries as usize;
+    let mut entries = Vec::with_capacity(count);
+    let mut metas = Vec::with_capacity(count);
+    let mut cur = cd_offset;
+    let cd_end = cd_offset + cd_size;
+
+    for i in 0..count {
+        if cur + 46 > cd_end || &bytes[cur..cur + 4] != b"PK\x01\x02" {
+            return None;
+        }
+        let flags = u16::from_le_bytes([bytes[cur + 8], bytes[cur + 9]]);
+        let method_raw = u16::from_le_bytes([bytes[cur + 10], bytes[cur + 11]]);
+        let crc32 = u32::from_le_bytes(bytes[cur + 16..cur + 20].try_into().ok()?);
+        let comp_u32 = u32::from_le_bytes(bytes[cur + 20..cur + 24].try_into().ok()?);
+        let uncomp_u32 = u32::from_le_bytes(bytes[cur + 24..cur + 28].try_into().ok()?);
+        let fname_len = u16::from_le_bytes([bytes[cur + 28], bytes[cur + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cur + 30], bytes[cur + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cur + 32], bytes[cur + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes(bytes[cur + 38..cur + 42].try_into().ok()?);
+        let lfh_u32 = u32::from_le_bytes(bytes[cur + 42..cur + 46].try_into().ok()?);
+
+        if (flags & 0x0001) != 0
+            || comp_u32 == u32::MAX
+            || uncomp_u32 == u32::MAX
+            || lfh_u32 == u32::MAX
+        {
+            return None;
+        }
+
+        let name_start = cur + 46;
+        let next = name_start + fname_len + extra_len + comment_len;
+        if next > cd_end {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&bytes[name_start..name_start + fname_len]).ok()?;
+        let is_dir = raw_name.ends_with('/');
+
+        let (codec, fast_method) = match method_raw {
+            0 => (CodecId::Store, FastZipMethod::Store),
+            8 => (CodecId::Deflate, FastZipMethod::Deflate),
+            9 => (CodecId::Deflate64, FastZipMethod::Fallback),
+            12 => (CodecId::Bzip2, FastZipMethod::Bzip2),
+            14 => (CodecId::Lzma, FastZipMethod::Fallback),
+            93 => (CodecId::Zstd, FastZipMethod::Zstd),
+            _ => (CodecId::Unknown, FastZipMethod::Fallback),
+        };
+
+        let mut entry = VfsEntry::from_raw_path(i as u64, raw_name, is_dir);
+        entry.size = if is_dir { 0 } else { uncomp_u32 as u64 };
+        entry.packed_size = comp_u32 as u64;
+        entry.crc32 = Some(crc32);
+        entry.permissions = Some(ext_attr >> 16).filter(|&m| m != 0);
+        entry.encrypted = false;
+        entry.codec = codec;
+        entry.data_offset = lfh_u32 as u64;
+        entry.data_len = comp_u32 as u64;
+
+        metas.push(ZipEntryMeta {
+            lfh_or_data_offset: lfh_u32 as usize,
+            resolve_lfh: true,
+            compressed_size: comp_u32 as usize,
+            uncompressed_size: entry.size as usize,
+            method: fast_method,
+            encrypted: false,
+        });
+        entries.push(entry);
+        cur = next;
+    }
+
+    Some((entries, metas))
+}
+
 /// High-throughput ZIP container:
-/// Parses central directory & local file `data_start` offsets ONCE on open(),
-/// enabling lock-free O(1) slice decompression across Rayon threads via SIMD `zlib-rs`.
+/// Parses central directory ONCE on `open()` without seeking Local File Headers,
+/// enabling lock-free O(1) parallel slice decompression across Rayon threads via SIMD `zlib-rs`.
 pub struct ZipContainer {
     source: ArchiveSource,
     entries: Vec<VfsEntry>,
@@ -51,6 +188,14 @@ pub struct ZipContainer {
 impl ZipContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
         let bytes = source.as_bytes();
+        if let Some((entries, metas)) = try_fast_open_zip(bytes) {
+            return Ok(Self {
+                source,
+                entries,
+                metas,
+            });
+        }
+
         let mut archive = ZipArchive::new(Cursor::new(bytes))
             .map_err(|e| ZiprError::CorruptHeader(format!("ZIP header error: {e}")))?;
         let count = archive.len();
@@ -99,7 +244,8 @@ impl ZipContainer {
             };
 
             metas.push(ZipEntryMeta {
-                data_start,
+                lfh_or_data_offset: data_start,
+                resolve_lfh: false,
                 compressed_size: file.compressed_size() as usize,
                 uncompressed_size: entry.size as usize,
                 method: fast_method,
@@ -148,13 +294,14 @@ impl ArchiveContainer for ZipContainer {
         let bytes = self.source.as_bytes();
         // Fast O(1) lock-free path for unencrypted standard ZIP methods
         if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
-            let end = meta.data_start.saturating_add(meta.compressed_size);
+            let data_start = meta.data_start(bytes)?;
+            let end = data_start.saturating_add(meta.compressed_size);
             if end > bytes.len() {
                 return Err(ZiprError::CorruptHeader(
                     "ZIP entry compressed slice out of bounds".into(),
                 ));
             }
-            let raw = &bytes[meta.data_start..end];
+            let raw = &bytes[data_start..end];
             let mut decoded = match meta.method {
                 FastZipMethod::Store => {
                     let take = max_bytes.unwrap_or(raw.len()).min(raw.len());
@@ -217,19 +364,23 @@ impl ArchiveContainer for ZipContainer {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     return Err(ZiprError::Cancelled);
                 }
-                let mut target = target_ref.clone();
-                if options.conflict != ConflictPolicy::Overwrite && target.exists() {
-                    match options.conflict {
-                        ConflictPolicy::Skip => {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            return Ok(());
+                let target_owned: PathBuf;
+                let target: &std::path::Path =
+                    if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
+                        match options.conflict {
+                            ConflictPolicy::Skip => {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            ConflictPolicy::Rename => {
+                                target_owned = unique_rename_path(target_ref);
+                                &target_owned
+                            }
+                            ConflictPolicy::Overwrite => target_ref.as_path(),
                         }
-                        ConflictPolicy::Rename => {
-                            target = unique_rename_path(&target);
-                        }
-                        ConflictPolicy::Overwrite => {}
-                    }
-                }
+                    } else {
+                        target_ref.as_path()
+                    };
 
                 let idx = entry.id as usize;
                 let meta = &self.metas[idx];
@@ -237,13 +388,14 @@ impl ArchiveContainer for ZipContainer {
                 let written_len: u64 = if !meta.encrypted
                     && !matches!(meta.method, FastZipMethod::Fallback)
                 {
-                    let end = meta.data_start.saturating_add(meta.compressed_size);
+                    let data_start = meta.data_start(bytes)?;
+                    let end = data_start.saturating_add(meta.compressed_size);
                     if end > bytes.len() {
                         return Err(ZiprError::CorruptHeader(
                             "ZIP entry compressed slice out of bounds".into(),
                         ));
                     }
-                    let raw = &bytes[meta.data_start..end];
+                    let raw = &bytes[data_start..end];
                     match meta.method {
                         FastZipMethod::Store => {
                             if options.verify_checksums
@@ -258,7 +410,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            let mut f = File::create(&target)?;
+                            let mut f = File::create(target)?;
                             f.write_all(raw)?;
                             raw.len() as u64
                         }
@@ -281,7 +433,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            let mut f = File::create(&target)?;
+                            let mut f = File::create(target)?;
                             f.write_all(scratch)?;
                             scratch.len() as u64
                         }
@@ -300,7 +452,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            fs::write(&target, &decoded)?;
+                            fs::write(target, &decoded)?;
                             decoded.len() as u64
                         }
                         FastZipMethod::Bzip2 => {
@@ -321,7 +473,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            fs::write(&target, &decoded)?;
+                            fs::write(target, &decoded)?;
                             decoded.len() as u64
                         }
                         FastZipMethod::Fallback => unreachable!(),
@@ -341,7 +493,7 @@ impl ArchiveContainer for ZipContainer {
                             });
                         }
                     }
-                    fs::write(&target, &data)?;
+                    fs::write(target, &data)?;
                     data.len() as u64
                 };
 
@@ -352,7 +504,7 @@ impl ArchiveContainer for ZipContainer {
                         let safe_mode = mode & 0o777;
                         if safe_mode != 0 {
                             let _ =
-                                fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
+                                fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
                         }
                     }
                 }

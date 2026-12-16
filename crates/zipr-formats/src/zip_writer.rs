@@ -120,17 +120,19 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
             local_offset,
         });
 
-        w.write_all(&LOCAL_FILE_SIG.to_le_bytes())?;
-        w.write_all(&version_needed.to_le_bytes())?;
-        w.write_all(&FLAG_UTF8.to_le_bytes())?;
-        w.write_all(&entry.method.to_le_bytes())?;
-        w.write_all(&dos_time.to_le_bytes())?;
-        w.write_all(&dos_date.to_le_bytes())?;
-        w.write_all(&entry.crc32.to_le_bytes())?;
-        w.write_all(&lfh_comp.to_le_bytes())?;
-        w.write_all(&lfh_raw.to_le_bytes())?;
-        w.write_all(&(entry.name_bytes.len() as u16).to_le_bytes())?;
-        w.write_all(&extra_len.to_le_bytes())?;
+        let mut hdr = [0u8; 30];
+        hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
+        hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
+        hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+        hdr[8..10].copy_from_slice(&entry.method.to_le_bytes());
+        hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
+        hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
+        hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&lfh_comp.to_le_bytes());
+        hdr[22..26].copy_from_slice(&lfh_raw.to_le_bytes());
+        hdr[26..28].copy_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
+        hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
+        w.write_all(&hdr)?;
         w.write_all(&entry.name_bytes)?;
         if need_zip64_local {
             w.write_all(&ZIP64_EXTRA_ID.to_le_bytes())?;

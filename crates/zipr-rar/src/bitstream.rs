@@ -34,8 +34,19 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn refill(&mut self) {
+        if self.bit_count <= 32 && self.byte_pos + 4 <= self.data.len() {
+            let chunk = u32::from_be_bytes([
+                self.data[self.byte_pos],
+                self.data[self.byte_pos + 1],
+                self.data[self.byte_pos + 2],
+                self.data[self.byte_pos + 3],
+            ]);
+            self.bit_buf = (self.bit_buf << 32) | (chunk as u64);
+            self.byte_pos += 4;
+            self.bit_count += 32;
+        }
         while self.bit_count <= 56 && self.byte_pos < self.data.len() {
             self.bit_buf = (self.bit_buf << 8) | (self.data[self.byte_pos] as u64);
             self.byte_pos += 1;
@@ -101,6 +112,9 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const QUICK_BITS: u8 = 11;
+const QUICK_SIZE: usize = 1 << QUICK_BITS;
+
 /// Canonical prefix Huffman table supporting up to 15-bit code lengths.
 #[derive(Clone)]
 pub struct HuffTable {
@@ -109,8 +123,8 @@ pub struct HuffTable {
     max_code: [i64; 16],
     val_ptr: [usize; 16],
     symbols: Vec<u16>,
-    quick_sym: [u16; 1024],
-    quick_len: [u8; 1024],
+    quick_sym: [u16; QUICK_SIZE],
+    quick_len: [u8; QUICK_SIZE],
 }
 
 impl HuffTable {
@@ -168,11 +182,11 @@ impl HuffTable {
             }
         }
 
-        let mut quick_sym = [0u16; 1024];
-        let mut quick_len = [0u8; 1024];
+        let mut quick_sym = [0u16; QUICK_SIZE];
+        let mut quick_len = [0u8; QUICK_SIZE];
         for (sym, &(scode, len)) in sym_codes.iter().enumerate() {
-            if len > 0 && len <= 10 {
-                let shift = 10 - len;
+            if len > 0 && len <= QUICK_BITS {
+                let shift = QUICK_BITS - len;
                 let base = (scode as usize) << shift;
                 let fill = 1usize << shift;
                 for i in 0..fill {
@@ -193,7 +207,7 @@ impl HuffTable {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
         if self.max_len == 0 {
             return Err(ZiprError::Codec {
@@ -201,11 +215,11 @@ impl HuffTable {
                 message: "empty Huffman table".into(),
             });
         }
-        let peek10 = br.peek_bits(10) as usize;
-        let qlen = self.quick_len[peek10];
+        let peek = br.peek_bits(QUICK_BITS) as usize;
+        let qlen = self.quick_len[peek];
         if qlen != 0 {
             br.skip_bits(qlen);
-            return Ok(self.quick_sym[peek10]);
+            return Ok(self.quick_sym[peek]);
         }
 
         let mut code = 0i64;

@@ -32,8 +32,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install 7-Zip baseline
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+      - name: Install 7-Zip & unrar baselines
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full unrar rar || sudo apt-get install -y p7zip-full
 
       - name: Check formatting (advisory)
         run: cargo fmt --all -- --check || true

@@ -281,19 +281,22 @@ pub trait ArchiveContainer: Send + Sync {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let mut target = target_ref.clone();
-            if options.conflict != ConflictPolicy::Overwrite && target.exists() {
+            let target_owned: PathBuf;
+            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
                 match options.conflict {
                     ConflictPolicy::Skip => {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
                     ConflictPolicy::Rename => {
-                        target = unique_rename_path(&target);
+                        target_owned = unique_rename_path(target_ref);
+                        &target_owned
                     }
-                    ConflictPolicy::Overwrite => {}
+                    ConflictPolicy::Overwrite => target_ref.as_path(),
                 }
-            }
+            } else {
+                target_ref.as_path()
+            };
 
             let data = self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
             if options.verify_checksums {
@@ -319,14 +322,14 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
-            fs::write(&target, &data)?;
+            fs::write(target, &data)?;
             #[cfg(unix)]
             if options.preserve_permissions {
                 if let Some(mode) = entry.permissions {
                     use std::os::unix::fs::PermissionsExt;
                     let safe_mode = mode & 0o777;
                     if safe_mode != 0 {
-                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
+                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
                     }
                 }
             }
@@ -448,6 +451,15 @@ impl VfsMountStack {
 pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
     if entry_path.contains('\0') {
         return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+    }
+    // Zero-allocation fast path for clean forward-slash relative VFS paths
+    if !entry_path.is_empty()
+        && !entry_path.starts_with('/')
+        && !entry_path.contains('\\')
+        && !entry_path.contains("..")
+        && !entry_path.contains(':')
+    {
+        return Ok(dest_dir.join(entry_path));
     }
     let normalized = entry_path.replace('\\', "/");
     let rel = Path::new(&normalized);

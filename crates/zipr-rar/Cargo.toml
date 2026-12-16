@@ -8,3 +8,5 @@ license.workspace = true
 zipr-core = { path = "../zipr-core" }
 zipr-codecs = { path = "../zipr-codecs" }
 crc32fast = { workspace = true }
+rayon = { workspace = true }
+flume = { workspace = true }
