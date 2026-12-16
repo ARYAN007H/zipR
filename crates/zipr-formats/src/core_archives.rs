@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -621,9 +621,9 @@ impl ArchiveContainer for SevenZContainer {
             .as_deref()
             .map(SevenZPassword::from)
             .unwrap_or_else(SevenZPassword::empty);
-        let block_threads = if needed_blocks.len() <= 1 {
+        let block_threads: u32 = if needed_blocks.len() <= 1 {
             std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(|n| n.get() as u32)
                 .unwrap_or(4)
         } else {
             1
