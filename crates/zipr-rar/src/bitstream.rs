@@ -110,6 +110,11 @@ impl<'a> BitReader<'a> {
     pub fn bytes_consumed(&self) -> usize {
         self.byte_pos.saturating_sub((self.bit_count / 8) as usize)
     }
+
+    #[inline(always)]
+    pub fn bit_position(&self) -> usize {
+        (self.byte_pos * 8).saturating_sub(self.bit_count as usize)
+    }
 }
 
 const QUICK_BITS: u8 = 11;

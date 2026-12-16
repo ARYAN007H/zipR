@@ -556,15 +556,35 @@ fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Res
     'block_loop: while out.len() < expected_size {
         br.align_byte();
         let flags = br.read_bits(8)? as u8;
-        let byte_count = ((flags >> 3) & 3) + 1;
+        let bit_size = ((flags & 0x07) + 1) as usize;
+        let byte_count = ((flags >> 3) & 0x03) + 1;
+        if byte_count > 3 {
+            return Err(ZiprError::CorruptHeader(
+                "RAR5 block header byte count exceeds 3".into(),
+            ));
+        }
         let is_last_block = (flags & 0x40) != 0;
         let table_present = (flags & 0x80) != 0;
+        let saved_checksum = br.read_bits(8)? as u8;
+
         let mut block_size = 0usize;
+        let mut calc_check = 0x5Au8 ^ flags;
         for i in 0..byte_count {
-            let b = br.read_bits(8)? as usize;
-            block_size |= b << (i * 8);
+            let b = br.read_bits(8)? as u8;
+            calc_check ^= b;
+            block_size |= (b as usize) << (i * 8);
         }
-        let block_bit_limit = (br.bytes_consumed() + block_size) * 8;
+        if calc_check != saved_checksum {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: "<rar5-block>".into(),
+                expected: format!("{saved_checksum:02x}"),
+                actual: format!("{calc_check:02x}"),
+            });
+        }
+
+        let block_start_bit = br.bit_position();
+        let block_total_bits = block_size.saturating_sub(1) * 8 + bit_size;
+        let block_end_bit = block_start_bit + block_total_bits;
 
         if table_present {
             block_tables = Some(read_rar5_tables(&mut br)?);
@@ -574,16 +594,7 @@ fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Res
             message: "RAR5 block missing Huffman tables".into(),
         })?;
 
-        let mut bits_in_block = 0usize;
-        let _ = block_bit_limit;
-        let _ = &mut bits_in_block;
-        let start_byte = br.bytes_consumed();
-        let end_byte = start_byte + block_size;
-
-        while out.len() < expected_size {
-            if br.bytes_consumed() >= end_byte {
-                break;
-            }
+        while out.len() < expected_size && br.bit_position() < block_end_bit {
             let sym = tables.main.decode(&mut br)? as usize;
             if sym < 256 {
                 out.push(sym as u8);
@@ -758,7 +769,7 @@ fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
     if slot < 8 {
         return Ok(slot + 2);
     }
-    let extra = (slot / 4).saturating_sub(1).min(7);
+    let extra = (slot / 4).saturating_sub(1);
     let base = ((4 + (slot & 3)) << extra) + 2;
     let add = br.read_bits(extra as u8)? as usize;
     Ok(base + add)
@@ -798,4 +809,84 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> R
 // Keep Arc used without warnings if needed by caller
 pub fn open_rar5_arc(source: ArchiveSource) -> Result<Arc<dyn ArchiveContainer>> {
     Ok(Arc::new(Rar5Container::open(source)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+        fn write_bits(&mut self, val: u32, n: u8) {
+            for shift in (0..n).rev() {
+                let bit = ((val >> shift) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+        fn finish(mut self) -> (Vec<u8>, usize) {
+            let bit_size = if self.used == 0 { 8 } else { self.used as usize };
+            if self.used > 0 {
+                self.cur <<= 8 - self.used;
+                self.bytes.push(self.cur);
+            }
+            (self.bytes, bit_size)
+        }
+    }
+
+    #[test]
+    fn decode_compressed_rar5_block_with_checksum() {
+        // Build minimal canonical pre-code: sym 0 (len 2), sym 1 (len 2), sym 18 (len 2), sym 19 (len 2)
+        // Codes: 0->00, 1->01, 18->10, 19->11
+        let mut bw = BitWriter::new();
+        for s in 0..20usize {
+            let l = if matches!(s, 0 | 1 | 18 | 19) { 2 } else { 0 };
+            bw.write_bits(l, 4);
+        }
+        // Encode 430 symbol lengths: first 256 literals all length 8 -> we just set 'A' (65) and 'B' (66) to len 1!
+        // Zero 65 times via sym 18 (rep=3..10): 65 = 10*6 + 5 => write sym 19?
+        // Actually sym 19 takes 7 bits (rep 11..138): zero 65 = 11 + 54 => sym 19 (11), 54 (7 bits)
+        bw.write_bits(3, 2); // sym 19 (zeros 11..138)
+        bw.write_bits(65 - 11, 7);
+        bw.write_bits(1, 2); // sym 1 (len 1 for 'A'=65)
+        bw.write_bits(1, 2); // sym 1 (len 1 for 'B'=66)
+        // Remaining zeros: 430 - 67 = 363 = 138 + 138 + 87
+        bw.write_bits(3, 2);
+        bw.write_bits(127, 7); // 138
+        bw.write_bits(3, 2);
+        bw.write_bits(127, 7); // 138
+        bw.write_bits(3, 2);
+        bw.write_bits(87 - 11, 7);
+        // Payload: 'A' (bit 0), 'B' (bit 1), 'A' (bit 0) -> "ABA"
+        bw.write_bits(0, 1);
+        bw.write_bits(1, 1);
+        bw.write_bits(0, 1);
+
+        let (payload, bit_size) = bw.finish();
+        let block_size = payload.len();
+        let flags: u8 = 0x80 | 0x40 | ((bit_size as u8 - 1) & 7); // byte_count = 1 (bits 3..4 = 0)
+        let checksum = 0x5Au8 ^ flags ^ (block_size as u8);
+        let mut full = vec![flags, checksum, block_size as u8];
+        full.extend_from_slice(&payload);
+
+        let decoded = decode_rar5_lzss(&full, 3, 1 << 17).unwrap();
+        assert_eq!(decoded, b"ABA");
+    }
 }

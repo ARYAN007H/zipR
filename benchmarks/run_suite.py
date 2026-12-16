@@ -83,7 +83,11 @@ def get_tool_versions(zipr_bin: str) -> dict:
 
 def run_timed(cmd: list[str], cwd: Path | None = None) -> float:
     t0 = time.perf_counter()
-    subprocess.run(cmd, check=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        if res.stderr:
+            print(f"[cmd stderr] {' '.join(cmd)}:\n{res.stderr}", file=sys.stderr)
+        raise subprocess.CalledProcessError(res.returncode, cmd, stderr=res.stderr)
     return time.perf_counter() - t0
 
 
