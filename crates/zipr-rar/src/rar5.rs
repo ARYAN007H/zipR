@@ -517,9 +517,9 @@ impl ArchiveContainer for Rar5Container {
         };
 
         let (res_non_solid, res_solid) = rayon::join(
-            || non_solid.par_iter().try_for_each(|(e, t)| write_entry(e, t)),
-            || {
-                solid_chains.par_iter().try_for_each(|chain| {
+            || -> Result<()> { non_solid.par_iter().try_for_each(|(e, t)| write_entry(e, t)) },
+            || -> Result<()> {
+                solid_chains.par_iter().try_for_each(|chain| -> Result<()> {
                     for &(e, t) in chain {
                         write_entry(e, t)?;
                     }
