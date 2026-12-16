@@ -212,7 +212,7 @@ impl ZiprRegistry {
                 return Err(ZiprError::Cancelled);
             }
             let entry = &entries[*idx];
-            let data = container.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
+            let data = container.read_entry_arc(entry.id, options.password.as_deref())?;
 
             if options.verify_checksums {
                 if let Some(expected_crc) = entry.crc32 {
@@ -238,8 +238,8 @@ impl ZiprRegistry {
             }
 
             if depth < max_depth && is_extractable_nested_archive(&entry.name, &data).is_some() {
-                let nested_src = ArchiveSource::from_bytes(entry.name.clone(), data);
-                if let Ok(nested) = self.open_source(nested_src.clone(), options.password.as_deref()) {
+                let nested_src = ArchiveSource::from_arc(entry.name.clone(), Arc::clone(&data));
+                if let Ok(nested) = self.open_source(nested_src, options.password.as_deref()) {
                     let nested_dir_name = strip_nested_ext(&entry.name);
                     let nested_dest = target
                         .parent()
@@ -285,9 +285,8 @@ impl ZiprRegistry {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                let bytes = nested_src.as_bytes();
-                write_fast_file(target, bytes)?;
-                bytes_written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                write_fast_file(target, &data)?;
+                bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
                 files_extracted.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }

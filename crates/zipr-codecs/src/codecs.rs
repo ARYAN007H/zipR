@@ -231,7 +231,67 @@ pub fn compress_gzip(input: &[u8], level: u32) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
+fn parse_rfc1952_header(input: &[u8]) -> Option<usize> {
+    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 0x08 {
+        return None;
+    }
+    let flg = input[3];
+    if flg & 0xe0 != 0 {
+        return None;
+    }
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        if pos + 2 > input.len() {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+        pos = pos.checked_add(2 + xlen)?;
+    }
+    if flg & 0x08 != 0 {
+        let nul = input.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos += nul + 1;
+    }
+    if flg & 0x10 != 0 {
+        let nul = input.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos += nul + 1;
+    }
+    if flg & 0x02 != 0 {
+        pos = pos.checked_add(2)?;
+    }
+    if pos + 8 > input.len() {
+        return None;
+    }
+    Some(pos)
+}
+
 pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {
+    if let Some(deflate_start) = parse_rfc1952_header(input) {
+        let trailer = &input[input.len() - 8..];
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_isize =
+            u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]) as usize;
+        if expected_isize <= 768 * 1024 * 1024 {
+            let compressed = &input[deflate_start..input.len() - 8];
+            let mut out = Vec::with_capacity(expected_isize);
+            let mut dec = Decompress::new(false);
+            if let Ok(Status::StreamEnd) =
+                dec.decompress_vec(compressed, &mut out, FlushDecompress::Finish)
+            {
+                let consumed_all = dec.total_in() as usize == compressed.len();
+                let matches_len = (out.len() as u32) == (expected_isize as u32);
+                if consumed_all && matches_len {
+                    let actual_crc = crate::crypto::crc32_hash(&out);
+                    if actual_crc != expected_crc {
+                        return Err(ZiprError::Codec {
+                            codec: "Gzip".into(),
+                            message: "gzip CRC32 mismatch".into(),
+                        });
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+    }
     let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
     let mut dec = GzDecoder::new(input);
     dec.read_to_end(&mut out)?;

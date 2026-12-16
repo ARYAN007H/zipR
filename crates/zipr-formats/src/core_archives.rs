@@ -977,19 +977,22 @@ impl ArchiveContainer for TarContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let mut target = target_ref.clone();
-            if options.conflict != ConflictPolicy::Overwrite && target.exists() {
+            let target_owned: PathBuf;
+            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
                 match options.conflict {
                     ConflictPolicy::Skip => {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
                     ConflictPolicy::Rename => {
-                        target = unique_rename_path(&target);
+                        target_owned = unique_rename_path(target_ref);
+                        &target_owned
                     }
-                    ConflictPolicy::Overwrite => {}
+                    ConflictPolicy::Overwrite => target_ref.as_path(),
                 }
-            }
+            } else {
+                target_ref.as_path()
+            };
 
             let span = &self.spans[entry.id as usize];
             let end = span.offset.saturating_add(span.size).min(bytes.len());
@@ -997,7 +1000,7 @@ impl ArchiveContainer for TarContainer {
                 return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
             }
             let slice = &bytes[span.offset..end];
-            let mut f = File::create(&target)?;
+            let mut f = File::create(target)?;
             f.write_all(slice)?;
 
             #[cfg(unix)]
@@ -1006,7 +1009,7 @@ impl ArchiveContainer for TarContainer {
                     use std::os::unix::fs::PermissionsExt;
                     let safe_mode = mode & 0o777;
                     if safe_mode != 0 {
-                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
+                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
                     }
                 }
             }
@@ -1153,6 +1156,13 @@ impl ArchiveContainer for SingleStreamContainer {
         let decoded = self.decode_all()?;
         let take = max_bytes.unwrap_or(decoded.len()).min(decoded.len());
         Ok(decoded[..take].to_vec())
+    }
+
+    fn read_entry_arc(&self, entry_id: u64, _password: Option<&str>) -> Result<Arc<Vec<u8>>> {
+        if entry_id != 0 {
+            return Err(ZiprError::EntryNotFound(entry_id.to_string()));
+        }
+        self.decode_all()
     }
 }
 

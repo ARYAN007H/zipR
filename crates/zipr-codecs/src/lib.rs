@@ -71,4 +71,25 @@ mod tests {
         decode_delta(&mut delta, 1);
         assert_eq!(delta, vec![10, 12, 15, 14]);
     }
+
+    #[test]
+    fn gzip_single_fname_and_multimember_roundtrip() {
+        use flate2::{Compression, GzBuilder};
+        use std::io::Write;
+
+        let payload = b"zipR fast RFC1952 gzip payload ".repeat(1500);
+        let mut enc = GzBuilder::new()
+            .filename("archive.tar")
+            .comment("bench")
+            .write(Vec::new(), Compression::default());
+        enc.write_all(&payload).unwrap();
+        let member1 = enc.finish().unwrap();
+        assert_eq!(decompress_gzip(&member1).unwrap(), payload);
+
+        let mut combined = member1.clone();
+        combined.extend_from_slice(&compress_gzip(b"second-member", 6).unwrap());
+        let mut expected = payload;
+        expected.extend_from_slice(b"second-member");
+        assert_eq!(decompress_gzip(&combined).unwrap(), expected);
+    }
 }

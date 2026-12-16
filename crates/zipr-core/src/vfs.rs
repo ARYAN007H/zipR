@@ -54,6 +54,13 @@ impl ArchiveSource {
         }
     }
 
+    pub fn from_arc(name: impl Into<String>, data: Arc<Vec<u8>>) -> Self {
+        Self::Memory {
+            data,
+            name: name.into(),
+        }
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
@@ -259,6 +266,10 @@ pub trait ArchiveContainer: Send + Sync {
         password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>>;
+
+    fn read_entry_arc(&self, entry_id: u64, password: Option<&str>) -> Result<Arc<Vec<u8>>> {
+        Ok(Arc::new(self.read_entry_bytes(entry_id, password, None)?))
+    }
 
     /// High-throughput parallel extraction: deduplicates and pre-creates parent directories
     /// ONCE before launching Rayon worker threads so workers avoid redundant kernel dir locks.
