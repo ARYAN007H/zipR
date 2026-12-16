@@ -516,7 +516,7 @@ impl ArchiveContainer for Rar5Container {
             Ok(())
         };
 
-        rayon::try_join(
+        let (res_non_solid, res_solid) = rayon::join(
             || non_solid.par_iter().try_for_each(|(e, t)| write_entry(e, t)),
             || {
                 solid_chains.par_iter().try_for_each(|chain| {
@@ -526,7 +526,9 @@ impl ArchiveContainer for Rar5Container {
                     Ok(())
                 })
             },
-        )?;
+        );
+        res_non_solid?;
+        res_solid?;
 
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
