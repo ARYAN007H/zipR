@@ -1,46 +1,67 @@
 import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
 const port = Number(process.env.PORT) || 3000;
 const host = '0.0.0.0';
+const docsRoot = path.resolve('docs');
 
-const payload = {
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.gif': 'image/gif',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+const statusPayload = {
   name: 'zipR',
   version: '0.1.0',
   status: 'ok',
   repository: 'https://github.com/ARYAN007H/zipR',
   runtime: 'native-rust-gpui',
-  note: 'Native Rust + GPUI desktop archive manager; GitHub Actions builds cross-platform binaries.',
   supported_formats_count: 59,
-  highlights: [
-    'Full 7-Zip format parity (archives, streams, installers, ISO/DMG/NTFS/EXT/SquashFS/VHDX/QCOW2)',
-    'Clean-room RAR4 & RAR5 parser/extractor (independent of UnRAR license)',
-    'Native .zipr chunk-indexed container (O(1) tail directory, BLAKE3, dedup, Argon2id + XChaCha20-Poly1305)',
-    'Zed-inspired dark Obsidian GPUI workbench with split-pane instant previews',
-  ],
-  crates: [
-    'zipr-core',
-    'zipr-codecs',
-    'zipr-format',
-    'zipr-rar',
-    'zipr-formats',
-    'zipr-cli',
-    'zipr-app',
-  ],
+  ci_receipt: 'https://github.com/ARYAN007H/zipR/actions/runs/49918384569',
 };
 
-const body = JSON.stringify(payload, null, 2);
+const server = http.createServer(async (req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
 
-const server = http.createServer((req, res) => {
-  if (req.url === '/health') {
+  if (urlPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, name: 'zipR', version: '0.1.0' }));
     return;
   }
 
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(body);
+  if (urlPath === '/api/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(statusPayload, null, 2));
+    return;
+  }
+
+  const relPath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+  const resolved = path.resolve(docsRoot, relPath);
+
+  if (!resolved.startsWith(docsRoot + path.sep) && resolved !== path.join(docsRoot, 'index.html')) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+
+  try {
+    const data = await fs.readFile(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    res.end(data);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  }
 });
 
 server.listen(port, host, () => {
-  console.log(`zipR JSON status server listening on http://${host}:${port}`);
+  console.log(`zipR preview server listening on http://${host}:${port}`);
 });

@@ -19,6 +19,7 @@ Thumbs.db
 /tmp/
 benchmarks/ci-results.json
 public/assets/aistudio/
+**/__pycache__/
 
 # Secrets (never commit tokens or credentials)
 .env

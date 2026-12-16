@@ -30,6 +30,27 @@ zipr pack ./folder out.zipr --format zipr
 zipr formats
 ```
 
+## Verified Multi-Domain Benchmarks (`zipR 0.1.0` vs `7-Zip 26.00`)
+
+Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 9V45`, 4 logical cores — [Run #49918384569](https://github.com/ARYAN007H/zipR/actions/runs/49918384569)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+
+| Domain | Workload | 7-Zip 26.00 | zipR 0.1.0 | Speedup | Verification |
+| --- | --- | --- | --- | --- | --- |
+| Single-File Random Preview | Seek & decode 1 entry from 2,000-file archive | `0.040s` | `0.003s` | **14.76x** | O(1) tail index |
+| `.zipr` Dedup Packing | 2,000 files (78.5 MiB raw, 50% dedup, Zstd) | `0.569s` | `0.055s` | **10.33x** | `.zipr` 190.8 KiB |
+| Parallel ZIP Creation | 3,000 source files (97.6 MiB raw, Deflate) | `0.631s` | `0.069s` | **9.18x** | Passed `7z t` |
+| Nested Archive Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `13.550s` | `1.548s` | **8.75x** | 10,000 files matched |
+| `.zipr` Full Extraction | 2,000 files (78.5 MiB raw, BLAKE3 verified) | `0.171s` | `0.090s` | **1.89x** | 256-bit BLAKE3 OK |
+| Flat Multi-File ZIP Extract | 4,000 Deflate files (130.2 MiB raw) | `0.244s` | `0.145s` | **1.69x** | CRC32 verified |
+| Zero-Copy Mmap TAR Extract | 3,000 files (97.6 MiB POSIX TAR) | `0.157s` | `0.124s` | **1.27x** | Byte-exact |
+
+Reproduce locally:
+
+```bash
+cargo build --release -p zipr-cli
+python3 benchmarks/run_suite.py --zipr ./target/release/zipr
+```
+
 ## CI & Builds
 
-GitHub Actions (`.github/workflows/ci.yml`) runs core/format/clean-room RAR tests, compares `7z` vs `zipr` on nested ZIP extraction, and compiles release binaries (`zipr` + `zipr-gui`) for Linux, macOS, and Windows.
+GitHub Actions (`.github/workflows/ci.yml`) runs core/format/clean-room RAR tests, executes `benchmarks/run_suite.py` against `p7zip-full`, compiles release binaries (`zipr` + `zipr-gui`) for Linux, macOS, and Windows, and deploys the static landing page in `docs/` via `.github/workflows/pages.yml`.

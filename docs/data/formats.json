@@ -1,0 +1,828 @@
+[
+  {
+    "id": "Zipr",
+    "name": "zipR Parallel Archive",
+    "extensions": [
+      "zipr"
+    ],
+    "category": "ParallelNextGen",
+    "read": true,
+    "write": true,
+    "encryption": true,
+    "solid": true,
+    "notes": "Chunk-indexed O(1) tail directory, BLAKE3 Merkle tags, Argon2id + XChaCha20-Poly1305"
+  },
+  {
+    "id": "SevenZ",
+    "name": "7-Zip",
+    "extensions": [
+      "7z"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": true,
+    "encryption": true,
+    "solid": true,
+    "notes": "LZMA2/LZMA/PPMd/BZip2/Zstd/BCJ with solid-block seek cache"
+  },
+  {
+    "id": "Zip",
+    "name": "ZIP",
+    "extensions": [
+      "zip",
+      "zipx",
+      "jar",
+      "apk",
+      "ipa",
+      "whl",
+      "docx",
+      "xlsx",
+      "epub"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": true,
+    "encryption": true,
+    "solid": false,
+    "notes": "Zero-copy O(1) offset table + SIMD zlib-rs Deflate, Zstd, LZMA, WinZip AES-256"
+  },
+  {
+    "id": "Tar",
+    "name": "TAR",
+    "extensions": [
+      "tar"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "POSIX ustar / PAX / GNU tar"
+  },
+  {
+    "id": "Xz",
+    "name": "XZ",
+    "extensions": [
+      "xz",
+      "txz"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": true,
+    "notes": "LZMA2 container stream with CRC64"
+  },
+  {
+    "id": "Lzma",
+    "name": "LZMA",
+    "extensions": [
+      "lzma",
+      "tlz"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "Raw LZMA1 stream"
+  },
+  {
+    "id": "Gzip",
+    "name": "GZIP",
+    "extensions": [
+      "gz",
+      "tgz",
+      "svgz"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "RFC 1952 via SIMD zlib-rs"
+  },
+  {
+    "id": "Bzip2",
+    "name": "BZip2",
+    "extensions": [
+      "bz2",
+      "tbz2",
+      "tbz"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "Burrows-Wheeler block stream"
+  },
+  {
+    "id": "Zstd",
+    "name": "Zstandard",
+    "extensions": [
+      "zst",
+      "tzst"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "Multi-threaded Zstd frames"
+  },
+  {
+    "id": "Brotli",
+    "name": "Brotli",
+    "extensions": [
+      "br"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "RFC 7932 stream"
+  },
+  {
+    "id": "Lz4",
+    "name": "LZ4",
+    "extensions": [
+      "lz4"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": true,
+    "encryption": false,
+    "solid": false,
+    "notes": "Ultra-fast LZ4 frame format"
+  },
+  {
+    "id": "CompressZ",
+    "name": "Unix Compress (.Z)",
+    "extensions": [
+      "z",
+      "taz"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "LZW variable-bitstream decoder"
+  },
+  {
+    "id": "Base64",
+    "name": "Base64 / PEM",
+    "extensions": [
+      "b64",
+      "pem"
+    ],
+    "category": "CompressionStream",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "MIME / PEM stream unpacker"
+  },
+  {
+    "id": "Split",
+    "name": "Split Volume",
+    "extensions": [
+      "001"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Multi-part .001/.002 virtual concatenation"
+  },
+  {
+    "id": "Rar4",
+    "name": "RAR4 (Clean-Room)",
+    "extensions": [
+      "rar"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": false,
+    "encryption": true,
+    "solid": true,
+    "notes": "Clean-room RAR v2/v3 parser & extractor from public format specs"
+  },
+  {
+    "id": "Rar5",
+    "name": "RAR5 (Clean-Room)",
+    "extensions": [
+      "rar"
+    ],
+    "category": "CoreArchive",
+    "read": true,
+    "write": false,
+    "encryption": true,
+    "solid": true,
+    "notes": "Clean-room RAR5 vint/Huffman/LZSS/BLAKE2sp extractor from public specs"
+  },
+  {
+    "id": "Wim",
+    "name": "Windows Imaging (WIM)",
+    "extensions": [
+      "wim",
+      "swm",
+      "esd"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": true,
+    "notes": "WIM header, lookup table, XML manifest & resource streams"
+  },
+  {
+    "id": "Cab",
+    "name": "Microsoft Cabinet",
+    "extensions": [
+      "cab"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": true,
+    "notes": "MSCF header, CFFOLDER/CFFILE/CFDATA, MSZIP & LZX"
+  },
+  {
+    "id": "Chm",
+    "name": "Compiled HTML Help (CHM)",
+    "extensions": [
+      "chm",
+      "chi",
+      "chq"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": true,
+    "notes": "ITSF/ITSP directory tree + LZX content section"
+  },
+  {
+    "id": "MsiCom",
+    "name": "MSI / OLE Compound",
+    "extensions": [
+      "msi",
+      "msp",
+      "mst",
+      "doc",
+      "xls",
+      "ppt"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Compound File Binary Format (CFB) FAT/MiniFAT streams"
+  },
+  {
+    "id": "Nsis",
+    "name": "NSIS Installer",
+    "extensions": [
+      "exe"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": true,
+    "notes": "Nullsoft Scriptable Install System container"
+  },
+  {
+    "id": "Ar",
+    "name": "Unix AR Archive",
+    "extensions": [
+      "a",
+      "ar",
+      "lib"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "!<arch> static library & package container"
+  },
+  {
+    "id": "Deb",
+    "name": "Debian Package",
+    "extensions": [
+      "deb",
+      "udeb"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "AR container exposing debian-binary, control.tar, data.tar"
+  },
+  {
+    "id": "Rpm",
+    "name": "RPM Package",
+    "extensions": [
+      "rpm"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "RPM Lead/Signature/Header + embedded CPIO payload"
+  },
+  {
+    "id": "Cpio",
+    "name": "CPIO Archive",
+    "extensions": [
+      "cpio"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "SVR4 newc, CRC, and ODC ASCII CPIO formats"
+  },
+  {
+    "id": "Arj",
+    "name": "ARJ Archive",
+    "extensions": [
+      "arj"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "ARJ 0x60EA header parser & method 0..4 extraction"
+  },
+  {
+    "id": "Lzh",
+    "name": "LHA / LZH",
+    "extensions": [
+      "lzh",
+      "lha"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Level 0/1/2 LHA headers (-lh0-/-lh5-)"
+  },
+  {
+    "id": "Xar",
+    "name": "XAR / macOS pkg",
+    "extensions": [
+      "xar",
+      "pkg"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "xar! header, zlib XML TOC, heap stream extraction"
+  },
+  {
+    "id": "Dmg",
+    "name": "Apple Disk Image (DMG)",
+    "extensions": [
+      "dmg"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "UDIF koly trailer & XML blkx partition/chunk runs"
+  },
+  {
+    "id": "Mslz",
+    "name": "MS-DOS SZDD",
+    "extensions": [
+      "dl_",
+      "ex_",
+      "sy_"
+    ],
+    "category": "InstallerAndPackage",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Microsoft LZSS SZDD single-file expansion"
+  },
+  {
+    "id": "Ihex",
+    "name": "Intel HEX",
+    "extensions": [
+      "hex",
+      "ihex"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Intel HEX record parser to flat binary segments"
+  },
+  {
+    "id": "Swf",
+    "name": "Adobe Flash (SWF)",
+    "extensions": [
+      "swf"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "FWS/CWS/ZWS SWF tag & stream extractor"
+  },
+  {
+    "id": "Flv",
+    "name": "Flash Video (FLV)",
+    "extensions": [
+      "flv"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "FLV video/audio elementary stream demuxer"
+  },
+  {
+    "id": "Sparse",
+    "name": "Android Sparse Image",
+    "extensions": [
+      "simg",
+      "img"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Android sparse chunk stream (0xED26FF3A)"
+  },
+  {
+    "id": "Elf",
+    "name": "ELF Executable",
+    "extensions": [
+      "elf",
+      "so",
+      "o"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "ELF32/ELF64 section & segment inspector"
+  },
+  {
+    "id": "Pe",
+    "name": "PE / COFF Executable",
+    "extensions": [
+      "exe",
+      "dll",
+      "sys",
+      "efi"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "DOS/PE32/PE32+ sections, resources & certificate view"
+  },
+  {
+    "id": "MachO",
+    "name": "Mach-O Binary",
+    "extensions": [
+      "dylib",
+      "macho"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Mach-O 32/64-bit segments and load commands"
+  },
+  {
+    "id": "Mub",
+    "name": "Apple Universal Binary",
+    "extensions": [
+      "fat"
+    ],
+    "category": "ExecutableAndBinary",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "0xCAFEBABE multi-arch slice extractor"
+  },
+  {
+    "id": "Iso",
+    "name": "ISO-9660 Optical Image",
+    "extensions": [
+      "iso"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "ECMA-119 PVD, Joliet UCS-2, Rock Ridge extensions"
+  },
+  {
+    "id": "Udf",
+    "name": "UDF Optical Image",
+    "extensions": [
+      "udf",
+      "iso"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "ECMA-167 Universal Disk Format directory & file sets"
+  },
+  {
+    "id": "Gpt",
+    "name": "GUID Partition Table",
+    "extensions": [
+      "gpt",
+      "img",
+      "raw"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "EFI PART header & GUID partition slices"
+  },
+  {
+    "id": "Mbr",
+    "name": "Master Boot Record",
+    "extensions": [
+      "mbr",
+      "img"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "0x55AA primary/extended partition table"
+  },
+  {
+    "id": "Apm",
+    "name": "Apple Partition Map",
+    "extensions": [
+      "apm"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Classic Apple 'PM' partition map"
+  },
+  {
+    "id": "Fat",
+    "name": "FAT12 / FAT16 / FAT32",
+    "extensions": [
+      "fat",
+      "img",
+      "ima"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "BPB, FAT cluster chains, LFN VFAT directory tree"
+  },
+  {
+    "id": "Ntfs",
+    "name": "NTFS Filesystem",
+    "extensions": [
+      "ntfs",
+      "img"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "$MFT record parser, resident & non-resident data runs"
+  },
+  {
+    "id": "Ext",
+    "name": "EXT2 / EXT3 / EXT4",
+    "extensions": [
+      "ext2",
+      "ext3",
+      "ext4",
+      "img"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Superblock 0xEF53, inode table, extents & direct blocks"
+  },
+  {
+    "id": "Hfs",
+    "name": "Apple HFS / HFS+",
+    "extensions": [
+      "hfs",
+      "hfsx"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "HFS+ Volume Header & Catalog B-Tree traversal"
+  },
+  {
+    "id": "Apfs",
+    "name": "Apple APFS",
+    "extensions": [
+      "apfs"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "NXSB container & APSB volume object map"
+  },
+  {
+    "id": "SquashFs",
+    "name": "SquashFS",
+    "extensions": [
+      "sqfs",
+      "squashfs",
+      "snap"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "SquashFS v4.0 superblock, metadata blocks & zlib/xz/zstd/lz4"
+  },
+  {
+    "id": "CramFs",
+    "name": "CramFS",
+    "extensions": [
+      "cramfs"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Compressed ROM filesystem superblock & zlib blocks"
+  },
+  {
+    "id": "Vhd",
+    "name": "Microsoft VHD",
+    "extensions": [
+      "vhd"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Fixed & Dynamic 'conectix' virtual disk container"
+  },
+  {
+    "id": "Vhdx",
+    "name": "Microsoft VHDX",
+    "extensions": [
+      "vhdx"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Hyper-V VHDX 2.0 region table & BAT virtual disk"
+  },
+  {
+    "id": "Vdi",
+    "name": "VirtualBox VDI",
+    "extensions": [
+      "vdi"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "VDI 1.1 block map exposing inner partition image"
+  },
+  {
+    "id": "Vmdk",
+    "name": "VMware VMDK",
+    "extensions": [
+      "vmdk"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "KDMV sparse extent & descriptor disk container"
+  },
+  {
+    "id": "Qcow2",
+    "name": "QEMU QCOW2",
+    "extensions": [
+      "qcow",
+      "qcow2"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "QFI (0x514649FB) L1/L2 cluster mapping with zlib/zstd clusters"
+  },
+  {
+    "id": "Uefi",
+    "name": "UEFI Firmware Volume",
+    "extensions": [
+      "fd",
+      "rom",
+      "cap"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "EFI Firmware Volume (_FVH) FFS parser"
+  },
+  {
+    "id": "Avb",
+    "name": "Android Verified Boot",
+    "extensions": [
+      "avb",
+      "img"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "AVB0 vbmeta & footer inspector"
+  },
+  {
+    "id": "Lvm",
+    "name": "Linux LVM2",
+    "extensions": [
+      "lvm"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "LVM2 LABELONE physical volume metadata"
+  },
+  {
+    "id": "Lp",
+    "name": "Android Dynamic Partitions (LP)",
+    "extensions": [
+      "super",
+      "lp"
+    ],
+    "category": "DiskAndFilesystem",
+    "read": true,
+    "write": false,
+    "encryption": false,
+    "solid": false,
+    "notes": "Android super.img liblp partition metadata"
+  }
+]

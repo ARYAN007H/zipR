@@ -1,0 +1,115 @@
+{
+  "schema": "zipr-bench-v1",
+  "commit": "74911cd",
+  "ci_run_id": "49918384569",
+  "ci_url": "https://github.com/ARYAN007H/zipR/actions/runs/49918384569",
+  "reproduce_command": "python3 benchmarks/run_suite.py --zipr ./target/release/zipr",
+  "environment": {
+    "os": "Linux 7.0.0-1020-azure",
+    "arch": "x86_64",
+    "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+    "logical_cores": 4
+  },
+  "versions": {
+    "zipr": "zipr 0.1.0",
+    "7z": "7-Zip 26.00 (x64)"
+  },
+  "benchmarks": [
+    {
+      "id": "random_preview_o1",
+      "tab": "Tail Preview",
+      "title": "Single-File Random Preview (Tail Index vs Solid)",
+      "workload": "Open + decode 1 entry (pkg_15/mod_14/file_1999.rs) from 2,000-file archive",
+      "unit": "seconds",
+      "sevenz_val": 0.04,
+      "zipr_val": 0.003,
+      "list_sevenz_val": 0.013,
+      "list_zipr_val": 0.004,
+      "speedup": 14.76,
+      "verified": "O(1) tail directory + single chunk decode",
+      "command": "zipr preview corpus.zipr pkg_15/mod_14/file_1999.rs"
+    },
+    {
+      "id": "zipr_vs_7z_pack",
+      "tab": ".zipr Dedup Pack",
+      "title": ".zipr vs .7z Packing (50% Dedup Corpus)",
+      "workload": "2,000 files (78.5 MiB raw, BLAKE3 dedup + Zstd)",
+      "unit": "seconds",
+      "sevenz_val": 0.569,
+      "zipr_val": 0.055,
+      "zipr_lz4_val": 0.054,
+      "speedup": 10.33,
+      "verified": ".zipr=190.8 KiB vs .7z=28.4 KiB",
+      "command": "zipr pack -f zipr --codec zstd ./src corpus.zipr"
+    },
+    {
+      "id": "parallel_zip_pack",
+      "tab": "Parallel ZIP Pack",
+      "title": "Parallel ZIP Creation (Deflate)",
+      "workload": "3,000 source files (97.6 MiB raw)",
+      "unit": "seconds",
+      "sevenz_val": 0.631,
+      "zipr_val": 0.069,
+      "speedup": 9.18,
+      "verified": "Passed 7z t PKZIP integrity check (1.50 MiB)",
+      "command": "zipr pack -f zip ./src out.zip"
+    },
+    {
+      "id": "nested_zip_unwrap",
+      "tab": "Nested Unwrap",
+      "title": "Nested Archive Recursive Unwrap",
+      "workload": "5,000 nested ZIPs -> 10,000 files (351.6 MiB raw)",
+      "unit": "seconds",
+      "sevenz_val": 13.55,
+      "zipr_val": 1.548,
+      "speedup": 8.75,
+      "verified": "10,000 files matched byte-for-byte",
+      "command": "zipr extract -r -o ./out huge_nested.zip"
+    },
+    {
+      "id": "zipr_vs_7z_extract",
+      "tab": ".zipr Extract",
+      "title": ".zipr vs .7z Full Extraction",
+      "workload": "2,000 files (78.5 MiB raw, BLAKE3 verified)",
+      "unit": "seconds",
+      "sevenz_val": 0.171,
+      "zipr_val": 0.09,
+      "zipr_lz4_val": 0.241,
+      "speedup": 1.89,
+      "verified": "2,000 files + 256-bit BLAKE3 verified",
+      "command": "zipr extract -o ./out corpus.zipr"
+    },
+    {
+      "id": "flat_zip_extract",
+      "tab": "Flat ZIP Extract",
+      "title": "Flat Multi-File ZIP Extraction",
+      "workload": "4,000 Deflate files (130.2 MiB raw)",
+      "unit": "seconds",
+      "sevenz_val": 0.244,
+      "zipr_val": 0.145,
+      "speedup": 1.69,
+      "verified": "4,000 files + CRC32 checksums verified",
+      "command": "zipr extract -o ./out flat_corpus.zip"
+    },
+    {
+      "id": "tar_zero_copy",
+      "tab": "Mmap TAR",
+      "title": "Zero-Copy Mmap TAR Extraction",
+      "workload": "3,000 files (97.6 MiB raw POSIX TAR)",
+      "unit": "seconds",
+      "sevenz_val": 0.157,
+      "zipr_val": 0.124,
+      "speedup": 1.27,
+      "verified": "3,000 files extracted directly from mmap",
+      "command": "zipr extract -o ./out corpus.tar"
+    }
+  ],
+  "codecs_16mb": [
+    { "codec": "Deflate", "compress_mb_s": 6217.0, "decompress_mb_s": 30861.5, "ratio": "0.7%", "packed": "111.3 KB" },
+    { "codec": "Zstd", "compress_mb_s": 6037.1, "decompress_mb_s": 3666.0, "ratio": "0.0%", "packed": "1.6 KB" },
+    { "codec": "LZ4", "compress_mb_s": 4143.1, "decompress_mb_s": 2381.9, "ratio": "0.4%", "packed": "64.6 KB" },
+    { "codec": "Brotli", "compress_mb_s": 607.7, "decompress_mb_s": 2362.0, "ratio": "0.0%", "packed": "94 B" },
+    { "codec": "LZMA2", "compress_mb_s": 164.9, "decompress_mb_s": 489.3, "ratio": "0.0%", "packed": "2.6 KB" },
+    { "codec": "BZip2", "compress_mb_s": 12.1, "decompress_mb_s": 405.8, "ratio": "0.0%", "packed": "8.1 KB" }
+  ]
+}

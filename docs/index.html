@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>zipR — Parallel Rust + GPUI Archive Manager</title>
+    <meta
+      name="description"
+      content="Fast parallel archive manager built in Rust and GPUI. 59 formats with full 7-Zip parity, clean-room RAR4/RAR5, and verifiable multi-domain benchmarks."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <header class="topbar">
+      <div class="wrap topbar-inner">
+        <a class="brand" href="#top" aria-label="zipR home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <rect x="2" y="2" width="20" height="20" rx="5" fill="#141B26" stroke="#3B82F6" stroke-width="1.5" />
+              <path d="M7.5 8H16.5L8.5 16H16.5" stroke="#EEF2F7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span>zipR</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#formats">Formats</a>
+          <a href="#verify">Verify</a>
+        </nav>
+
+        <a
+          class="btn btn-primary btn-sm"
+          href="https://github.com/ARYAN007H/zipR"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+      </div>
+    </header>
+
+    <main id="main">
+      <section id="top" class="hero">
+        <div class="wrap">
+          <div class="hero-top">
+            <p class="hero-kicker">Rust 2024 + GPUI · Version 0.1.0 · MIT / Apache-2.0</p>
+            <h1 class="hero-title">Unpack nested archives at full core speed.</h1>
+            <p class="hero-sub">
+              zipR replaces legacy single-threaded archive tools with memory-mapped I/O, SIMD codecs,
+              and a clean-room RAR4/RAR5 engine inside a split-pane GPUI workbench.
+            </p>
+
+            <div class="install-bar">
+              <code id="install-cmd">cargo install --git https://github.com/ARYAN007H/zipR zipr-cli</code>
+              <button
+                type="button"
+                class="copy-btn"
+                data-copy-target="install-cmd"
+                aria-label="Copy install command"
+              >
+                Copy
+              </button>
+            </div>
+
+            <div class="hero-actions">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/ARYAN007H/zipR/actions/runs/49918384569"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Download Release
+              </a>
+              <a class="btn btn-secondary" href="#benchmarks">Inspect Benchmarks</a>
+            </div>
+          </div>
+
+          <div class="terminal-stage">
+            <img
+              src="./assets/zipr-terminal-demo.gif"
+              alt="Terminal recording showing zipr installation, 8.75x nested archive extraction, parallel zip packing, and O(1) entry preview"
+              width="800"
+              height="456"
+            />
+          </div>
+
+          <div class="hero-facts">
+            <div>
+              <span class="fact-label">Format parity</span>
+              <span class="fact-val">59 formats (ISO, NTFS, DMG, PE)</span>
+            </div>
+            <div>
+              <span class="fact-label">RAR implementation</span>
+              <span class="fact-val">Clean-room RAR4 &amp; RAR5</span>
+            </div>
+            <div>
+              <span class="fact-label">Verified CI receipt</span>
+              <span class="fact-val">AMD EPYC 9V45 · Run #49918384569</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="benchmarks" class="section section-alt">
+        <div class="wrap">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">Measured against 7-Zip 26.00 across 7 workloads.</h2>
+              <p class="section-lead" id="bench-env-summary">
+                Every figure comes directly from CI receipt #49918384569 running benchmarks/run_suite.py
+                against p7zip-full on Ubuntu Linux.
+              </p>
+            </div>
+            <a
+              class="meta-link"
+              href="https://github.com/ARYAN007H/zipR/actions/runs/49918384569"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Inspect CI Run #49918384569
+            </a>
+          </div>
+
+          <div class="tab-row" id="bench-tabs" role="tablist" aria-label="Benchmark workloads"></div>
+
+          <div class="bench-grid">
+            <div class="panel">
+              <div class="bench-focus-top">
+                <div>
+                  <h3 class="bench-focus-title" id="bench-focus-title">Loading benchmark…</h3>
+                  <p class="bench-focus-workload" id="bench-focus-workload"></p>
+                </div>
+                <div class="speedup-stat" id="bench-focus-speedup">—</div>
+              </div>
+
+              <div class="bar-group">
+                <div>
+                  <div class="bar-meta">
+                    <span>zipR 0.1.0</span>
+                    <span id="bench-zipr-time">—</span>
+                  </div>
+                  <div class="bar-track">
+                    <div class="bar-fill-zipr" id="bench-zipr-bar" style="width: 10%"></div>
+                  </div>
+                </div>
+                <div>
+                  <div class="bar-meta">
+                    <span>7-Zip 26.00 (x64)</span>
+                    <span id="bench-7z-time">—</span>
+                  </div>
+                  <div class="bar-track">
+                    <div class="bar-fill-7z" id="bench-7z-bar" style="width: 100%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="receipt-box">
+                <code class="receipt-cmd" id="bench-focus-cmd">zipr bench</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-copy-target="bench-focus-cmd"
+                  aria-label="Copy benchmark command"
+                >
+                  Copy
+                </button>
+              </div>
+              <p class="verified-note">
+                Verification: <strong id="bench-focus-verified">—</strong>
+              </p>
+            </div>
+
+            <div class="panel">
+              <h3 class="bench-focus-title">Why each domain runs faster</h3>
+              <p class="bench-focus-workload" style="margin-bottom: 18px;">
+                Bottlenecks eliminated in the 7-crate Rust pipeline.
+              </p>
+              <ul class="cap-list">
+                <li class="cap-item">
+                  <div class="cap-head">
+                    <span class="cap-num">O(1)</span>
+                    <h4 class="cap-title">Tail binary directory</h4>
+                  </div>
+                  <p class="cap-desc">
+                    .zipr stores a Zstd-compressed binary footer so random previews seek straight to
+                    the target chunk without scanning solid blocks.
+                  </p>
+                </li>
+                <li class="cap-item">
+                  <div class="cap-head">
+                    <span class="cap-num">RAM</span>
+                    <h4 class="cap-title">Lock-free in-memory unwrap</h4>
+                  </div>
+                  <p class="cap-desc">
+                    Nested archives stay memory-mapped across Rayon workers instead of spawning temp
+                    files and child processes per layer.
+                  </p>
+                </li>
+                <li class="cap-item">
+                  <div class="cap-head">
+                    <span class="cap-num">SIMD</span>
+                    <h4 class="cap-title">zlib-rs &amp; pre-dedup directories</h4>
+                  </div>
+                  <p class="cap-desc">
+                    Thread-local reusable decompressors plus pre-deduplicated target directories remove
+                    per-entry heap churn and redundant mkdir syscalls.
+                  </p>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="ledger-wrap">
+            <table class="ledger" aria-label="All 7 benchmark domains">
+              <thead>
+                <tr>
+                  <th>Domain</th>
+                  <th>Workload</th>
+                  <th>7-Zip 26.00</th>
+                  <th>zipR 0.1.0</th>
+                  <th>Speedup</th>
+                  <th>Integrity check</th>
+                </tr>
+              </thead>
+              <tbody id="bench-ledger-body"></tbody>
+            </table>
+          </div>
+
+          <div class="codec-strip" id="codec-strip" aria-label="16 MiB codec throughput"></div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <div class="wrap">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">A desktop workbench built like an editor.</h2>
+              <p class="section-lead">
+                Inspect nested ZIPs, disk images, and source files side by side with instant preview
+                panes. Click entries inside the live workspace preview below.
+              </p>
+            </div>
+          </div>
+
+          <div class="arch-split">
+            <ol class="cap-list">
+              <li class="cap-item">
+                <div class="cap-head">
+                  <span class="cap-num">01.</span>
+                  <h3 class="cap-title">Split-pane instant previews</h3>
+                </div>
+                <p class="cap-desc">
+                  Inspect UTF-8 source, raw hex offsets, or format headers in the right pane without
+                  extracting the archive to disk first.
+                </p>
+              </li>
+              <li class="cap-item">
+                <div class="cap-head">
+                  <span class="cap-num">02.</span>
+                  <h3 class="cap-title">Recursive VFS mount breadcrumbs</h3>
+                </div>
+                <p class="cap-desc">
+                  Step into nested .zip, .zipr, .tar, or .7z layers cleanly through a breadcrumb trail
+                  backed by zero-copy slices.
+                </p>
+              </li>
+              <li class="cap-item">
+                <div class="cap-head">
+                  <span class="cap-num">03.</span>
+                  <h3 class="cap-title">Clean-room RAR4 &amp; RAR5 crate</h3>
+                </div>
+                <p class="cap-desc">
+                  Written strictly from published RAR4/RAR5 specifications with vint, Huffman, LZSS,
+                  and BLAKE2sp validation—zero UnRAR license constraints.
+                </p>
+              </li>
+              <li class="cap-item">
+                <div class="cap-head">
+                  <span class="cap-num">04.</span>
+                  <h3 class="cap-title">Next-gen .zipr format</h3>
+                </div>
+                <p class="cap-desc">
+                  Parallel BLAKE3 content-addressed chunks with deduplication, Zstd/LZ4 frames, and
+                  optional Argon2id + XChaCha20-Poly1305 encryption.
+                </p>
+              </li>
+            </ol>
+
+            <div class="app-frame" aria-label="Interactive GPUI workbench preview">
+              <div class="app-chrome">
+                <div class="breadcrumbs" id="wb-breadcrumbs"></div>
+                <span class="vfs-size" id="wb-stats">4 entries · mmap</span>
+              </div>
+              <div class="app-body">
+                <div class="vfs-pane" id="wb-list" role="listbox" aria-label="Archive entries"></div>
+                <div class="preview-pane">
+                  <div class="preview-tabs" role="tablist" aria-label="Preview mode">
+                    <button type="button" class="preview-tab" data-wb-mode="code" aria-selected="true">
+                      Code
+                    </button>
+                    <button type="button" class="preview-tab" data-wb-mode="hex" aria-selected="false">
+                      Hex
+                    </button>
+                    <button type="button" class="preview-tab" data-wb-mode="meta" aria-selected="false">
+                      Inspector
+                    </button>
+                  </div>
+                  <pre class="preview-code" id="wb-preview"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="formats" class="section section-alt">
+        <div class="wrap">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">59 formats across archives, installers, and disk images.</h2>
+              <p class="section-lead">
+                Full 7-Zip format coverage mapped directly to zipr-core FormatId descriptors.
+              </p>
+            </div>
+            <span class="fact-val" id="format-count-label">59 formats</span>
+          </div>
+
+          <div class="format-controls">
+            <div class="tab-row" id="format-tabs" role="tablist" aria-label="Format categories"></div>
+            <input
+              type="search"
+              id="format-search"
+              class="search-input"
+              placeholder="Filter formats (e.g. rar5, ntfs, dmg)…"
+              aria-label="Filter supported formats"
+            />
+          </div>
+
+          <div class="format-grid" id="format-grid"></div>
+          <div class="empty-state" id="format-empty" hidden>
+            No matching format descriptors. Try another extension or category.
+          </div>
+        </div>
+      </section>
+
+      <section id="verify" class="closing">
+        <div class="wrap">
+          <div class="close-box">
+            <div>
+              <h2 class="close-title">Reproduce every number on your own hardware.</h2>
+              <p class="close-sub">
+                Clone the repository, build zipr-cli in release mode, and run the exact 7-domain suite
+                against your installed 7z binary.
+              </p>
+            </div>
+            <div class="receipt-box">
+              <code class="receipt-cmd" id="repro-cmd">git clone https://github.com/ARYAN007H/zipR &amp;&amp; cd zipR &amp;&amp; python3 benchmarks/run_suite.py</code>
+              <button
+                type="button"
+                class="copy-btn"
+                data-copy-target="repro-cmd"
+                aria-label="Copy reproduction command"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+
+          <footer class="legal-row">
+            <span>zipR 0.1.0 · Native Rust + GPUI · Dual licensed MIT OR Apache-2.0</span>
+            <div class="legal-links">
+              <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer">Source</a>
+              <a
+                href="https://github.com/ARYAN007H/zipR/actions/runs/49918384569"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                CI Receipt
+              </a>
+              <a href="#formats">59 Formats</a>
+            </div>
+          </footer>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
