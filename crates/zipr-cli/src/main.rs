@@ -35,6 +35,13 @@ enum OutFormat {
     TarGz,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ZiprCodecChoice {
+    Zstd,
+    Lz4,
+    Store,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List entries inside any supported archive or disk image
@@ -65,6 +72,8 @@ enum Commands {
         dest: PathBuf,
         #[arg(short, long, value_enum, default_value = "zipr")]
         format: OutFormat,
+        #[arg(long, value_enum, default_value = "zstd")]
+        codec: ZiprCodecChoice,
         #[arg(short, long)]
         password: Option<String>,
         #[arg(short, long, default_value_t = 3)]
@@ -186,13 +195,19 @@ fn main() -> Result<()> {
             source,
             dest,
             format,
+            codec,
             password,
             level,
             no_dedup,
         } => {
+            let chosen_codec = match codec {
+                ZiprCodecChoice::Zstd => CodecId::Zstd,
+                ZiprCodecChoice::Lz4 => CodecId::Lz4,
+                ZiprCodecChoice::Store => CodecId::Store,
+            };
             let fmt = match format {
                 OutFormat::Zipr => PackFormat::Zipr(ZiprPackOptions {
-                    codec: CodecId::Zstd,
+                    codec: chosen_codec,
                     level,
                     deduplicate: !no_dedup,
                     password,

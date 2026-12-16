@@ -2,10 +2,11 @@ pub mod core_archives;
 pub mod detect;
 pub mod disk_fs;
 pub mod installers;
+pub mod zip_writer;
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{Cursor, ErrorKind, Write};
+use std::fs;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,8 +14,6 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use walkdir::WalkDir;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 use zipr_codecs::{compress_bytes, compress_gzip, crc32_hash};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
@@ -247,6 +246,28 @@ impl ZiprRegistry {
                         .unwrap_or(layer_dest)
                         .join(nested_dir_name);
                     fs::create_dir_all(&nested_dest)?;
+                    let sub_has_archives = (depth + 1 < max_depth)
+                        && nested
+                            .entries()
+                            .iter()
+                            .any(|e| !e.is_dir && looks_like_archive_ext(&e.name));
+                    if !sub_has_archives && nested.entries().len() >= 8 {
+                        let sub_opts = ExtractOptions {
+                            dest_dir: nested_dest,
+                            password: options.password.clone(),
+                            conflict: options.conflict,
+                            verify_checksums: options.verify_checksums,
+                            preserve_permissions: options.preserve_permissions,
+                            selected_ids: None,
+                            cancel_flag: options.cancel_flag.clone(),
+                        };
+                        let sum = nested.extract_to(&sub_opts, None)?;
+                        files_extracted.fetch_add(sum.files_extracted, Ordering::Relaxed);
+                        dirs_created.fetch_add(sum.dirs_created, Ordering::Relaxed);
+                        bytes_written.fetch_add(sum.bytes_written, Ordering::Relaxed);
+                        skipped.fetch_add(sum.skipped, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     return self.extract_layer_parallel(
                         nested.as_ref(),
                         &nested_dest,
@@ -322,6 +343,18 @@ fn strip_nested_ext(name: &str) -> String {
     }
 }
 
+#[inline]
+fn looks_like_archive_ext(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip" | "zipx" | "zipr" | "7z" | "rar" | "tar" | "gz" | "tgz" | "xz" | "txz" | "zst"
+            | "tzst" | "bz2" | "tbz2" | "tbz"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub enum PackFormat {
     Zipr(ZiprPackOptions),
@@ -342,33 +375,60 @@ pub struct PackSummary {
 
 pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<PackSummary> {
     let start = Instant::now();
-    let mut collected = Vec::new();
     let base = if src.is_file() {
         src.parent().unwrap_or_else(|| Path::new("."))
     } else {
         src
     };
 
-    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        let rel = path.strip_prefix(base).unwrap_or(path);
-        let rel_str = normalize_vfs_path(&rel.to_string_lossy());
-        if rel_str.is_empty() {
-            continue;
-        }
-        let meta = fs::metadata(path)?;
-        let is_dir = meta.is_dir();
-        let data = if is_dir { Vec::new() } else { fs::read(path)? };
-        collected.push(ZiprInputFile {
-            vfs_path: rel_str,
-            is_dir,
-            modified_unix: None,
-            permissions: None,
-            data,
-        });
+    struct WalkItem {
+        path: PathBuf,
+        vfs_path: String,
+        is_dir: bool,
     }
 
-    let raw_bytes: u64 = collected.iter().filter(|f| !f.is_dir).map(|f| f.data.len() as u64).sum();
+    let walk_items: Vec<WalkItem> = WalkDir::new(src)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap_or(path);
+            let rel_str = normalize_vfs_path(&rel.to_string_lossy());
+            if rel_str.is_empty() {
+                return None;
+            }
+            Some(WalkItem {
+                path: path.to_path_buf(),
+                vfs_path: rel_str,
+                is_dir: entry.file_type().is_dir(),
+            })
+        })
+        .collect();
+
+    // Read all files in parallel across Rayon cores before compression.
+    let collected: Vec<ZiprInputFile> = walk_items
+        .into_par_iter()
+        .map(|item| -> Result<ZiprInputFile> {
+            let data = if item.is_dir {
+                Vec::new()
+            } else {
+                fs::read(&item.path)?
+            };
+            Ok(ZiprInputFile {
+                vfs_path: item.vfs_path,
+                is_dir: item.is_dir,
+                modified_unix: None,
+                permissions: None,
+                data,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let raw_bytes: u64 = collected
+        .iter()
+        .filter(|f| !f.is_dir)
+        .map(|f| f.data.len() as u64)
+        .sum();
     let file_count = collected.iter().filter(|f| !f.is_dir).count();
 
     match format {
@@ -382,30 +442,7 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
             })
         }
         PackFormat::Zip => {
-            let f = File::create(dest)?;
-            let mut zw = ZipWriter::new(f);
-            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            for item in &collected {
-                if item.is_dir {
-                    zw.add_directory(&item.vfs_path, opts)
-                        .map_err(|e| ZiprError::Codec {
-                            codec: "ZIP".into(),
-                            message: e.to_string(),
-                        })?;
-                } else {
-                    zw.start_file(&item.vfs_path, opts)
-                        .map_err(|e| ZiprError::Codec {
-                            codec: "ZIP".into(),
-                            message: e.to_string(),
-                        })?;
-                    zw.write_all(&item.data)?;
-                }
-            }
-            zw.finish().map_err(|e| ZiprError::Codec {
-                codec: "ZIP".into(),
-                message: e.to_string(),
-            })?;
-            let packed_bytes = fs::metadata(dest)?.len();
+            let packed_bytes = zip_writer::write_zip_parallel(dest, &collected, 6)?;
             Ok(PackSummary {
                 files: file_count,
                 raw_bytes,
@@ -500,6 +537,14 @@ mod tests {
             let first_file = opened.entries().iter().find(|e| !e.is_dir).unwrap().id;
             let got = opened.read_entry_bytes(first_file, None, None).unwrap();
             assert_eq!(got, payload, "mismatch on .{ext}");
+
+            let ext_dir = tmp.path().join(format!("out_{ext}"));
+            let sum = opened
+                .extract_to(&ExtractOptions::new(&ext_dir), None)
+                .unwrap();
+            assert_eq!(sum.files_extracted, 1, "extract count mismatch on .{ext}");
+            let disk = fs::read(ext_dir.join("sub/file.txt")).unwrap();
+            assert_eq!(disk, payload, "extracted bytes mismatch on .{ext}");
         }
     }
 

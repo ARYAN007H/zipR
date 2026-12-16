@@ -3,8 +3,9 @@ pub mod crypto;
 pub mod filters;
 
 pub use codecs::{
-    CodecBenchRow, compress_bytes, compress_gzip, decompress_bytes, decompress_gzip,
-    decompress_raw_deflate, decompress_raw_lzma2, decompress_zlib, run_live_benchmark,
+    CodecBenchRow, compress_bytes, compress_gzip, compress_raw_deflate, decompress_bytes,
+    decompress_gzip, decompress_raw_deflate, decompress_raw_deflate_into, decompress_raw_lzma2,
+    decompress_zlib, run_live_benchmark,
 };
 pub use crypto::{
     blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, decrypt_aes256_cbc_nopad,

@@ -268,65 +268,7 @@ pub trait ArchiveContainer: Send + Sync {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = std::time::Instant::now();
-        fs::create_dir_all(&options.dest_dir)?;
-
-        let filter_set: Option<HashSet<u64>> = options
-            .selected_ids
-            .as_ref()
-            .map(|ids| ids.iter().copied().collect());
-
-        let selected: Vec<&VfsEntry> = self
-            .entries()
-            .iter()
-            .filter(|e| {
-                filter_set
-                    .as_ref()
-                    .map(|set| set.contains(&e.id))
-                    .unwrap_or(true)
-            })
-            .collect();
-
-        // Pre-sanitize all paths and collect unique directories ONCE.
-        let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
-        let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(selected.len());
-
-        for entry in selected {
-            if entry.path.is_empty() {
-                continue;
-            }
-            let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
-            if entry.is_dir {
-                unique_dirs.insert(target);
-            } else {
-                if let Some(parent) = target.parent() {
-                    unique_dirs.insert(parent.to_path_buf());
-                }
-                file_targets.push((entry, target));
-            }
-        }
-
-        // Create deepest directories first? Actually create_dir_all on leaf dirs minimizes syscalls!
-        let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
-        dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-        let mut created_set: HashSet<PathBuf> = HashSet::new();
-        let mut dirs_created = 0u64;
-        for d in dirs_vec {
-            if options.cancel_flag.load(Ordering::Relaxed) {
-                return Err(ZiprError::Cancelled);
-            }
-            if !created_set.contains(&d) {
-                fs::create_dir_all(&d)?;
-                let mut cur = d.as_path();
-                while cur != options.dest_dir {
-                    created_set.insert(cur.to_path_buf());
-                    match cur.parent() {
-                        Some(p) => cur = p,
-                        None => break,
-                    }
-                }
-                dirs_created += 1;
-            }
-        }
+        let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
         let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
@@ -525,7 +467,66 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     Ok(dest_dir.join(clean))
 }
 
-fn unique_rename_path(path: &Path) -> PathBuf {
+pub fn prepare_extract_targets<'a>(
+    entries: &'a [VfsEntry],
+    options: &ExtractOptions,
+) -> Result<(Vec<(&'a VfsEntry, PathBuf)>, u64)> {
+    fs::create_dir_all(&options.dest_dir)?;
+
+    let filter_set: Option<HashSet<u64>> = options
+        .selected_ids
+        .as_ref()
+        .map(|ids| ids.iter().copied().collect());
+
+    let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        if let Some(set) = &filter_set
+            && !set.contains(&entry.id)
+        {
+            continue;
+        }
+        if entry.path.is_empty() {
+            continue;
+        }
+        let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
+        if entry.is_dir {
+            unique_dirs.insert(target);
+        } else {
+            if let Some(parent) = target.parent() {
+                unique_dirs.insert(parent.to_path_buf());
+            }
+            file_targets.push((entry, target));
+        }
+    }
+
+    let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
+    dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    let mut created_set: HashSet<PathBuf> = HashSet::new();
+    let mut dirs_created = 0u64;
+    for d in dirs_vec {
+        if options.cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        if !created_set.contains(&d) {
+            fs::create_dir_all(&d)?;
+            let mut cur = d.as_path();
+            while cur != options.dest_dir {
+                created_set.insert(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            dirs_created += 1;
+        }
+    }
+
+    Ok((file_targets, dirs_created))
+}
+
+pub fn unique_rename_path(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())

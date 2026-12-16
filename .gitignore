@@ -17,6 +17,8 @@ Thumbs.db
 .playwright-cli/
 .aistudio/
 /tmp/
+benchmarks/ci-results.json
+public/assets/aistudio/
 
 # Secrets (never commit tokens or credentials)
 .env

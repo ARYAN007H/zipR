@@ -5,42 +5,91 @@ use bzip2::Compression as BzLevel;
 use bzip2::read::BzDecoder;
 use bzip2::write::BzEncoder;
 use flate2::{
-    Compression as FlateLevel, Decompress, FlushDecompress, Status,
+    Compression as FlateLevel, Compress, Decompress, FlushCompress, FlushDecompress, Status,
     read::{DeflateDecoder, GzDecoder, ZlibDecoder},
     write::{DeflateEncoder, GzEncoder},
 };
 use lzma_rust2::{Lzma2Reader, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
 use zipr_core::{CodecId, Result, ZiprError};
 
-/// Fast raw Deflate decompression backed by SIMD `zlib-rs` (via `flate2`), pre-allocating
-/// directly into `Vec::with_capacity(expected_size)` when known to avoid re-allocations.
+/// Zero-allocation raw Deflate decompression into a caller-owned reusable scratch buffer.
 #[inline]
-pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+pub fn decompress_raw_deflate_into(
+    input: &[u8],
+    expected_size: Option<usize>,
+    dec: &mut Decompress,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
     if let Some(cap) = expected_size {
         if cap == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut out = Vec::with_capacity(cap);
-        let mut dec = Decompress::new(false);
+        if out.capacity() < cap {
+            out.reserve(cap - out.capacity());
+        }
+        dec.reset(false);
         let status = dec
-            .decompress_vec(input, &mut out, FlushDecompress::Finish)
+            .decompress_vec(input, out, FlushDecompress::Finish)
             .map_err(|e| ZiprError::Codec {
                 codec: "Deflate(zlib-rs)".into(),
                 message: e.to_string(),
             })?;
         if matches!(status, Status::StreamEnd) || out.len() == cap {
-            return Ok(out);
+            return Ok(());
         }
-        // Fallback if stream exceeded capacity estimate slightly or needs multi-step flush
         out.clear();
-        let mut reader = DeflateDecoder::new(input);
-        reader.read_to_end(&mut out)?;
-        return Ok(out);
+    } else if out.capacity() < input.len().saturating_mul(3).max(256) {
+        let needed = input.len().saturating_mul(3).max(256) - out.capacity();
+        out.reserve(needed);
     }
 
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
     let mut reader = DeflateDecoder::new(input);
-    reader.read_to_end(&mut out)?;
+    reader.read_to_end(out)?;
+    Ok(())
+}
+
+/// Fast raw Deflate decompression backed by SIMD `zlib-rs` (via `flate2`), pre-allocating
+/// directly into `Vec::with_capacity(expected_size)` when known to avoid re-allocations.
+#[inline]
+pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+    if expected_size == Some(0) {
+        return Ok(Vec::new());
+    }
+    let cap = expected_size.unwrap_or_else(|| input.len().saturating_mul(3).max(256));
+    let mut out = Vec::with_capacity(cap);
+    let mut dec = Decompress::new(false);
+    decompress_raw_deflate_into(input, expected_size, &mut dec, &mut out)?;
+    Ok(out)
+}
+
+/// Fast raw Deflate compression backed by `zlib-rs` for parallel ZIP packing.
+#[inline]
+pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
+    if input.is_empty() {
+        // Valid empty raw Deflate block (BFINAL=1, BTYPE=00 stored empty block: 0x03, 0x00)
+        return Ok(vec![0x03, 0x00]);
+    }
+    let mut comp = Compress::new(FlateLevel::new(level.clamp(1, 9)), false);
+    let mut out = Vec::with_capacity(input.len() / 2 + 64);
+    let mut in_off = 0usize;
+    loop {
+        let prev_in = comp.total_in();
+        let status = comp
+            .compress_vec(&input[in_off..], &mut out, FlushCompress::Finish)
+            .map_err(|e| ZiprError::Codec {
+                codec: "Deflate(zlib-rs)".into(),
+                message: e.to_string(),
+            })?;
+        let consumed = (comp.total_in() - prev_in) as usize;
+        in_off += consumed;
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+        if out.capacity() == out.len() {
+            out.reserve((input.len() - in_off).max(1024));
+        }
+    }
     Ok(out)
 }
 

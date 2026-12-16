@@ -9,7 +9,7 @@ pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_execu
 pub use vfs::{
     ArchiveContainer, ArchiveSource, ArchiveStats, ConflictPolicy, ExtractOptions, ExtractSummary,
     ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, human_size, normalize_vfs_path,
-    read_to_end_capped, sanitize_extract_path,
+    prepare_extract_targets, read_to_end_capped, sanitize_extract_path, unique_rename_path,
 };
 
 #[cfg(test)]

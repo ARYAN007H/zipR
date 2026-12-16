@@ -44,55 +44,14 @@ jobs:
       - name: Build release CLI binary
         run: cargo build --release -p zipr-cli
 
-      - name: Benchmark 7z vs zipr on huge nested ZIP
-        run: |
-          python3 - << 'EOF'
-          import os, subprocess, tempfile, time, zipfile
+      - name: Run Multi-Domain Benchmark Suite (7z vs zipR)
+        run: python3 benchmarks/run_suite.py --zipr ./target/release/zipr --json-out benchmarks/ci-results.json
 
-          with tempfile.TemporaryDirectory() as tmp:
-              inner_dir = os.path.join(tmp, "inner_zips")
-              os.makedirs(inner_dir)
-              chunk = (b"zipR-benchmark-simd-zlib-rs-payload-" * 1024) # ~36 KB compressible
-              # Create 5,000 nested ZIPs -> 10,000 files (~351 MB uncompressed)
-              for i in range(5000):
-                  zp = os.path.join(inner_dir, f"shard_{i:04d}.zip")
-                  with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                      for j in range(2):
-                          zf.writestr(f"d_{j}/f_{j}.txt", chunk)
-
-              outer = os.path.join(tmp, "huge_nested.zip")
-              with zipfile.ZipFile(outer, "w", compression=zipfile.ZIP_STORED) as zf:
-                  for fn in sorted(os.listdir(inner_dir)):
-                      zf.write(os.path.join(inner_dir, fn), fn)
-
-              out_7z = os.path.join(tmp, "out_7z")
-              out_zipr = os.path.join(tmp, "out_zipr")
-              os.makedirs(out_7z)
-
-              t0 = time.perf_counter()
-              subprocess.run(["7z", "x", "-y", f"-o{out_7z}", outer], check=True, stdout=subprocess.DEVNULL)
-              for fn in os.listdir(out_7z):
-                  if fn.endswith(".zip"):
-                      sub = os.path.join(out_7z, fn[:-4])
-                      subprocess.run(["7z", "x", "-y", f"-o{sub}", os.path.join(out_7z, fn)], check=True, stdout=subprocess.DEVNULL)
-                      os.remove(os.path.join(out_7z, fn))
-              dt_7z = time.perf_counter() - t0
-
-              t1 = time.perf_counter()
-              subprocess.run(["./target/release/zipr", "extract", "-r", "-o", out_zipr, outer], check=True)
-              dt_zipr = time.perf_counter() - t1
-
-              def count_files(root):
-                  return sum(len(files) for _, _, files in os.walk(root))
-
-              c7z = count_files(out_7z)
-              czipr = count_files(out_zipr)
-              assert c7z == czipr == 10000, f"file count mismatch: 7z={c7z}, zipr={czipr}"
-
-              print(f"Files verified:      {czipr}")
-              print(f"7z nested extract:   {dt_7z:.3f}s")
-              print(f"zipR nested extract: {dt_zipr:.3f}s (speedup: {dt_7z/max(dt_zipr, 1e-6):.1f}x)")
-          EOF
+      - name: Upload Benchmark Receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-receipt
+          path: benchmarks/ci-results.json
 
   build-gpui-desktop:
     name: Build GPUI Desktop (${{ matrix.os }})
