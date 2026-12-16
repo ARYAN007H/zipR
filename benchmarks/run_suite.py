@@ -243,9 +243,21 @@ def bench_rar5_extract(tmp: Path, zipr_bin: str) -> dict:
     has_unrar = shutil.which("unrar") is not None
 
     if has_rar:
-        # Standard RAR5 non-solid compressed archive (-ma5 -m3 -s-)
-        subprocess.run(["rar", "a", "-ma5", "-m3", "-s-", "-idq", str(archive), "."], cwd=src, check=True)
-        mode_note = "Compressed RAR5 (-ma5 -m3)"
+        try:
+            # Standard RAR5 non-solid compressed archive (-r -ma5 -m3 -s-)
+            subprocess.run(
+                ["rar", "a", "-r", "-ma5", "-m3", "-s-", "-idq", str(archive), "."],
+                cwd=src,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            mode_note = "Compressed RAR5 (-ma5 -m3)"
+        except subprocess.CalledProcessError:
+            if archive.exists():
+                archive.unlink()
+            build_synthetic_rar5(src, archive)
+            mode_note = "Clean-room RAR5 container"
     else:
         build_synthetic_rar5(src, archive)
         mode_note = "Clean-room RAR5 container"
