@@ -15,7 +15,14 @@ jobs:
     name: Core Tests, Clippy & 7-Zip vs zipR Benchmark
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -92,7 +99,14 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
