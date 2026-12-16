@@ -214,7 +214,7 @@ impl ZiprRegistry {
                 let err_ref = &first_err;
                 let abort_ref = &aborted;
                 let preserve_perms = options.preserve_permissions;
-                s.spawn(move |_| {
+                s.spawn(move || {
                     while let Ok(item) = rx_w.recv() {
                         if abort_ref.load(Ordering::Relaxed) {
                             continue;
