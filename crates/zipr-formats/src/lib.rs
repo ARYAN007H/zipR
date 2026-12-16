@@ -200,9 +200,13 @@ impl ZiprRegistry {
         let aborted = AtomicBool::new(false);
 
         let (tx, rx) = flume::bounded::<TarWriteItem>(64);
-        let workers = rayon::current_num_threads().saturating_sub(1).max(1);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .saturating_sub(1)
+            .max(1);
 
-        rayon::scope(|s| {
+        std::thread::scope(|s| {
             for _ in 0..workers {
                 let rx_w = rx.clone();
                 let files_ref = &files_extracted;
