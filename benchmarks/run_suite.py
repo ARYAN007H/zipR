@@ -822,8 +822,8 @@ def main():
             bench_tar_extract(tmp, zipr_bin),
         ]
         scaling_100x = bench_solid_random_seek_100x(tmp, zipr_bin)
-        sustained_1gb = bench_1gib_sustained(tmp, zipr_bin)
         hardware_proofs = collect_hardware_proofs(tmp, zipr_bin, cpu_info)
+        sustained_1gb = bench_1gib_sustained(tmp, zipr_bin)
 
     codec_raw = subprocess.check_output([zipr_bin, "bench", "--mb", "16"], text=True)
 

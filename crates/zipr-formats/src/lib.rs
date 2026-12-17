@@ -205,11 +205,11 @@ impl ZiprRegistry {
         })
     }
 
-    /// Fast `.tar.gz` / `.tgz` extractor:
-    /// For normal `.tar.gz` streams whose decompressed TAR fits within `FAST_TARGZ_CAP` (256 MiB),
-    /// inflates once via `zlib-rs`, parses TAR headers in O(entries) without per-file Vec copies,
-    /// and dispatches directly to `TarContainer::extract_to` (or `extract_layer_parallel` if nested
-    /// archives exist). Automatically falls back to bounded streaming for >256 MiB payloads.
+    /// Pipelined streaming `.tar.gz` / `.tgz` extractor:
+    /// Streams `zlib-rs` inflate directly through a zero-crate-PAX-alloc 512-byte header parser
+    /// and dispatches batches of 16 files over a bounded channel to parallel writer workers,
+    /// overlapping decompression on Core 0 with parallel disk I/O across remaining cores without
+    /// ever allocating a whole-archive buffer in RAM.
     #[allow(clippy::too_many_arguments)]
     fn try_stream_tar_gz(
         &self,
@@ -222,92 +222,587 @@ impl ZiprRegistry {
         progress: Option<&flume::Sender<ProgressUpdate>>,
         start: Instant,
     ) -> Result<Option<ExtractSummary>> {
-        let stem = strip_nested_ext(source.name());
-        let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
-        let base_dest = options.dest_dir.join(&stem_tar);
-
-        const FAST_TARGZ_CAP: usize = 256 * 1024 * 1024;
-        let raw_bytes = source.as_bytes();
-        if raw_bytes.len() <= 64 * 1024 * 1024 {
-            let isize_hint = if raw_bytes.len() >= 18 {
-                let tail = &raw_bytes[raw_bytes.len() - 4..];
-                u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize
-            } else {
-                0
-            };
-            let cap_hint = isize_hint
-                .max(raw_bytes.len().saturating_mul(4))
-                .clamp(64 * 1024, FAST_TARGZ_CAP);
-            let mut tar_buf = Vec::with_capacity(cap_hint);
-            let dec = flate2::read::MultiGzDecoder::new(Cursor::new(raw_bytes));
-            if dec
-                .take((FAST_TARGZ_CAP as u64) + 1)
-                .read_to_end(&mut tar_buf)
-                .is_ok()
-                && tar_buf.len() <= FAST_TARGZ_CAP
-                && let Ok(tar_container) = core_archives::TarContainer::open(
-                    ArchiveSource::from_bytes(stem_tar.clone(), tar_buf),
-                )
-            {
-                let entries = tar_container.entries();
-                let total_files = entries.iter().filter(|e| !e.is_dir && !e.is_symlink).count() as u64;
-                let total_bytes: u64 = entries
-                    .iter()
-                    .filter(|e| !e.is_dir && !e.is_symlink)
-                    .map(|e| e.size)
-                    .sum();
-                let has_nested = depth < max_depth
-                    && entries.iter().any(|e| {
-                        !e.is_dir && !e.is_symlink && looks_like_archive_ext(&e.path)
-                    });
-
-                fs::create_dir_all(&base_dest)?;
-                verify_existing_dir_not_symlink(&base_dest)?;
-
-                if !has_nested {
-                    guard.reserve_files_and_bytes(total_files, total_bytes)?;
-                    let sub_opts = ExtractOptions {
-                        dest_dir: base_dest,
-                        password: options.password.clone(),
-                        conflict: options.conflict,
-                        verify_checksums: options.verify_checksums,
-                        preserve_permissions: options.preserve_permissions,
-                        selected_ids: options.selected_ids.clone(),
-                        cancel_flag: options.cancel_flag.clone(),
-                    };
-                    let mut sum = tar_container.extract_to(&sub_opts, progress)?;
-                    sum.elapsed_ms = start.elapsed().as_millis() as u64;
-                    return Ok(Some(sum));
-                }
-
-                let f_cnt = AtomicU64::new(0);
-                let d_cnt = AtomicU64::new(1);
-                let b_cnt = AtomicU64::new(0);
-                let s_cnt = AtomicU64::new(0);
-                self.extract_layer_parallel(
-                    &tar_container,
-                    &base_dest,
-                    options,
-                    depth,
-                    max_depth,
-                    guard,
-                    ancestors,
-                    &f_cnt,
-                    &d_cnt,
-                    &b_cnt,
-                    &s_cnt,
-                    progress,
-                )?;
-                return Ok(Some(ExtractSummary {
-                    files_extracted: f_cnt.load(Ordering::Relaxed),
-                    dirs_created: d_cnt.load(Ordering::Relaxed),
-                    bytes_written: b_cnt.load(Ordering::Relaxed),
-                    skipped: s_cnt.load(Ordering::Relaxed),
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                }));
-            }
+        if let Some(fast_sum) = self.try_stream_tar_gz_batched(
+            source,
+            options,
+            depth,
+            max_depth,
+            guard,
+            ancestors,
+            progress,
+            start,
+        )? {
+            return Ok(Some(fast_sum));
         }
 
+        self.try_stream_tar_gz_fallback(
+            source,
+            options,
+            depth,
+            max_depth,
+            guard,
+            ancestors,
+            progress,
+            start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_stream_tar_gz_batched(
+        &self,
+        source: &ArchiveSource,
+        options: &ExtractOptions,
+        depth: usize,
+        max_depth: usize,
+        guard: &RecursiveGuard,
+        ancestors: &[[u8; 32]],
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+        start: Instant,
+    ) -> Result<Option<ExtractSummary>> {
+        source.advise_sequential();
+        let mut reader = BufReader::with_capacity(
+            256 * 1024,
+            flate2::read::MultiGzDecoder::new(Cursor::new(source.as_bytes())),
+        );
+
+        struct TarWriteItem {
+            target: PathBuf,
+            data: Vec<u8>,
+            mode: Option<u32>,
+            vfs_path: String,
+        }
+
+        let stem = strip_nested_ext(source.name());
+        let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
+        let base_dest = options.dest_dir.join(stem_tar);
+        fs::create_dir_all(&base_dest)?;
+        verify_existing_dir_not_symlink(&base_dest)?;
+
+        let mut created_dirs_vfs: HashSet<String> = HashSet::new();
+        let mut created_dirs_path: HashSet<PathBuf> = HashSet::new();
+        let mut seen_files_vfs: HashSet<String> = HashSet::new();
+        created_dirs_path.insert(base_dest.clone());
+        let mut last_parent_vfs = String::new();
+        let mut last_parent_path = base_dest.clone();
+
+        let files_extracted = AtomicU64::new(0);
+        let dirs_created = AtomicU64::new(1);
+        let bytes_written = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
+        let aborted = AtomicBool::new(false);
+        let need_fallback = AtomicBool::new(false);
+
+        const BATCH_SIZE: usize = 16;
+        const BATCH_BYTES_LIMIT: usize = 2 * 1024 * 1024;
+        const CHAN_CAP: usize = 16;
+        let (tx, rx) = flume::bounded::<Vec<TarWriteItem>>(CHAN_CAP);
+        let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(128);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).clamp(2, 4))
+            .unwrap_or(3);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let rx_w = rx.clone();
+                let pool_tx_w = pool_tx.clone();
+                let files_ref = &files_extracted;
+                let bytes_ref = &bytes_written;
+                let err_ref = &first_err;
+                let abort_ref = &aborted;
+                let preserve_perms = options.preserve_permissions;
+                s.spawn(move || {
+                    while let Ok(batch) = rx_w.recv() {
+                        for mut item in batch {
+                            if !abort_ref.load(Ordering::Relaxed) {
+                                let res = (|| -> Result<()> {
+                                    if let Some(mut f) = open_or_replace_safe_file(&item.target)? {
+                                        f.write_all(&item.data)?;
+                                    }
+                                    #[cfg(unix)]
+                                    if preserve_perms
+                                        && let Some(mode) = item.mode
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let safe_mode = mode & 0o777;
+                                        if safe_mode != 0 {
+                                            let _ = fs::set_permissions(
+                                                &item.target,
+                                                fs::Permissions::from_mode(safe_mode),
+                                            );
+                                        }
+                                    }
+                                    let n = item.data.len() as u64;
+                                    let done_b = bytes_ref.fetch_add(n, Ordering::Relaxed) + n;
+                                    let done_f = files_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if let Some(p_tx) = progress
+                                        && done_f.is_multiple_of(128)
+                                    {
+                                        let _ = p_tx.try_send(ProgressUpdate {
+                                            completed_files: done_f,
+                                            total_files: 0,
+                                            processed_bytes: done_b,
+                                            total_bytes: 0,
+                                            current_entry: item.vfs_path,
+                                        });
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = res {
+                                    abort_ref.store(true, Ordering::Relaxed);
+                                    if let Ok(mut g) = err_ref.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(e);
+                                    }
+                                }
+                            }
+                            if item.data.capacity() <= 4 * 1024 * 1024 {
+                                item.data.clear();
+                                let _ = pool_tx_w.try_send(item.data);
+                            }
+                        }
+                    }
+                });
+            }
+            drop(pool_tx);
+
+            let prod_res: Result<()> = (|| {
+                let mut hdr = [0u8; 512];
+                let mut pad_buf = [0u8; 512];
+                let mut pax_scratch: Vec<u8> = Vec::with_capacity(512);
+                let mut pax_path: Option<String> = None;
+                let mut pax_size: Option<u64> = None;
+                let mut gnu_longname: Option<String> = None;
+                let mut any_written = false;
+                let mut batch: Vec<TarWriteItem> = Vec::with_capacity(BATCH_SIZE);
+                let mut batch_bytes = 0usize;
+
+                let read_exact_or_eof = |r: &mut BufReader<flate2::read::MultiGzDecoder<Cursor<&[u8]>>>,
+                                         out: &mut [u8]|
+                 -> io::Result<bool> {
+                    let mut got = 0usize;
+                    while got < out.len() {
+                        let n = r.read(&mut out[got..])?;
+                        if n == 0 {
+                            if got == 0 {
+                                return Ok(false);
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated TAR header",
+                            ));
+                        }
+                        got += n;
+                    }
+                    Ok(true)
+                };
+
+                loop {
+                    if options.cancel_flag.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let got_hdr = read_exact_or_eof(&mut reader, &mut hdr)
+                        .map_err(|e| ZiprError::CorruptHeader(format!("TAR.GZ stream: {e}")))?;
+                    if !got_hdr || hdr.iter().all(|&b| b == 0) {
+                        break;
+                    }
+
+                    let Some(expected_chk) = core_archives::parse_tar_octal(&hdr[148..156]) else {
+                        if !any_written {
+                            need_fallback.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        return Err(ZiprError::CorruptHeader("invalid TAR checksum".into()));
+                    };
+                    let mut sum: u32 = 8 * (b' ' as u32);
+                    for &b in &hdr[0..148] {
+                        sum += b as u32;
+                    }
+                    for &b in &hdr[156..512] {
+                        sum += b as u32;
+                    }
+                    if sum as u64 != expected_chk {
+                        if !any_written {
+                            need_fallback.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        return Err(ZiprError::CorruptHeader("TAR header checksum mismatch".into()));
+                    }
+
+                    let typeflag = hdr[156];
+                    if typeflag == b'x' || typeflag == b'g' {
+                        let meta_size = core_archives::parse_tar_octal(&hdr[124..136])
+                            .ok_or_else(|| ZiprError::CorruptHeader("TAR PAX size".into()))?
+                            as usize;
+                        if meta_size > 1024 * 1024 {
+                            return Err(ZiprError::CorruptHeader("TAR PAX block too large".into()));
+                        }
+                        let pad = (512 - (meta_size & 511)) & 511;
+                        pax_scratch.resize(meta_size, 0);
+                        reader
+                            .read_exact(&mut pax_scratch)
+                            .map_err(|e| ZiprError::CorruptHeader(format!("TAR PAX body: {e}")))?;
+                        if pad > 0 {
+                            reader
+                                .read_exact(&mut pad_buf[..pad])
+                                .map_err(|e| ZiprError::CorruptHeader(format!("TAR PAX pad: {e}")))?;
+                        }
+                        if typeflag == b'g' {
+                            if meta_size > 0 && !any_written {
+                                need_fallback.store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                        } else if core_archives::parse_pax_block(
+                            &pax_scratch,
+                            &mut pax_path,
+                            &mut pax_size,
+                        )
+                        .is_none()
+                        {
+                            if !any_written {
+                                need_fallback.store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            return Err(ZiprError::CorruptHeader("invalid PAX record".into()));
+                        }
+                        continue;
+                    }
+
+                    if typeflag == b'L' || typeflag == b'K' {
+                        let meta_size = core_archives::parse_tar_octal(&hdr[124..136])
+                            .ok_or_else(|| ZiprError::CorruptHeader("TAR GNU meta size".into()))?
+                            as usize;
+                        if meta_size > 64 * 1024 {
+                            return Err(ZiprError::CorruptHeader("TAR GNU meta too large".into()));
+                        }
+                        let pad = (512 - (meta_size & 511)) & 511;
+                        pax_scratch.resize(meta_size, 0);
+                        reader
+                            .read_exact(&mut pax_scratch)
+                            .map_err(|e| ZiprError::CorruptHeader(format!("TAR GNU body: {e}")))?;
+                        if pad > 0 {
+                            reader
+                                .read_exact(&mut pad_buf[..pad])
+                                .map_err(|e| ZiprError::CorruptHeader(format!("TAR GNU pad: {e}")))?;
+                        }
+                        if typeflag == b'L' {
+                            let s = std::str::from_utf8(&pax_scratch).map_err(|_| {
+                                ZiprError::CorruptHeader("invalid UTF-8 GNU longname".into())
+                            })?;
+                            gnu_longname = Some(s.trim_end_matches('\0').to_string());
+                        }
+                        continue;
+                    }
+
+                    let pax_p = pax_path.take();
+                    let gnu_p = gnu_longname.take();
+                    let overridden_size = pax_size.take();
+
+                    if !matches!(typeflag, b'0' | 0 | b'5') {
+                        // Skip symlinks/hardlinks cleanly, or fall back if first header is exotic
+                        if let Some(sz) = overridden_size
+                            .or_else(|| core_archives::parse_tar_octal(&hdr[124..136]))
+                            && sz > 0
+                        {
+                            let skip_bytes = sz.div_ceil(512).saturating_mul(512);
+                            io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                        }
+                        continue;
+                    }
+
+                    let raw_name = if let Some(p) = pax_p.or(gnu_p) {
+                        p
+                    } else {
+                        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+                        let name_str = String::from_utf8_lossy(&hdr[0..name_end]);
+                        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+                        if prefix_end > 0 && &hdr[257..263] == b"ustar\0" {
+                            let prefix_str = String::from_utf8_lossy(&hdr[345..345 + prefix_end]);
+                            format!("{prefix_str}/{name_str}")
+                        } else {
+                            name_str.into_owned()
+                        }
+                    };
+
+                    let vfs_path = normalize_vfs_path(&raw_name);
+                    let is_dir = typeflag == b'5' || raw_name.ends_with('/');
+                    let raw_size = if is_dir {
+                        0
+                    } else if let Some(s) = overridden_size {
+                        s
+                    } else {
+                        match core_archives::parse_tar_octal(&hdr[124..136]) {
+                            Some(s) => s,
+                            None => {
+                                if !any_written {
+                                    need_fallback.store(true, Ordering::Relaxed);
+                                    return Ok(());
+                                }
+                                return Err(ZiprError::CorruptHeader("invalid TAR size".into()));
+                            }
+                        }
+                    };
+
+                    if vfs_path.is_empty() {
+                        if raw_size > 0 {
+                            let skip_bytes = raw_size.div_ceil(512).saturating_mul(512);
+                            io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                        }
+                        continue;
+                    }
+
+                    if is_dir {
+                        if seen_files_vfs.contains(&vfs_path) {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "conflicting file and directory path in archive: {vfs_path}"
+                            )));
+                        }
+                        let dir_target = if is_clean_rel_vfs(&vfs_path) {
+                            if created_dirs_vfs.contains(&vfs_path) {
+                                continue;
+                            }
+                            base_dest.join(&vfs_path)
+                        } else {
+                            sanitize_extract_path(&base_dest, &vfs_path)?
+                        };
+                        if !created_dirs_path.contains(&dir_target) {
+                            fs::create_dir_all(&dir_target)?;
+                            let mut cur = dir_target.as_path();
+                            while cur != base_dest {
+                                verify_existing_dir_not_symlink(cur)?;
+                                created_dirs_path.insert(cur.to_path_buf());
+                                match cur.parent() {
+                                    Some(p) => cur = p,
+                                    None => break,
+                                }
+                            }
+                            created_dirs_vfs.insert(vfs_path);
+                            dirs_created.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+
+                    if created_dirs_vfs.contains(&vfs_path) {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "conflicting file and directory path in archive: {vfs_path}"
+                        )));
+                    }
+
+                    let target_base = if is_clean_rel_vfs(&vfs_path) {
+                        if let Some(slash) = vfs_path.rfind('/') {
+                            let parent_vfs = &vfs_path[..slash];
+                            if parent_vfs != last_parent_vfs {
+                                if !created_dirs_vfs.contains(parent_vfs) {
+                                    let p_dir = base_dest.join(parent_vfs);
+                                    fs::create_dir_all(&p_dir)?;
+                                    let mut cur = p_dir.as_path();
+                                    while cur != base_dest {
+                                        verify_existing_dir_not_symlink(cur)?;
+                                        created_dirs_path.insert(cur.to_path_buf());
+                                        match cur.parent() {
+                                            Some(p) => cur = p,
+                                            None => break,
+                                        }
+                                    }
+                                    created_dirs_vfs.insert(parent_vfs.to_string());
+                                    dirs_created.fetch_add(1, Ordering::Relaxed);
+                                    last_parent_path = p_dir;
+                                } else {
+                                    last_parent_path.clone_from(&base_dest);
+                                    last_parent_path.push(parent_vfs);
+                                }
+                                last_parent_vfs.clear();
+                                last_parent_vfs.push_str(parent_vfs);
+                            }
+                        }
+                        base_dest.join(&vfs_path)
+                    } else {
+                        let t = sanitize_extract_path(&base_dest, &vfs_path)?;
+                        if created_dirs_path.contains(&t) {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "conflicting file and directory path in archive: {vfs_path}"
+                            )));
+                        }
+                        if let Some(parent) = t.parent()
+                            && parent != last_parent_path.as_path()
+                        {
+                            if !created_dirs_path.contains(parent) {
+                                fs::create_dir_all(parent)?;
+                                let mut cur = parent;
+                                while cur != base_dest {
+                                    verify_existing_dir_not_symlink(cur)?;
+                                    created_dirs_path.insert(cur.to_path_buf());
+                                    match cur.parent() {
+                                        Some(p) => cur = p,
+                                        None => break,
+                                    }
+                                }
+                                dirs_created.fetch_add(1, Ordering::Relaxed);
+                            }
+                            last_parent_path.clear();
+                            last_parent_path.push(parent);
+                            last_parent_vfs.clear();
+                        }
+                        t
+                    };
+
+                    if raw_size > MAX_SINGLE_ENTRY_BYTES {
+                        return Err(ZiprError::CorruptHeader(
+                            "TAR entry exceeds 2 GiB safety limit".into(),
+                        ));
+                    }
+
+                    let mut target = target_base;
+                    if options.conflict != ConflictPolicy::Overwrite && target.exists() {
+                        match options.conflict {
+                            ConflictPolicy::Skip => {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                if raw_size > 0 {
+                                    let skip_bytes = raw_size.div_ceil(512).saturating_mul(512);
+                                    io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                                }
+                                continue;
+                            }
+                            ConflictPolicy::Rename => target = unique_rename_path(&target),
+                            ConflictPolicy::Overwrite => {}
+                        }
+                    }
+
+                    seen_files_vfs.insert(vfs_path.clone());
+
+                    let len = raw_size as usize;
+                    let mut buf = pool_rx.try_recv().unwrap_or_default();
+                    buf.resize(len, 0);
+                    if len > 0 {
+                        reader
+                            .read_exact(&mut buf)
+                            .map_err(|e| ZiprError::CorruptHeader(format!("TAR entry body: {e}")))?;
+                        let pad = (512 - (len & 511)) & 511;
+                        if pad > 0 {
+                            reader.read_exact(&mut pad_buf[..pad]).map_err(|e| {
+                                ZiprError::CorruptHeader(format!("TAR entry pad: {e}"))
+                            })?;
+                        }
+                    }
+
+                    let mode = core_archives::parse_tar_octal(&hdr[100..108]).map(|m| m as u32);
+                    any_written = true;
+
+                    if depth < max_depth
+                        && looks_like_archive_ext(&vfs_path)
+                        && is_extractable_nested_archive(&vfs_path, &buf).is_some()
+                    {
+                        if !batch.is_empty() {
+                            let send_batch = std::mem::replace(
+                                &mut batch,
+                                Vec::with_capacity(BATCH_SIZE),
+                            );
+                            batch_bytes = 0;
+                            if tx.send(send_batch).is_err() {
+                                break;
+                            }
+                        }
+                        let nested_src = ArchiveSource::from_bytes(vfs_path.clone(), buf);
+                        let nested_opts = ExtractOptions {
+                            dest_dir: target
+                                .parent()
+                                .unwrap_or(&base_dest)
+                                .join(strip_nested_ext(&vfs_path)),
+                            password: options.password.clone(),
+                            conflict: options.conflict,
+                            verify_checksums: options.verify_checksums,
+                            preserve_permissions: options.preserve_permissions,
+                            selected_ids: None,
+                            cancel_flag: options.cancel_flag.clone(),
+                        };
+                        let sum = self.extract_recursive_guarded(
+                            nested_src,
+                            &nested_opts,
+                            depth + 1,
+                            max_depth,
+                            guard,
+                            ancestors,
+                            None,
+                        )?;
+                        files_extracted.fetch_add(sum.files_extracted, Ordering::Relaxed);
+                        dirs_created.fetch_add(sum.dirs_created, Ordering::Relaxed);
+                        bytes_written.fetch_add(sum.bytes_written, Ordering::Relaxed);
+                        skipped.fetch_add(sum.skipped, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    guard.reserve_files_and_bytes(1, buf.len() as u64)?;
+                    batch_bytes += buf.len();
+                    batch.push(TarWriteItem {
+                        target,
+                        data: buf,
+                        mode,
+                        vfs_path: if progress.is_some() {
+                            vfs_path
+                        } else {
+                            String::new()
+                        },
+                    });
+
+                    if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTES_LIMIT {
+                        let send_batch =
+                            std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                        batch_bytes = 0;
+                        if tx.send(send_batch).is_err() {
+                            break;
+                        }
+                    }
+                }
+
+                if !batch.is_empty() && !aborted.load(Ordering::Relaxed) {
+                    let _ = tx.send(batch);
+                }
+                Ok(())
+            })();
+
+            drop(tx);
+            if let Err(e) = prod_res {
+                aborted.store(true, Ordering::Relaxed);
+                if let Ok(mut g) = first_err.lock()
+                    && g.is_none()
+                {
+                    *g = Some(e);
+                }
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        if need_fallback.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+
+        Ok(Some(ExtractSummary {
+            files_extracted: files_extracted.load(Ordering::Relaxed),
+            dirs_created: dirs_created.load(Ordering::Relaxed),
+            bytes_written: bytes_written.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_stream_tar_gz_fallback(
+        &self,
+        source: &ArchiveSource,
+        options: &ExtractOptions,
+        depth: usize,
+        max_depth: usize,
+        guard: &RecursiveGuard,
+        ancestors: &[[u8; 32]],
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+        start: Instant,
+    ) -> Result<Option<ExtractSummary>> {
         source.advise_sequential();
         let reader = BufReader::with_capacity(
             256 * 1024,
@@ -325,6 +820,9 @@ impl ZiprRegistry {
             vfs_path: String,
         }
 
+        let stem = strip_nested_ext(source.name());
+        let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
+        let base_dest = options.dest_dir.join(stem_tar);
         fs::create_dir_all(&base_dest)?;
         verify_existing_dir_not_symlink(&base_dest)?;
 
@@ -343,7 +841,6 @@ impl ZiprRegistry {
         const POOL_CAP: usize = 64;
         let (tx, rx) = flume::bounded::<TarWriteItem>(POOL_CAP);
         let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(POOL_CAP);
-        // Two writer workers keep disk I/O overlapped with single-stream zlib-rs without ext4 dir lock thrashing.
         let workers = 2usize;
 
         std::thread::scope(|s| {

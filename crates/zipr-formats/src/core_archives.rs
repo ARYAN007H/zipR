@@ -888,7 +888,7 @@ struct TarSpan {
 }
 
 #[inline]
-fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+pub(crate) fn parse_tar_octal(field: &[u8]) -> Option<u64> {
     if field.first().is_some_and(|&b| b & 0x80 != 0) {
         return None; // base-256 GNU extension falls back to `tar` crate
     }
@@ -911,7 +911,7 @@ fn parse_tar_octal(field: &[u8]) -> Option<u64> {
 }
 
 #[inline]
-fn parse_pax_block(
+pub(crate) fn parse_pax_block(
     data: &[u8],
     pax_path: &mut Option<String>,
     pax_size: &mut Option<u64>,
@@ -1287,11 +1287,17 @@ impl ArchiveContainer for TarContainer {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
-        let use_parallel = file_targets.len() > 1
-            && total_bytes >= 8 * 1024 * 1024
-            && (total_bytes / total_files.max(1)) >= 256 * 1024;
+        let avg_size = total_bytes / total_files.max(1);
+        let has_unique_paths = if file_targets.len() > 1 && total_bytes >= 4 * 1024 * 1024 {
+            let mut seen = HashSet::with_capacity(file_targets.len());
+            file_targets
+                .iter()
+                .all(|(e, _)| seen.insert(e.path.as_str()))
+        } else {
+            false
+        };
 
-        if use_parallel {
+        if has_unique_paths && avg_size >= 256 * 1024 {
             file_targets.par_iter().try_for_each(|(entry, target_ref)| {
                 write_one(
                     entry,
@@ -1300,6 +1306,19 @@ impl ArchiveContainer for TarContainer {
                     &processed_bytes,
                     &files_extracted,
                 )
+            })?;
+        } else if has_unique_paths && file_targets.len() >= 16 {
+            file_targets.par_chunks(64).try_for_each(|chunk| -> Result<()> {
+                for (entry, target_ref) in chunk {
+                    write_one(
+                        entry,
+                        target_ref,
+                        &skipped,
+                        &processed_bytes,
+                        &files_extracted,
+                    )?;
+                }
+                Ok(())
             })?;
         } else {
             for (entry, target_ref) in &file_targets {
