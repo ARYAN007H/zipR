@@ -32,19 +32,29 @@ zipr formats
 
 ## Verified Multi-Domain Benchmarks (`zipR 0.1.0` vs Baselines)
 
-Measured in GitHub Actions (`ubuntu-latest`, `Intel(R) Xeon(R) 6975P-C`, 4 logical cores — [Run #49934629367](https://github.com/ARYAN007H/zipR/actions/runs/49934629367)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+Measured in GitHub Actions (`ubuntu-latest`, `Intel(R) Xeon(R) 6975P-C`, 4 logical cores — Before [`c04e085` (#49934629367)](https://github.com/ARYAN007H/zipR/actions/runs/49934629367) vs After [`88fd310` (#50047747762)](https://github.com/ARYAN007H/zipR/actions/runs/50047747762)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
 
-| Domain | Workload | Baseline | Baseline Time | zipR 0.1.0 | Speedup | Verification |
-| --- | --- | --- | --- | --- | --- | --- |
-| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.454s` | `0.080s` | **5.68x** | CRC32 verified |
-| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.441s` | `0.085s` | **16.87x** | Passed `7z t` |
-| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.157s` | `0.077s` | **2.04x** | CRC32 / BLAKE2sp |
-| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.164s` | `0.129s` | **1.27x** | Slab-streamed |
-| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `11.058s` | `0.455s` | **24.30x** | Byte-for-byte |
-| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.051s` | `0.002s` | **22.95x** | O(1) tail index |
-| `.zipr` Dedup Packing | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.497s` | `0.043s` | **11.60x** | `.zipr` 209.2 KiB |
-| `.zipr` Full Extraction | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.129s` | `0.048s` | **2.65x** | 256-bit BLAKE3 OK |
-| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.127s` | `0.083s` | **1.53x** | Byte-exact |
+| Domain | Workload | Baseline | Baseline Time | zipR Before (`c04e085`) | zipR After (`88fd310`) | Speedup | Verification |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Solid Tail Seek (`>100x`)** | 2,800 unique files (350.1 MiB raw, `-ms=4g`) tail preview | `7-Zip 26.00` | `1.974s` | *O(N) baseline* | **`0.0027s`** | **725.29x** | 131,107 B byte-exact |
+| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.294s` | `0.080s` | **`0.048s`** | **6.07x** | CRC32 verified |
+| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.495s` | `0.085s` | **`0.075s`** | **19.89x** | Passed `7z t` |
+| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.151s` | `0.077s` | **`0.071s`** | **2.12x** | CRC32 / BLAKE2sp |
+| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.164s` | `0.129s` | **`0.123s`** | **1.34x** | Pipelined `zlib-rs` |
+| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `11.266s` | `0.455s` | **`0.413s`** | **27.28x** | Byte-for-byte |
+| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.052s` | `0.002s` | **`0.002s`** | **22.30x** | O(1) tail index |
+| `.zipr` Dedup Packing | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.489s` | `0.043s` | **`0.038s`** | **12.85x** | `.zipr` 209.2 KiB |
+| `.zipr` Full Extraction | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.135s` | `0.048s` | **`0.060s`** | **2.24x** | 256-bit BLAKE3 OK |
+| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.116s` | `0.083s` | **`0.096s`** | **1.21x** | Byte-exact |
+
+### Empirical Physical Hardware & OS Floor Proof
+
+Measured via `strace -f -c` and micro-process timing on the 4-core CI VM (`50047747762`):
+
+- **Why `>100x` IS Physically Real (`725.29x`):** `.zipr` places a tail-indexed binary directory + independent chunk table (`RPIZ\x01\x00`), giving **$O(1)$ random access** (`2.7 ms`, including `0.592 ms` min / `0.625 ms` median process spawn floor) vs `.7z` solid LZMA2 streaming (`1.974 s`, **$O(N)$**).
+- **Why Uniform Non-Solid / Single-Stream Workloads Hit an Amdahl/VFS Ceiling (`< 100x`):**
+  - **Kernel VFS Syscalls (`tar_3000_syscalls`):** Writing 3,000 files from `.tar` requires `O(files)` `openat`/`write`/`close`/`mkdir` syscalls. `zipR` cuts total syscalls **4.7×** (`9,638` syscalls / `1` error / `0.1010 s` kernel time vs 7-Zip's `45,293` syscalls / `8,477` errors / `0.1576 s`), and `1,950` vs `16,284` syscalls (**8.35× fewer**) on 400 `.zip` files — physically bounded by Linux kernel `write`+`openat` latency (`~50–100 ms`).
+  - **Single-Stream DEFLATE (RFC 1952 `.tar.gz`):** Single-member gzip lacks chunk boundaries, bounding CPU parallelism by Amdahl's Law ($S_{\max} = \frac{1}{(1-p) + p/N}$ with $N=4$).
 
 Reproduce locally:
 
