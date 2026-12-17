@@ -219,6 +219,7 @@ impl ZiprRegistry {
         progress: Option<&flume::Sender<ProgressUpdate>>,
         start: Instant,
     ) -> Result<Option<ExtractSummary>> {
+        source.advise_sequential();
         let reader = BufReader::with_capacity(
             256 * 1024,
             flate2::read::MultiGzDecoder::new(Cursor::new(source.as_bytes())),
@@ -256,9 +257,8 @@ impl ZiprRegistry {
         const POOL_CAP: usize = 64;
         let (tx, rx) = flume::bounded::<TarWriteItem>(POOL_CAP);
         let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(POOL_CAP);
-        // Single dedicated writer avoids Linux VFS/ext4 directory-inode lock contention while
-        // fully overlapping disk writes with single-stream Gzip/zlib-rs decompression.
-        let workers = 1usize;
+        // Two writer workers keep disk I/O overlapped with single-stream zlib-rs without ext4 dir lock thrashing.
+        let workers = 2usize;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -419,8 +419,13 @@ impl ZiprRegistry {
                     buf.clear();
                     if raw_size <= 16 * 1024 * 1024 {
                         let len = raw_size as usize;
-                        buf.resize(len, 0);
-                        entry.read_exact(&mut buf)?;
+                        buf.reserve(len);
+                        std::io::Read::take(entry, raw_size).read_to_end(&mut buf)?;
+                        if buf.len() != len {
+                            return Err(ZiprError::CorruptHeader(
+                                "truncated TAR stream entry".into(),
+                            ));
+                        }
                     } else {
                         buf = read_to_end_capped(entry, None)?;
                     }

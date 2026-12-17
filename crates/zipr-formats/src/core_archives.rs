@@ -1100,26 +1100,30 @@ impl ArchiveContainer for TarContainer {
         Ok(bytes[span.offset..span.offset + take].to_vec())
     }
 
-    /// Sequential archive-order TAR extraction: avoids cross-thread VFS directory-inode
-    /// contention, Rayon futex stalls, and concurrent mmap page-fault locking on zero-CPU stores.
+    /// Adaptive TAR extraction: keeps sequential archive order for many small files (zero
+    /// VFS inode lock contention), while using Rayon + L2-hot chunk staging across cores for
+    /// large multi-megabyte shards (e.g. 1 GiB TAR bundles).
     fn extract_to(
         &self,
         options: &ExtractOptions,
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
         let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
-        let mut processed_bytes = 0u64;
-        let mut skipped = 0u64;
-        let mut files_extracted = 0u64;
         let bytes = self.source.as_bytes();
-        // Stage smaller entries through an L2-hot buffer so Linux `write()` doesn't fault mmap PTEs under inode locks.
-        let mut stage = Vec::<u8>::with_capacity(256 * 1024);
+        const STAGE_CAP: usize = 512 * 1024;
 
-        for (entry, target_ref) in file_targets {
+        let write_one = |entry: &VfsEntry,
+                         target_ref: &Path,
+                         stage: &mut Vec<u8>,
+                         skipped: &AtomicU64,
+                         processed_bytes: &AtomicU64,
+                         files_extracted: &AtomicU64|
+         -> Result<()> {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
@@ -1127,32 +1131,30 @@ impl ArchiveContainer for TarContainer {
             let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
                 match options.conflict {
                     ConflictPolicy::Skip => {
-                        skipped += 1;
-                        continue;
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
                     }
                     ConflictPolicy::Rename => {
-                        target_owned = unique_rename_path(&target_ref);
+                        target_owned = unique_rename_path(target_ref);
                         &target_owned
                     }
-                    ConflictPolicy::Overwrite => target_ref.as_path(),
+                    ConflictPolicy::Overwrite => target_ref,
                 }
             } else {
-                target_ref.as_path()
+                target_ref
             };
 
             let span = &self.spans[entry.id as usize];
-            let end = span.offset.saturating_add(span.size).min(bytes.len());
             if span.offset > bytes.len() {
                 return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
             }
+            let end = span.offset.saturating_add(span.size).min(bytes.len());
             let slice = &bytes[span.offset..end];
             if let Some(mut f) = open_or_replace_safe_file(target)? {
-                if slice.len() <= 256 * 1024 {
+                for chunk in slice.chunks(STAGE_CAP) {
                     stage.clear();
-                    stage.extend_from_slice(slice);
-                    f.write_all(&stage)?;
-                } else {
-                    f.write_all(slice)?;
+                    stage.extend_from_slice(chunk);
+                    f.write_all(stage)?;
                 }
             }
 
@@ -1167,27 +1169,64 @@ impl ArchiveContainer for TarContainer {
                 }
             }
 
-            processed_bytes += slice.len() as u64;
-            files_extracted += 1;
+            let done_b =
+                processed_bytes.fetch_add(slice.len() as u64, Ordering::Relaxed) + slice.len() as u64;
+            let done_f = files_extracted.fetch_add(1, Ordering::Relaxed) + 1;
 
             if let Some(tx) = progress
-                && (files_extracted.is_multiple_of(64) || files_extracted == total_files)
+                && (done_f.is_multiple_of(64) || done_f == total_files)
             {
                 let _ = tx.try_send(ProgressUpdate {
-                    completed_files: files_extracted,
+                    completed_files: done_f,
                     total_files,
-                    processed_bytes,
+                    processed_bytes: done_b,
                     total_bytes,
                     current_entry: entry.path.clone(),
                 });
             }
+            Ok(())
+        };
+
+        let processed_bytes = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let files_extracted = AtomicU64::new(0);
+        let use_parallel = file_targets.len() > 1
+            && total_bytes >= 8 * 1024 * 1024
+            && (total_bytes / total_files.max(1)) >= 256 * 1024;
+
+        if use_parallel {
+            file_targets.par_iter().try_for_each_init(
+                || Vec::<u8>::with_capacity(STAGE_CAP),
+                |stage, (entry, target_ref)| {
+                    write_one(
+                        entry,
+                        target_ref,
+                        stage,
+                        &skipped,
+                        &processed_bytes,
+                        &files_extracted,
+                    )
+                },
+            )?;
+        } else {
+            let mut stage = Vec::<u8>::with_capacity(STAGE_CAP);
+            for (entry, target_ref) in &file_targets {
+                write_one(
+                    entry,
+                    target_ref,
+                    &mut stage,
+                    &skipped,
+                    &processed_bytes,
+                    &files_extracted,
+                )?;
+            }
         }
 
         Ok(ExtractSummary {
-            files_extracted,
+            files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
-            bytes_written: processed_bytes,
-            skipped,
+            bytes_written: processed_bytes.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
