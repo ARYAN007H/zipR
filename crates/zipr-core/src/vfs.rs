@@ -488,13 +488,8 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     if entry_path.contains('\0') {
         return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
     }
-    // Zero-allocation fast path for clean forward-slash relative VFS paths
-    if !entry_path.is_empty()
-        && !entry_path.starts_with('/')
-        && !entry_path.contains('\\')
-        && !entry_path.contains("..")
-        && !entry_path.contains(':')
-    {
+    // Zero-allocation fast path strictly for clean forward-slash Normal segments
+    if is_clean_rel_vfs(entry_path) {
         return Ok(dest_dir.join(entry_path));
     }
     let normalized = entry_path.replace('\\', "/");
@@ -519,10 +514,15 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
 fn is_clean_rel_vfs(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
+        && !path.starts_with("./")
         && !path.contains('\\')
         && !path.contains("..")
         && !path.contains(':')
         && !path.contains('\0')
+        && !path.contains("//")
+        && !path.contains("/./")
+        && path != "."
+        && !path.ends_with("/.")
 }
 
 pub fn prepare_extract_targets<'a>(
