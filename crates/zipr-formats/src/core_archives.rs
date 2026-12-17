@@ -911,6 +911,42 @@ fn parse_tar_octal(field: &[u8]) -> Option<u64> {
 }
 
 #[inline]
+fn parse_pax_block(
+    data: &[u8],
+    pax_path: &mut Option<String>,
+    pax_size: &mut Option<u64>,
+) -> Option<()> {
+    let mut i = 0usize;
+    while i < data.len() {
+        let sp_rel = data[i..].iter().position(|&b| b == b' ')?;
+        let sp = i + sp_rel;
+        let len_str = std::str::from_utf8(&data[i..sp]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len < 5 {
+            return None;
+        }
+        let end = i.checked_add(rec_len)?;
+        if end > data.len() || data[end - 1] != b'\n' {
+            return None;
+        }
+        let body = &data[sp + 1..end - 1];
+        let eq = body.iter().position(|&b| b == b'=')?;
+        let key = &body[..eq];
+        let val = &body[eq + 1..];
+        if key == b"path" {
+            *pax_path = Some(std::str::from_utf8(val).ok()?.to_string());
+        } else if key == b"size" {
+            let s = std::str::from_utf8(val).ok()?.parse::<u64>().ok()?;
+            *pax_size = Some(s);
+        } else if key == b"linkpath" || key.starts_with(b"GNU.sparse") {
+            return None;
+        }
+        i = end;
+    }
+    Some(())
+}
+
+#[inline]
 fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
     if bytes.len() < 1024 || !bytes.len().is_multiple_of(512) {
         return None;
@@ -918,6 +954,9 @@ fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
     let mut entries = Vec::with_capacity((bytes.len() / 8192).clamp(64, 65_536));
     let mut spans = Vec::with_capacity(entries.capacity());
     let mut pos = 0usize;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_longname: Option<String> = None;
 
     while pos + 512 <= bytes.len() {
         let hdr = &bytes[pos..pos + 512];
@@ -938,33 +977,87 @@ fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
         }
 
         let typeflag = hdr[156];
+        if typeflag == b'x' || typeflag == b'g' {
+            let meta_size = parse_tar_octal(&hdr[124..136])? as usize;
+            if meta_size > 1024 * 1024 {
+                return None;
+            }
+            let data_offset = pos + 512;
+            let aligned = (meta_size + 511) & !511;
+            let next_pos = data_offset.checked_add(aligned)?;
+            if next_pos > bytes.len() {
+                return None;
+            }
+            if typeflag == b'g' {
+                if meta_size > 0 {
+                    return None;
+                }
+            } else {
+                parse_pax_block(
+                    &bytes[data_offset..data_offset + meta_size],
+                    &mut pax_path,
+                    &mut pax_size,
+                )?;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if typeflag == b'L' {
+            let meta_size = parse_tar_octal(&hdr[124..136])? as usize;
+            if meta_size > 64 * 1024 {
+                return None;
+            }
+            let data_offset = pos + 512;
+            let aligned = (meta_size + 511) & !511;
+            let next_pos = data_offset.checked_add(aligned)?;
+            if next_pos > bytes.len() {
+                return None;
+            }
+            let raw_name = std::str::from_utf8(&bytes[data_offset..data_offset + meta_size]).ok()?;
+            gnu_longname = Some(raw_name.trim_end_matches('\0').to_string());
+            pos = next_pos;
+            continue;
+        }
+
         // Fast path handles standard regular files ('0' or '\0') and directories ('5');
-        // symlinks, PAX ('x'/'g'), GNU long names ('L'/'K'), etc. fall back to `tar::Archive`.
+        // symlinks, hardlinks, GNU long links ('K'), sparse files, etc. fall back to `tar::Archive`.
         if !matches!(typeflag, b'0' | 0 | b'5') {
             return None;
         }
-        // Bail cleanly if prefix[345..500] contains a prefix we should join or fallback
-        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let name_str = std::str::from_utf8(&hdr[0..name_end]).ok()?;
-        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
-        let full_path = if prefix_end > 0 && &hdr[257..263] == b"ustar\0" {
-            let prefix_str = std::str::from_utf8(&hdr[345..345 + prefix_end]).ok()?;
-            format!("{prefix_str}/{name_str}")
+
+        let pax_p = pax_path.take();
+        let gnu_p = gnu_longname.take();
+        let overridden_path = pax_p.or(gnu_p);
+        let full_path = if let Some(p) = overridden_path {
+            p
         } else {
-            name_str.to_string()
+            let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name_str = std::str::from_utf8(&hdr[0..name_end]).ok()?;
+            let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+            if prefix_end > 0 && &hdr[257..263] == b"ustar\0" {
+                let prefix_str = std::str::from_utf8(&hdr[345..345 + prefix_end]).ok()?;
+                format!("{prefix_str}/{name_str}")
+            } else {
+                name_str.to_string()
+            }
         };
 
         let is_dir = typeflag == b'5' || full_path.ends_with('/');
+        let overridden_size = pax_size.take();
         let size = if is_dir {
             0
+        } else if let Some(s) = overridden_size {
+            s
         } else {
             parse_tar_octal(&hdr[124..136])?
         };
         let mode = parse_tar_octal(&hdr[100..108]).map(|m| m as u32);
         let mtime = parse_tar_octal(&hdr[136..148]).map(|m| m as i64);
 
+        let size_usize = usize::try_from(size).ok()?;
         let data_offset = pos + 512;
-        let aligned = ((size as usize) + 511) & !511;
+        let aligned = size_usize.checked_add(511)? & !511;
         let next_pos = data_offset.checked_add(aligned)?;
         if next_pos > bytes.len() {
             return None;
@@ -982,9 +1075,13 @@ fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
         entries.push(vfs);
         spans.push(TarSpan {
             offset: data_offset,
-            size: size as usize,
+            size: size_usize,
         });
         pos = next_pos;
+    }
+
+    if pax_path.is_some() || pax_size.is_some() || gnu_longname.is_some() {
+        return None;
     }
 
     Some((entries, spans))
