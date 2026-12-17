@@ -46,7 +46,7 @@
         <a
           class="btn-nav"
           id="nav-download-link"
-          href="https://github.com/ARYAN007H/zipR/actions/runs/50058029031"
+          href="https://github.com/ARYAN007H/zipR/actions/runs/50071657736"
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -64,7 +64,7 @@
             <span class="sep" aria-hidden="true">·</span>
             <span>RUST 2024 + GPUI WORKBENCH</span>
             <span class="sep" aria-hidden="true">·</span>
-            <span id="hero-receipt-label">AMD EPYC 9V74 · 4 CORES · CI #50058029031</span>
+            <span id="hero-receipt-label">AMD EPYC 9V74 · 4 CORES · CI #50071657736</span>
           </div>
 
           <div class="hero-grid">
@@ -93,7 +93,7 @@
                 <a
                   class="btn btn-primary"
                   id="hero-download-link"
-                  href="https://github.com/ARYAN007H/zipR/actions/runs/50058029031"
+                  href="https://github.com/ARYAN007H/zipR/actions/runs/50071657736"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -125,7 +125,7 @@
                 <div class="race-tracks">
                   <div class="track-header">
                     <span class="track-title-zipr">zipR 0.1.0 · Rayon 4-Core Pool</span>
-                    <span class="track-clock" id="race-clock-zipr">0.052s</span>
+                    <span class="track-clock" id="race-clock-zipr">0.056s</span>
                   </div>
                   <div class="core-lanes" aria-label="Four parallel CPU worker lanes">
                     <div class="core-lane">
@@ -150,7 +150,7 @@
 
                   <div class="track-header">
                     <span class="track-title-base" id="race-base-name">7-Zip 26.00 (x64)</span>
-                    <span class="track-clock track-clock-muted" id="race-clock-base">0.649s</span>
+                    <span class="track-clock track-clock-muted" id="race-clock-base">0.448s</span>
                   </div>
                   <div class="core-lane">
                     <span class="core-id">IO</span>
@@ -160,7 +160,7 @@
 
                 <div class="frame-footer">
                   <span id="race-workload-label">400 Deflate files (293.1 MiB raw)</span>
-                  <strong class="speed-readout" id="race-speedup-label">12.49× faster</strong>
+                  <strong class="speed-readout" id="race-speedup-label">7.94× faster</strong>
                 </div>
               </div>
 
@@ -191,28 +191,28 @@
           <div class="spec-ledger" aria-label="Headline benchmark telemetry">
             <div class="spec-cell">
               <span class="spec-k">1.00 GiB .zip Extract</span>
-              <span class="spec-v" id="hero-stat-1gb">643.9 MiB/s</span>
-              <span class="spec-sub" id="hero-stat-1gb-sub">1.590s vs 3.377s · 2.12×</span>
+              <span class="spec-v" id="hero-stat-1gb">970.7 MiB/s</span>
+              <span class="spec-sub" id="hero-stat-1gb-sub">1.055s vs 3.374s · 3.20×</span>
             </div>
             <div class="spec-cell">
               <span class="spec-k">Mainstream .zip Extract</span>
-              <span class="spec-v" id="hero-stat-zip-x">12.49×</span>
-              <span class="spec-sub" id="hero-stat-zip">0.052s vs 0.649s</span>
+              <span class="spec-v" id="hero-stat-zip-x">7.94×</span>
+              <span class="spec-sub" id="hero-stat-zip">0.056s vs 0.448s</span>
             </div>
             <div class="spec-cell">
               <span class="spec-k">Parallel .zip Pack</span>
-              <span class="spec-v" id="hero-stat-pack-x">14.99×</span>
-              <span class="spec-sub" id="hero-stat-pack">0.104s vs 1.561s</span>
+              <span class="spec-v" id="hero-stat-pack-x">14.44×</span>
+              <span class="spec-sub" id="hero-stat-pack">0.101s vs 1.452s</span>
             </div>
             <div class="spec-cell">
               <span class="spec-k">Clean-Room RAR5</span>
-              <span class="spec-v" id="hero-stat-rar-x">3.76×</span>
-              <span class="spec-sub" id="hero-stat-rar">0.043s vs 0.161s</span>
+              <span class="spec-v" id="hero-stat-rar-x">5.23×</span>
+              <span class="spec-sub" id="hero-stat-rar">0.031s vs 0.161s</span>
             </div>
             <div class="spec-cell">
               <span class="spec-k">O(1) Solid Tail Seek</span>
-              <span class="spec-v" id="hero-stat-tail-x">503.67×</span>
-              <span class="spec-sub" id="hero-stat-tail">0.0037s vs 1.8866s</span>
+              <span class="spec-v" id="hero-stat-tail-x">490.79×</span>
+              <span class="spec-sub" id="hero-stat-tail">0.0038s vs 1.8511s</span>
             </div>
           </div>
         </div>
@@ -228,7 +228,7 @@
             </div>
             <p class="sec-desc">
               Every claim below ships with raw timings, MiB/s sustained rates, <code>strace -f -c</code> syscall counts,
-              and physical hardware ceilings—including workloads where baselines match or beat mmap.
+              and physical hardware ceilings across all 12 verified workloads.
             </p>
           </header>
 
@@ -240,7 +240,7 @@
             <div class="proof-block">
               <div class="proof-head">
                 <span class="sec-eyebrow">ASYMPTOTIC PROOF · SOLID ARCHIVES</span>
-                <span class="proof-tag" id="solid-speedup-tag">503.67×</span>
+                <span class="proof-tag" id="solid-speedup-tag">490.79×</span>
               </div>
               <h3 class="proof-title" id="solid-title">Solid Archive Tail Seek (2,800 files, O(N) vs O(1))</h3>
               <p class="proof-meta" id="solid-workload">2,800 unique files (350.1 MiB raw), extract tail entry</p>
@@ -248,11 +248,11 @@
               <div class="solid-bars">
                 <div class="solid-row">
                   <span class="solid-name">zipR (.zipr O(1) tail directory)</span>
-                  <strong class="mono-num solid-fast" id="solid-zipr-val">0.0037s</strong>
+                  <strong class="mono-num solid-fast" id="solid-zipr-val">0.0038s</strong>
                 </div>
                 <div class="solid-row">
                   <span class="solid-name">7-Zip 26.00 (-ms=4g solid stream)</span>
-                  <strong class="mono-num" id="solid-7z-val">1.8866s</strong>
+                  <strong class="mono-num" id="solid-7z-val">1.8511s</strong>
                 </div>
               </div>
 
@@ -324,11 +324,11 @@
             <a
               class="link-underline"
               id="bench-ci-link"
-              href="https://github.com/ARYAN007H/zipR/actions/runs/50058029031"
+              href="https://github.com/ARYAN007H/zipR/actions/runs/50071657736"
               target="_blank"
               rel="noopener noreferrer"
             >
-              Inspect CI Run #50058029031
+              Inspect CI Run #50071657736
             </a>
           </header>
 
@@ -575,7 +575,7 @@
               <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer">Source</a>
               <a
                 id="footer-ci-link"
-                href="https://github.com/ARYAN007H/zipR/actions/runs/50058029031"
+                href="https://github.com/ARYAN007H/zipR/actions/runs/50071657736"
                 target="_blank"
                 rel="noopener noreferrer"
               >

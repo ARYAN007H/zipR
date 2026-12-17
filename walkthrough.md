@@ -19,7 +19,7 @@
 | Preview Server Static Serving | `server.js` | Canonicalizes paths with `path.resolve` and enforces strict `resolved.startsWith(docsRoot + path.sep)` confinement with `X-Content-Type-Options: nosniff`. |
 | Website Dynamic DOM Rendering | `docs/app.js` | Escapes dynamic strings or constructs DOM nodes with `textContent` / safe attributes rather than injecting unescaped external input. |
 | Cryptographic Key Derivation | `crates/zipr-codecs/src/lib.rs` | Uses Argon2id key derivation and authenticated XChaCha20-Poly1305 AEAD for encrypted `.zipr` containers. |
-| CI & Cross-Platform Verification | `.github/workflows/ci.yml` | GitHub Actions Run `50058029031` (`e9ef09a`) passed `32/32` workspace security/chaos tests, `1.00 GiB` `.zip`/`.tar` endurance checks, and Linux/macOS/Windows desktop builds. |
+| CI & Cross-Platform Verification | `.github/workflows/ci.yml` | GitHub Actions Run `50071657736` (`1e4dc5d`) passed `32/32` workspace security/chaos tests, `1.00 GiB` `.zip`/`.tar` endurance checks, and Linux/macOS/Windows desktop builds. |
 
 ## PoC Verification
 
@@ -68,4 +68,4 @@ Bounded container pre-allocations against remaining compressed byte lengths (`cu
 | 3 | Decoder returns `Err(ZiprError::CorruptHeader)` without allocating | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Verified by `rejects_truncated_or_oom_zdir_header`, `zip_bomb_bounded_decompression`, and the 1,200-case `chaos_1200_mutated_truncated_and_overflow_containers_never_panic_or_oom` test suite (`CI 50058029031`).
+**Fix Verified** - Verified by `rejects_truncated_or_oom_zdir_header`, `zip_bomb_bounded_decompression`, and the 1,200-case `chaos_1200_mutated_truncated_and_overflow_containers_never_panic_or_oom` test suite (`CI 50071657736`).
