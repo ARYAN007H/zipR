@@ -915,7 +915,7 @@ fn try_fast_unwrap_nested_zip(
                 let actual = crc32_hash(raw_slice);
                 if actual != rec.crc32 {
                     return Err(ZiprError::ChecksumMismatch {
-                        entry: rec.rel_path.to_string(),
+                        entry: rel_path.to_string(),
                         expected: format!("{:08x}", rec.crc32),
                         actual: format!("{actual:08x}"),
                     });
@@ -928,7 +928,7 @@ fn try_fast_unwrap_nested_zip(
                 let actual = crc32_hash(scratch);
                 if actual != rec.crc32 {
                     return Err(ZiprError::ChecksumMismatch {
-                        entry: rec.rel_path.to_string(),
+                        entry: rel_path.to_string(),
                         expected: format!("{:08x}", rec.crc32),
                         actual: format!("{actual:08x}"),
                     });
