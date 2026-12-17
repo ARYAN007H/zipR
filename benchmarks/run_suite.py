@@ -320,6 +320,10 @@ def bench_tar_gz_extract(tmp: Path, zipr_bin: str) -> dict:
     c_tar = count_files(str(out_tar))
     cz = count_files(str(out_zipr))
     assert c_tar == cz == 1500, f"tar.gz mismatch: tar={c_tar}, zipr={cz}"
+    shutil.rmtree(src, ignore_errors=True)
+    shutil.rmtree(out_tar, ignore_errors=True)
+    shutil.rmtree(out_zipr, ignore_errors=True)
+    archive.unlink(missing_ok=True)
 
     return {
         "id": "tar_gz_extract",
@@ -370,6 +374,10 @@ def bench_nested_zip(tmp: Path, zipr_bin: str) -> dict:
     c7 = count_files(str(out_7z))
     cz = count_files(str(out_zipr))
     assert c7 == cz == 10000, f"nested count mismatch: 7z={c7}, zipr={cz}"
+    shutil.rmtree(inner_dir, ignore_errors=True)
+    shutil.rmtree(out_7z, ignore_errors=True)
+    shutil.rmtree(out_zipr, ignore_errors=True)
+    outer.unlink(missing_ok=True)
 
     return {
         "id": "nested_zip_unwrap",
@@ -409,6 +417,11 @@ def bench_zipr_vs_7z_corpus(tmp: Path, zipr_bin: str) -> list[dict]:
 
     size_7z_kb = arch_7z.stat().st_size / 1024
     size_zipr_kb = arch_zipr_zstd.stat().st_size / 1024
+    shutil.rmtree(src, ignore_errors=True)
+    shutil.rmtree(out_7z, ignore_errors=True)
+    shutil.rmtree(out_zstd, ignore_errors=True)
+    arch_7z.unlink(missing_ok=True)
+    arch_zipr_zstd.unlink(missing_ok=True)
 
     return [
         {
@@ -463,14 +476,19 @@ def bench_tar_extract(tmp: Path, zipr_bin: str) -> dict:
                 full = Path(root_dir) / fn
                 tf.add(full, arcname=full.relative_to(src).as_posix())
 
+    shutil.rmtree(src, ignore_errors=True)
+
     out_7z = tmp / "tar_out_7z"
     out_zipr = tmp / "tar_out_zipr"
     dt_7z = run_timed(["7z", "x", "-y", f"-o{out_7z}", str(archive)])
-    dt_zipr = run_timed([zipr_bin, "extract", "-o", str(out_zipr), str(archive)])
-
     c7 = count_files(str(out_7z))
+    assert c7 == 3000, f"7z tar count mismatch: {c7}"
+    shutil.rmtree(out_7z, ignore_errors=True)
+
+    dt_zipr = run_timed([zipr_bin, "extract", "-o", str(out_zipr), str(archive)])
     cz = count_files(str(out_zipr))
-    assert c7 == cz == 3000, f"tar count mismatch: 7z={c7}, zipr={cz}"
+    assert cz == 3000, f"zipr tar count mismatch: {cz}"
+    shutil.rmtree(out_zipr, ignore_errors=True)
 
     return {
         "id": "tar_zero_copy",
@@ -542,6 +560,13 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
 
     dt_7z = min(dt_7z_1, dt_7z_2)
     dt_zipr = min(dt_zipr_1, dt_zipr_2)
+    sizes = {
+        "sevenz_bytes": arch_7z.stat().st_size,
+        "zipr_bytes": arch_zipr.stat().st_size,
+    }
+    shutil.rmtree(src, ignore_errors=True)
+    arch_7z.unlink(missing_ok=True)
+    arch_zipr.unlink(missing_ok=True)
     return {
         "id": "solid_random_seek_100x",
         "title": f"Solid Archive Tail Seek ({file_count:,} files, O(N) vs O(1))",
@@ -550,10 +575,7 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
         "zipr_val": round(dt_zipr, 4),
         "speedup": round(dt_7z / max(dt_zipr, 1e-6), 2),
         "verified": f"Full {len(expected_bytes):,}-byte entry verified against 7z -so & source",
-        "sizes": {
-            "sevenz_bytes": arch_7z.stat().st_size,
-            "zipr_bytes": arch_zipr.stat().st_size,
-        },
+        "sizes": sizes,
     }
 
 

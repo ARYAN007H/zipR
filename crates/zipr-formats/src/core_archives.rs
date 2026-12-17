@@ -1215,7 +1215,7 @@ impl ArchiveContainer for TarContainer {
         #[cfg(not(target_os = "linux"))]
         self.source.advise_sequential();
         #[cfg(target_os = "linux")]
-        if self.source.source_file().is_none() || avg_size < 64 * 1024 {
+        if self.source.source_file().is_none() {
             self.source.advise_sequential();
         }
         let bytes = self.source.as_bytes();
