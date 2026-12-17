@@ -169,7 +169,6 @@ impl ZiprRegistry {
         progress: Option<&flume::Sender<ProgressUpdate>>,
         start: Instant,
     ) -> Result<Option<ExtractSummary>> {
-        source.advise_sequential();
         let reader = BufReader::with_capacity(
             256 * 1024,
             flate2::read::MultiGzDecoder::new(Cursor::new(source.as_bytes())),
@@ -205,11 +204,9 @@ impl ZiprRegistry {
         const POOL_CAP: usize = 64;
         let (tx, rx) = flume::bounded::<TarWriteItem>(POOL_CAP);
         let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(POOL_CAP);
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .saturating_sub(1)
-            .max(1);
+        // Single dedicated writer avoids Linux VFS/ext4 directory-inode lock contention while
+        // fully overlapping disk writes with single-stream Gzip/zlib-rs decompression.
+        let workers = 1usize;
 
         std::thread::scope(|s| {
             for _ in 0..workers {

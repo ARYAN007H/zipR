@@ -491,56 +491,37 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     """
     Demonstrates algorithmic O(1) vs O(N) scaling where >100x is physically valid without cheating:
     solid .7z archive vs chunk-indexed .zipr random tail entry seek + decode + full content verification.
-    Uses realistic distinct compressible source segments (~3:1 solid compression ratio) rather than
-    identical file clones so LZMA2 must genuinely decode tens of MiB before reaching the tail entry.
+    Uses distinct semi-compressible payloads (~2:1 ratio, exceeding LZMA2's dictionary reuse) so both
+    archives are ~90 MiB and LZMA2 must genuinely decode the solid stream to reach the tail entry.
     """
-    import hashlib
+    import random
 
+    rng = random.Random(20261217)
     src = tmp / "solid_100x_src"
-    file_count = 4000
-    per_file = 48 * 1024
-
-    # Build a deterministic 2.5 MiB pseudo-text/JSON vocabulary pool using SHA-256 hex+keywords (~2.5:1 compressible)
-    vocab_chunks = []
-    for k in range(384):
-        h1 = hashlib.sha256(f"mod-{k}-alpha".encode()).hexdigest()
-        h2 = hashlib.sha256(f"mod-{k}-beta".encode()).hexdigest()
-        vocab_chunks.append(
-            f'{{"id": {k}, "tok": "{h1}", "sig": "{h2}", "fn": "decode_frame_{k % 97}", "ok": true}}\n'.encode("ascii")
-        )
-    # Build ~2.5 MiB pool with unique windows per offset
-    pool = bytearray()
-    for rep in range(56):
-        idx = (rep * 13) % len(vocab_chunks)
-        for j in range(len(vocab_chunks)):
-            vocab_chunks_item = vocab_chunks[(idx + j * 7) % len(vocab_chunks)]
-            pool.extend(vocab_chunks_item)
-            if len(pool) >= 3 * 1024 * 1024:
-                break
-        if len(pool) >= 3 * 1024 * 1024:
-            break
-    pool_bytes = bytes(pool)
-    pool_span = len(pool_bytes) - per_file
+    file_count = 1500
+    comp_block = (
+        b'// structured telemetry frame {"codec":"lzma2-vs-zstd","chunk":1048576,"verify":"exact"}\n' * 700
+    )  # ~63 KiB compressible text
 
     raw_bytes = 0
     for i in range(file_count):
         sub = src / f"pkg_{i % 32:02d}" / f"mod_{(i // 32) % 16:02d}"
         sub.mkdir(parents=True, exist_ok=True)
-        fp = sub / f"file_{i:04d}.rs"
-        # Strided offset across the 3 MiB pool + unique per-file tail line so files stay distinct across the 64 MiB solid window
-        off = (i * 757) % pool_span
-        header = f"// unique_shard={i:04d} key={i * 2654435761 & 0xFFFFFFFF:08x}\n".encode("ascii")
-        payload = header + pool_bytes[off : off + per_file - len(header)]
+        fp = sub / f"file_{i:04d}.txt"
+        header = f"// unique_shard={i:04d} tag={i * 2654435761 & 0xFFFFFFFF:08x}\n".encode("ascii")
+        # 64 KiB unique per-file high-entropy hex + 63 KiB compressible frame -> ~2:1 archive ratio across whole solid stream
+        unique_hex = rng.randbytes(32 * 1024).hex().encode("ascii") + b"\n"
+        payload = header + unique_hex + comp_block
         fp.write_bytes(payload)
         raw_bytes += len(payload)
 
     arch_7z = tmp / "solid_scale.7z"
     arch_zipr = tmp / "solid_scale.zipr"
 
-    run_timed(["7z", "a", "-t7z", "-mx=3", "-ms=on", "-mmt=on", str(arch_7z), "."], cwd=src)
+    run_timed(["7z", "a", "-t7z", "-mx=1", "-ms=on", "-mmt=on", str(arch_7z), "."], cwd=src)
     run_timed([zipr_bin, "pack", "-f", "zipr", "--codec", "zstd", str(src), str(arch_zipr)])
 
-    target_entry = f"pkg_{(file_count - 1) % 32:02d}/mod_{((file_count - 1) // 32) % 16:02d}/file_{file_count - 1:04d}.rs"
+    target_entry = f"pkg_{(file_count - 1) % 32:02d}/mod_{((file_count - 1) // 32) % 16:02d}/file_{file_count - 1:04d}.txt"
     expected_bytes = (src / target_entry).read_bytes()
     max_arg = str(len(expected_bytes) + 4096)
 
@@ -556,7 +537,7 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     dt_zipr_2, _ = run_stdout_timed([zipr_bin, "preview", "--max-bytes", max_arg, str(arch_zipr), target_entry])
 
     assert out_7z == expected_bytes, f"7z output len {len(out_7z)} != expected {len(expected_bytes)}"
-    # `zipr preview` emits 1 `[Code: ...]` header line before full UTF-8 content
+    # `zipr preview` emits 1 `[Code: ...]` or `[Markdown ...]`/`[Binary ...]` header line before full UTF-8 content
     zipr_body = out_zipr.split(b"\n", 1)[1].rstrip(b"\n") if b"\n" in out_zipr else b""
     assert zipr_body == expected_bytes.rstrip(b"\n"), "solid tail preview full content mismatch!"
 
