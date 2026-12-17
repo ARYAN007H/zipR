@@ -1121,7 +1121,7 @@ impl ArchiveContainer for TarContainer {
                         continue;
                     }
                     ConflictPolicy::Rename => {
-                        target_owned = unique_rename_path(target_ref);
+                        target_owned = unique_rename_path(&target_ref);
                         &target_owned
                     }
                     ConflictPolicy::Overwrite => target_ref.as_path(),
