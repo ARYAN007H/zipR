@@ -1,5 +1,5 @@
 /**
- * Pure domain logic for zipR GitHub Pages benchmark explorer and 59-format matrix.
+ * Pure domain logic for zipR GitHub Pages benchmark explorer, GPUI workbench simulator, and 59-format ledger.
  */
 
 export const CATEGORY_LABELS = {
@@ -51,4 +51,24 @@ export function computeBarWidths(sevenzSec, ziprSec) {
 export function formatSeconds(sec) {
   if (typeof sec !== 'number' || Number.isNaN(sec)) return '—';
   return `${sec.toFixed(3)}s`;
+}
+
+export function filterWorkbenchEntries(entries, query = '') {
+  const q = query.trim().toLowerCase();
+  if (!q) return entries;
+  return entries.filter((entry) => {
+    const text = `${entry.name} ${entry.codec || ''} ${entry.size || ''}`.toLowerCase();
+    return text.includes(q);
+  });
+}
+
+export function formatRatioPct(rawBytes, packedBytes) {
+  if (!rawBytes || rawBytes <= 0) return '100%';
+  const pct = Math.round((packedBytes / rawBytes) * 100);
+  return `${pct}%`;
+}
+
+export function computeCodecBarWidth(rateMbS, maxRate) {
+  if (!maxRate || maxRate <= 0) return 4;
+  return Math.max(4, Math.round((rateMbS / maxRate) * 100));
 }

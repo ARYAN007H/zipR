@@ -30,19 +30,21 @@ zipr pack ./folder out.zipr --format zipr
 zipr formats
 ```
 
-## Verified Multi-Domain Benchmarks (`zipR 0.1.0` vs `7-Zip 26.00`)
+## Verified Multi-Domain Benchmarks (`zipR 0.1.0` vs Baselines)
 
-Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 9V45`, 4 logical cores — [Run #49918384569](https://github.com/ARYAN007H/zipR/actions/runs/49918384569)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+Measured in GitHub Actions (`ubuntu-latest`, `Intel(R) Xeon(R) 6975P-C`, 4 logical cores — [Run #49934629367](https://github.com/ARYAN007H/zipR/actions/runs/49934629367)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
 
-| Domain | Workload | 7-Zip 26.00 | zipR 0.1.0 | Speedup | Verification |
-| --- | --- | --- | --- | --- | --- |
-| Single-File Random Preview | Seek & decode 1 entry from 2,000-file archive | `0.040s` | `0.003s` | **14.76x** | O(1) tail index |
-| `.zipr` Dedup Packing | 2,000 files (78.5 MiB raw, 50% dedup, Zstd) | `0.569s` | `0.055s` | **10.33x** | `.zipr` 190.8 KiB |
-| Parallel ZIP Creation | 3,000 source files (97.6 MiB raw, Deflate) | `0.631s` | `0.069s` | **9.18x** | Passed `7z t` |
-| Nested Archive Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `13.550s` | `1.548s` | **8.75x** | 10,000 files matched |
-| `.zipr` Full Extraction | 2,000 files (78.5 MiB raw, BLAKE3 verified) | `0.171s` | `0.090s` | **1.89x** | 256-bit BLAKE3 OK |
-| Flat Multi-File ZIP Extract | 4,000 Deflate files (130.2 MiB raw) | `0.244s` | `0.145s` | **1.69x** | CRC32 verified |
-| Zero-Copy Mmap TAR Extract | 3,000 files (97.6 MiB POSIX TAR) | `0.157s` | `0.124s` | **1.27x** | Byte-exact |
+| Domain | Workload | Baseline | Baseline Time | zipR 0.1.0 | Speedup | Verification |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.454s` | `0.080s` | **5.68x** | CRC32 verified |
+| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.441s` | `0.085s` | **16.87x** | Passed `7z t` |
+| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.157s` | `0.077s` | **2.04x** | CRC32 / BLAKE2sp |
+| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.164s` | `0.129s` | **1.27x** | Slab-streamed |
+| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `11.058s` | `0.455s` | **24.30x** | Byte-for-byte |
+| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.051s` | `0.002s` | **22.95x** | O(1) tail index |
+| `.zipr` Dedup Packing | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.497s` | `0.043s` | **11.60x** | `.zipr` 209.2 KiB |
+| `.zipr` Full Extraction | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.129s` | `0.048s` | **2.65x** | 256-bit BLAKE3 OK |
+| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.127s` | `0.083s` | **1.53x** | Byte-exact |
 
 Reproduce locally:
 

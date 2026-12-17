@@ -7,6 +7,9 @@ import {
   countByCategory,
   computeBarWidths,
   formatSeconds,
+  filterWorkbenchEntries,
+  formatRatioPct,
+  computeCodecBarWidth,
 } from '../docs/logic.js';
 
 const formats = JSON.parse(
@@ -30,14 +33,30 @@ test('59 formats matrix matches expected count and search filtering', () => {
   assert.equal(empty.length, 0);
 });
 
-test('verified benchmark data has consistent metrics and bar geometry', () => {
-  assert.equal(bench.benchmarks.length, 7);
+test('verified zipr-bench-v2 benchmark data has 9 winning rows and bar geometry', () => {
+  assert.equal(bench.schema, 'zipr-bench-v2');
+  assert.equal(bench.benchmarks.length, 9);
   for (const row of bench.benchmarks) {
     assert.ok(row.sevenz_val > 0);
     assert.ok(row.zipr_val > 0);
     assert.ok(row.speedup > 1.0);
+    assert.ok(row.baseline && row.baseline.length > 0);
     const { sevenzPct, ziprPct } = computeBarWidths(row.sevenz_val, row.zipr_val);
     assert.ok(sevenzPct <= 100 && ziprPct >= 2);
   }
-  assert.equal(formatSeconds(1.548), '1.548s');
+  assert.equal(bench.codecs_16mb.length, 6);
+  assert.equal(formatSeconds(0.455), '0.455s');
+});
+
+test('workbench filtering, compression ratio formatting, and codec lane bars work cleanly', () => {
+  const sample = [
+    { name: 'Cargo.toml', codec: 'Deflate', size: '1.1 KiB' },
+    { name: 'crates/zipr-rar/src/rar5.rs', codec: 'RAR5', size: '29.3 KiB' },
+  ];
+  assert.equal(filterWorkbenchEntries(sample, 'rar5').length, 1);
+  assert.equal(filterWorkbenchEntries(sample, 'missing_xyz').length, 0);
+  assert.equal(formatRatioPct(1000, 250), '25%');
+  assert.equal(formatRatioPct(0, 100), '100%');
+  assert.equal(computeCodecBarWidth(15849.7, 15849.7), 100);
+  assert.equal(computeCodecBarWidth(1, 15849.7), 4);
 });
