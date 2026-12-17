@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["zipR Contributors"]
+authors = ["ARYAN007H"]
 repository = "https://github.com/ARYAN007H/zipR"
 description = "Ultra-fast Rust & GPUI archive manager with full 7-Zip parity, clean-room RAR4/RAR5, and parallel .zipr format"
 
@@ -55,6 +55,7 @@ image = "0.25"
 syntect = "5.3"
 clap = { version = "4.5", features = ["derive"] }
 flume = "0.12"
+libc = "0.2"
 gpui = "0.3"
 gpui_platform = "0.3"
 gpui-component = { version = "1.0", features = ["syntect"] }

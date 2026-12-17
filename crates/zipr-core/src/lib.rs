@@ -11,7 +11,7 @@ pub use vfs::{
     ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_unsafe_path_chars, human_size,
     is_clean_rel_vfs, is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
     prepare_extract_targets, read_to_end_capped, sanitize_extract_path, unique_rename_path,
-    verify_existing_dir_not_symlink, write_safe_file,
+    verify_existing_dir_not_symlink, write_archive_slice_to_file, write_safe_file,
 };
 
 #[cfg(test)]

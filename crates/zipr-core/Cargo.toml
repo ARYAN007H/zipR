@@ -16,6 +16,7 @@ crc32fast.workspace = true
 lru.workspace = true
 walkdir.workspace = true
 flume.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -19,7 +19,7 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
     open_or_replace_safe_file, prepare_extract_targets, read_to_end_capped, unique_rename_path,
-    write_safe_file,
+    write_archive_slice_to_file, write_safe_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -1100,26 +1100,30 @@ impl ArchiveContainer for TarContainer {
         Ok(bytes[span.offset..span.offset + take].to_vec())
     }
 
-    /// Adaptive TAR extraction: keeps sequential archive order for many small files (zero
-    /// VFS inode lock contention), while using Rayon + L2-hot chunk staging across cores for
-    /// large multi-megabyte shards (e.g. 1 GiB TAR bundles).
+    /// Adaptive zero-copy TAR extraction: keeps sequential archive order for many small files
+    /// (zero VFS inode lock contention), while using Rayon + kernel-to-kernel `copy_file_range`
+    /// across cores on Linux for large multi-megabyte shards (avoiding mmap page faults and
+    /// userspace memcpy).
     fn extract_to(
         &self,
         options: &ExtractOptions,
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        #[cfg(not(target_os = "linux"))]
         self.source.advise_sequential();
+        #[cfg(target_os = "linux")]
+        if self.source.source_file().is_none() {
+            self.source.advise_sequential();
+        }
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
         let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
         let bytes = self.source.as_bytes();
-        const STAGE_CAP: usize = 512 * 1024;
 
         let write_one = |entry: &VfsEntry,
                          target_ref: &Path,
-                         stage: &mut Vec<u8>,
                          skipped: &AtomicU64,
                          processed_bytes: &AtomicU64,
                          files_extracted: &AtomicU64|
@@ -1151,11 +1155,7 @@ impl ArchiveContainer for TarContainer {
             let end = span.offset.saturating_add(span.size).min(bytes.len());
             let slice = &bytes[span.offset..end];
             if let Some(mut f) = open_or_replace_safe_file(target)? {
-                for chunk in slice.chunks(STAGE_CAP) {
-                    stage.clear();
-                    stage.extend_from_slice(chunk);
-                    f.write_all(stage)?;
-                }
+                write_archive_slice_to_file(&self.source, span.offset, slice, &mut f)?;
             }
 
             #[cfg(unix)]
@@ -1195,26 +1195,20 @@ impl ArchiveContainer for TarContainer {
             && (total_bytes / total_files.max(1)) >= 256 * 1024;
 
         if use_parallel {
-            file_targets.par_iter().try_for_each_init(
-                || Vec::<u8>::with_capacity(STAGE_CAP),
-                |stage, (entry, target_ref)| {
-                    write_one(
-                        entry,
-                        target_ref,
-                        stage,
-                        &skipped,
-                        &processed_bytes,
-                        &files_extracted,
-                    )
-                },
-            )?;
+            file_targets.par_iter().try_for_each(|(entry, target_ref)| {
+                write_one(
+                    entry,
+                    target_ref,
+                    &skipped,
+                    &processed_bytes,
+                    &files_extracted,
+                )
+            })?;
         } else {
-            let mut stage = Vec::<u8>::with_capacity(STAGE_CAP);
             for (entry, target_ref) in &file_targets {
                 write_one(
                     entry,
                     target_ref,
-                    &mut stage,
                     &skipped,
                     &processed_bytes,
                     &files_extracted,

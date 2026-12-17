@@ -60,3 +60,17 @@ test('workbench filtering, compression ratio formatting, and codec lane bars wor
   assert.equal(computeCodecBarWidth(15849.7, 15849.7), 100);
   assert.equal(computeCodecBarWidth(1, 15849.7), 4);
 });
+
+test('1.00 GiB sustained benchmark and kernel strace proofs satisfy schema invariants', () => {
+  assert.equal(bench.sustained_1gb.raw_bytes, 1073741824);
+  assert.equal(bench.sustained_1gb.workloads.length, 2);
+  for (const w of bench.sustained_1gb.workloads) {
+    assert.ok(w.sevenz_val > 0);
+    assert.ok(w.zipr_val > 0);
+    assert.ok(w.zipr_mb_s > 0);
+    assert.ok(w.sevenz_mb_s > 0);
+  }
+  assert.ok(bench.scaling_100x.speedup > 100);
+  assert.ok(bench.hardware_proofs.tar_3000_syscalls.zipr.total_calls > 0);
+  assert.ok(bench.hardware_proofs.zip_400_syscalls.zipr.total_calls > 0);
+});

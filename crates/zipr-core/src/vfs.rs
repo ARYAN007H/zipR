@@ -18,6 +18,7 @@ use crate::format::{CodecId, FormatId};
 pub enum ArchiveSource {
     Mapped {
         mmap: Arc<Mmap>,
+        file: Arc<File>,
         name: String,
     },
     Memory {
@@ -43,6 +44,7 @@ impl ArchiveSource {
         let mmap = unsafe { Mmap::map(&file) }?;
         Ok(Self::Mapped {
             mmap: Arc::new(mmap),
+            file: Arc::new(file),
             name,
         })
     }
@@ -88,6 +90,14 @@ impl ArchiveSource {
         #[cfg(unix)]
         if let Self::Mapped { mmap, .. } = self {
             let _ = mmap.advise(memmap2::Advice::Sequential);
+        }
+    }
+
+    #[inline]
+    pub fn source_file(&self) -> Option<&File> {
+        match self {
+            Self::Mapped { file, .. } => Some(file.as_ref()),
+            Self::Memory { .. } => None,
         }
     }
 }
@@ -433,6 +443,60 @@ pub fn write_safe_file(target: &Path, data: &[u8]) -> Result<()> {
     if let Some(mut f) = open_or_replace_safe_file(target)? {
         std::io::Write::write_all(&mut f, data)?;
     }
+    Ok(())
+}
+
+/// Zero-copy kernel-to-kernel write from a file-backed `ArchiveSource` slice on Linux via
+/// `copy_file_range(2)` (avoiding mmap page faults and userspace copies on multi-hundred-MiB
+/// archives), falling back seamlessly to `write_all` on other platforms or small entries.
+#[inline]
+pub fn write_archive_slice_to_file(
+    source: &ArchiveSource,
+    offset: usize,
+    slice: &[u8],
+    target_file: &mut File,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if slice.len() >= 64 * 1024
+        && let Some(src_file) = source.source_file()
+    {
+        use std::os::unix::io::AsRawFd;
+        let src_fd = src_file.as_raw_fd();
+        let dst_fd = target_file.as_raw_fd();
+        let mut src_off = offset as libc::loff_t;
+        let mut written = 0usize;
+        while written < slice.len() {
+            let rem = slice.len() - written;
+            let n = unsafe {
+                libc::copy_file_range(
+                    src_fd,
+                    &mut src_off,
+                    dst_fd,
+                    std::ptr::null_mut(),
+                    rem,
+                    0,
+                )
+            };
+            if n > 0 {
+                written += n as usize;
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        if written < slice.len() {
+            std::io::Write::write_all(target_file, &slice[written..])?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (source, offset);
+    std::io::Write::write_all(target_file, slice)?;
     Ok(())
 }
 

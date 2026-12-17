@@ -245,10 +245,7 @@ function initHeroInstrument(benchmarks) {
   modeGifBtn.addEventListener('click', () => setMode('gif'));
 
   const raceIds = ['normal_zip_extract', 'parallel_zip_pack', 'rar5_extract', 'nested_zip_unwrap'];
-  const items = raceIds
-    .map((id) => benchmarks.find((b) => b.id === id))
-    .filter(Boolean);
-
+  const items = raceIds.map((id) => benchmarks.find((b) => b.id === id)).filter(Boolean);
   if (items.length === 0) return;
 
   let activeItem = items[0];
@@ -288,7 +285,7 @@ function initHeroInstrument(benchmarks) {
       return;
     }
 
-    const totalVisualMs = Math.min(2400, Math.max(1150, item.sevenz_val * 240));
+    const totalVisualMs = Math.min(2200, Math.max(1050, item.sevenz_val * 240));
     const ziprFraction = Math.max(0.06, item.zipr_val / item.sevenz_val);
     const ziprFinishMs = totalVisualMs * ziprFraction;
     const laneOffsets = [1.0, 0.94, 1.04, 0.97];
@@ -328,6 +325,182 @@ function initHeroInstrument(benchmarks) {
 
   renderPresetButtons();
   startRace(activeItem);
+}
+
+function initEnduranceAndProofs(data) {
+  const cardsEl = document.getElementById('endurance-cards');
+  const solidTitleEl = document.getElementById('solid-title');
+  const solidWorkloadEl = document.getElementById('solid-workload');
+  const solidZiprEl = document.getElementById('solid-zipr-val');
+  const solid7zEl = document.getElementById('solid-7z-val');
+  const solidVerifiedEl = document.getElementById('solid-verified');
+  const solidSpeedTagEl = document.getElementById('solid-speedup-tag');
+  const amdahlFormulaEl = document.getElementById('amdahl-formula');
+  const amdahlNoteEl = document.getElementById('amdahl-note');
+
+  const straceTabs = document.querySelectorAll('.strace-tab');
+  const straceZiprCallsEl = document.getElementById('strace-zipr-calls');
+  const straceZiprSubEl = document.getElementById('strace-zipr-sub');
+  const strace7zCallsEl = document.getElementById('strace-7z-calls');
+  const strace7zSubEl = document.getElementById('strace-7z-sub');
+  const straceSpawnEl = document.getElementById('strace-spawn-floor');
+  const straceSpawnSubEl = document.getElementById('strace-spawn-sub');
+  const straceBodyEl = document.getElementById('strace-table-body');
+
+  if (cardsEl && data.sustained_1gb && Array.isArray(data.sustained_1gb.workloads)) {
+    cardsEl.textContent = '';
+    data.sustained_1gb.workloads.forEach((w) => {
+      const card = document.createElement('article');
+      card.className = 'endurance-card';
+
+      const top = document.createElement('div');
+      top.className = 'end-top';
+
+      const title = document.createElement('h3');
+      title.className = 'end-title';
+      title.textContent = w.title;
+
+      const badge = document.createElement('span');
+      badge.className = w.speedup >= 1 ? 'end-badge' : 'end-badge is-neutral';
+      badge.textContent = w.speedup >= 1 ? `${w.speedup.toFixed(2)}× faster` : `${w.speedup.toFixed(2)}× baseline`;
+
+      top.append(title, badge);
+
+      const sub = document.createElement('p');
+      sub.className = 'end-sub';
+      sub.textContent = w.workload;
+
+      const metrics = document.createElement('div');
+      metrics.className = 'end-metrics';
+
+      const zMetric = document.createElement('div');
+      const zk = document.createElement('span');
+      zk.className = 'end-metric-k';
+      zk.textContent = 'zipR 0.1.0';
+      const zv = document.createElement('span');
+      zv.className = 'end-metric-v';
+      zv.textContent = `${w.zipr_mb_s.toFixed(1)} MiB/s`;
+      const zt = document.createElement('span');
+      zt.className = 'end-metric-t';
+      zt.textContent = `${formatSeconds(w.zipr_val)} elapsed`;
+      zMetric.append(zk, zv, zt);
+
+      const bMetric = document.createElement('div');
+      const bk = document.createElement('span');
+      bk.className = 'end-metric-k';
+      bk.textContent = w.baseline || '7-Zip 26.00 (x64)';
+      const bv = document.createElement('span');
+      bv.className = 'end-metric-v';
+      bv.textContent = `${w.sevenz_mb_s.toFixed(1)} MiB/s`;
+      const bt = document.createElement('span');
+      bt.className = 'end-metric-t';
+      bt.textContent = `${formatSeconds(w.sevenz_val)} elapsed`;
+      bMetric.append(bk, bv, bt);
+
+      metrics.append(zMetric, bMetric);
+
+      const bars = document.createElement('div');
+      bars.className = 'end-bars';
+      const maxRate = Math.max(w.zipr_mb_s, w.sevenz_mb_s, 1);
+
+      const zRail = document.createElement('div');
+      zRail.className = 'end-bar-rail';
+      const zFill = document.createElement('div');
+      zFill.className = 'end-bar-zipr';
+      zFill.style.width = `${Math.max(4, Math.round((w.zipr_mb_s / maxRate) * 100))}%`;
+      zRail.appendChild(zFill);
+
+      const bRail = document.createElement('div');
+      bRail.className = 'end-bar-rail';
+      const bFill = document.createElement('div');
+      bFill.className = 'end-bar-base';
+      bFill.style.width = `${Math.max(4, Math.round((w.sevenz_mb_s / maxRate) * 100))}%`;
+      bRail.appendChild(bFill);
+
+      bars.append(zRail, bRail);
+
+      const foot = document.createElement('div');
+      foot.className = 'end-foot';
+      foot.textContent = w.verified;
+
+      card.append(top, sub, metrics, bars, foot);
+      cardsEl.appendChild(card);
+    });
+  }
+
+  if (data.scaling_100x) {
+    const s = data.scaling_100x;
+    if (solidTitleEl) solidTitleEl.textContent = s.title;
+    if (solidWorkloadEl) solidWorkloadEl.textContent = s.workload;
+    if (solidZiprEl) solidZiprEl.textContent = `${s.zipr_val.toFixed(4)}s`;
+    if (solid7zEl) solid7zEl.textContent = `${s.sevenz_val.toFixed(4)}s`;
+    if (solidVerifiedEl) solidVerifiedEl.textContent = s.verified;
+    if (solidSpeedTagEl) solidSpeedTagEl.textContent = `${s.speedup.toFixed(2)}×`;
+  }
+
+  const hp = data.hardware_proofs;
+  if (hp) {
+    if (amdahlFormulaEl && hp.amdahl_ceiling) {
+      amdahlFormulaEl.textContent = `${hp.amdahl_ceiling.formula}  (N = ${hp.amdahl_ceiling.N_cores} cores)`;
+    }
+    if (amdahlNoteEl && hp.amdahl_ceiling?.notes?.where_100x_is_real) {
+      amdahlNoteEl.textContent = `${hp.amdahl_ceiling.notes.where_100x_is_real} ${hp.amdahl_ceiling.notes.single_stream_tar_gz}`;
+    }
+    if (straceSpawnEl && typeof hp.process_spawn_min_ms === 'number') {
+      straceSpawnEl.textContent = `${hp.process_spawn_min_ms.toFixed(3)}ms`;
+    }
+    if (straceSpawnSubEl && typeof hp.process_spawn_median_ms === 'number') {
+      straceSpawnSubEl.textContent = `median ${hp.process_spawn_median_ms.toFixed(3)}ms (×10)`;
+    }
+
+    function renderStrace(key) {
+      const ds = hp[key];
+      if (!ds || !straceBodyEl) return;
+
+      straceTabs.forEach((btn) => {
+        btn.setAttribute('aria-selected', btn.dataset.strace === key ? 'true' : 'false');
+      });
+
+      straceZiprCallsEl.textContent = ds.zipr.total_calls.toLocaleString();
+      straceZiprSubEl.textContent = `${ds.zipr.total_errors} err · ${ds.zipr.kernel_wait_seconds}s sys`;
+      strace7zCallsEl.textContent = ds.sevenz.total_calls.toLocaleString();
+      strace7zSubEl.textContent = `${ds.sevenz.total_errors.toLocaleString()} err · ${ds.sevenz.kernel_wait_seconds}s sys`;
+
+      const names = [];
+      ds.zipr.top_syscalls.slice(0, 6).forEach((s) => {
+        if (!names.includes(s.syscall)) names.push(s.syscall);
+      });
+      ds.sevenz.top_syscalls.slice(0, 6).forEach((s) => {
+        if (!names.includes(s.syscall) && names.length < 7) names.push(s.syscall);
+      });
+
+      straceBodyEl.textContent = '';
+      names.forEach((name) => {
+        const zr = ds.zipr.top_syscalls.find((r) => r.syscall === name);
+        const s7 = ds.sevenz.top_syscalls.find((r) => r.syscall === name);
+
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.textContent = name;
+        const tdZCalls = document.createElement('td');
+        tdZCalls.textContent = zr ? zr.calls.toLocaleString() : '—';
+        const tdZTime = document.createElement('td');
+        tdZTime.textContent = zr ? `${(zr.seconds * 1000).toFixed(1)}ms` : '—';
+        const td7Calls = document.createElement('td');
+        td7Calls.textContent = s7 ? s7.calls.toLocaleString() : '—';
+        const td7Time = document.createElement('td');
+        td7Time.textContent = s7 ? `${(s7.seconds * 1000).toFixed(1)}ms` : '—';
+
+        tr.append(tdName, tdZCalls, tdZTime, td7Calls, td7Time);
+        straceBodyEl.appendChild(tr);
+      });
+    }
+
+    straceTabs.forEach((btn) => {
+      btn.addEventListener('click', () => renderStrace(btn.dataset.strace));
+    });
+    renderStrace(hp.zip_400_syscalls ? 'zip_400_syscalls' : 'tar_3000_syscalls');
+  }
 }
 
 function initWorkbench() {
@@ -527,10 +700,17 @@ function initBenchmarks(data) {
 
   if (!data || !Array.isArray(data.benchmarks) || data.benchmarks.length === 0) return;
 
+  const zip1gb = data.sustained_1gb?.workloads?.find((w) => w.id === 'zip_1gib_extract');
+  if (zip1gb) {
+    const vEl = document.getElementById('hero-stat-1gb');
+    const sEl = document.getElementById('hero-stat-1gb-sub');
+    if (vEl) vEl.textContent = `${zip1gb.zipr_mb_s.toFixed(1)} MiB/s`;
+    if (sEl) sEl.textContent = `${formatSeconds(zip1gb.zipr_val)} vs ${formatSeconds(zip1gb.sevenz_val)} · ${zip1gb.speedup.toFixed(2)}×`;
+  }
+
   const zipRow = data.benchmarks.find((b) => b.id === 'normal_zip_extract');
   const rarRow = data.benchmarks.find((b) => b.id === 'rar5_extract');
   const packRow = data.benchmarks.find((b) => b.id === 'parallel_zip_pack');
-  const nestedRow = data.benchmarks.find((b) => b.id === 'nested_zip_unwrap');
 
   const setSpec = (idX, idSub, row) => {
     const elX = document.getElementById(idX);
@@ -541,7 +721,13 @@ function initBenchmarks(data) {
   setSpec('hero-stat-zip-x', 'hero-stat-zip', zipRow);
   setSpec('hero-stat-pack-x', 'hero-stat-pack', packRow);
   setSpec('hero-stat-rar-x', 'hero-stat-rar', rarRow);
-  setSpec('hero-stat-nested-x', 'hero-stat-nested', nestedRow);
+
+  if (data.scaling_100x) {
+    const tx = document.getElementById('hero-stat-tail-x');
+    const ts = document.getElementById('hero-stat-tail');
+    if (tx) tx.textContent = `${data.scaling_100x.speedup.toFixed(2)}×`;
+    if (ts) ts.textContent = `${data.scaling_100x.zipr_val.toFixed(4)}s vs ${data.scaling_100x.sevenz_val.toFixed(4)}s`;
+  }
 
   if (data.ci_url) {
     [benchCiLinkEl, footerCiLinkEl, navDownloadEl, heroDownloadEl].forEach((a) => {
@@ -554,9 +740,10 @@ function initBenchmarks(data) {
   if (heroReceiptEl && data.environment && data.ci_run_id) {
     const cpuShort = data.environment.cpu_model
       .replace('Intel(R) ', '')
+      .replace(' 80-Core Processor', '')
       .replace(' 64-Core Processor', '')
       .toUpperCase();
-    heroReceiptEl.textContent = `${cpuShort} · ${data.environment.logical_cores} CORES · RUN #${data.ci_run_id}`;
+    heroReceiptEl.textContent = `${cpuShort} · ${data.environment.logical_cores} CORES · CI #${data.ci_run_id}`;
   }
   if (envEl && data.environment) {
     const tools = [data.versions?.zipr, data.versions?.['7z'], data.versions?.unrar]
@@ -654,7 +841,6 @@ function initBenchmarks(data) {
       top.className = 'codec-lane-top';
 
       const name = document.createElement('span');
-      name.className = 'codec-lane-name';
       name.textContent = `${codec.codec} (${codec.packed})`;
 
       const val = document.createElement('span');
@@ -675,43 +861,9 @@ function initBenchmarks(data) {
     });
   }
 
+  initEnduranceAndProofs(data);
   initHeroInstrument(data.benchmarks);
   renderActive(data.benchmarks[0]);
-}
-
-function initPipelineDiagram() {
-  const svg = document.getElementById('pipeline-svg');
-  const toggleBtn = document.getElementById('pipeline-toggle');
-  const nodes = document.querySelectorAll('[data-stage]');
-  const stepItems = document.querySelectorAll('[data-stage-item]');
-
-  if (!svg || nodes.length === 0 || stepItems.length === 0) return;
-
-  function setStage(idx) {
-    nodes.forEach((n) => n.classList.toggle('is-active', n.dataset.stage === String(idx)));
-    stepItems.forEach((li) => li.classList.toggle('is-active', li.dataset.stageItem === String(idx)));
-  }
-
-  nodes.forEach((node) => {
-    node.addEventListener('click', () => setStage(node.dataset.stage));
-    node.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        setStage(node.dataset.stage);
-      }
-    });
-  });
-
-  stepItems.forEach((item) => {
-    item.addEventListener('click', () => setStage(item.dataset.stageItem));
-  });
-
-  if (toggleBtn) {
-    toggleBtn.addEventListener('click', () => {
-      const paused = svg.classList.toggle('is-paused');
-      toggleBtn.textContent = paused ? 'Resume flow' : 'Pause flow';
-    });
-  }
 }
 
 function initFormats(formats) {
@@ -755,7 +907,6 @@ function initFormats(formats) {
       capsTd.textContent = caps.join(' · ');
 
       const notesTd = document.createElement('td');
-      notesTd.className = 'fmt-notes';
       notesTd.textContent = fmt.notes;
 
       tr.append(nameTd, extTd, capsTd, notesTd);
@@ -795,7 +946,6 @@ function initFormats(formats) {
 async function boot() {
   setupCopyButtons();
   initWorkbench();
-  initPipelineDiagram();
 
   const [benchRes, formatsRes] = await Promise.all([
     fetch('./data/benchmarks.json'),
