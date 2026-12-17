@@ -495,7 +495,7 @@ impl ZiprRegistry {
                 (
                     Decompress::new(false),
                     Vec::<u8>::with_capacity(128 * 1024),
-                    Vec::<NestedZipRec<'_>>::with_capacity(32),
+                    Vec::<NestedZipRec>::with_capacity(32),
                     PathBuf::with_capacity(256),
                     PathBuf::with_capacity(256),
                 )
@@ -651,8 +651,9 @@ impl ZiprRegistry {
     }
 }
 
-struct NestedZipRec<'a> {
-    rel_path: &'a str,
+struct NestedZipRec {
+    name_start: usize,
+    name_end: usize,
     is_dir: bool,
     method: u16,
     crc32: u32,
@@ -689,13 +690,13 @@ fn is_clean_rel_zip_path(raw: &str) -> bool {
 /// avoids per-nested-archive `ZipContainer`/`VfsEntry` heap structures, nested Rayon scheduling,
 /// `Decompress::new` allocations, and redundant `create_dir_all` path traversals while keeping
 /// strict path safety and full CRC32 verification intact.
-fn try_fast_unwrap_nested_zip<'a>(
-    bytes: &'a [u8],
+fn try_fast_unwrap_nested_zip(
+    bytes: &[u8],
     nested_dest: &Path,
     options: &ExtractOptions,
     dec: &mut Decompress,
     scratch: &mut Vec<u8>,
-    recs: &mut Vec<NestedZipRec<'a>>,
+    recs: &mut Vec<NestedZipRec>,
     path_buf: &mut PathBuf,
 ) -> Result<Option<(u64, u64, u64, u64)>> {
     if bytes.len() < 22 {
@@ -795,8 +796,10 @@ fn try_fast_unwrap_nested_zip<'a>(
             return Ok(None);
         }
 
+        let name_end = name_start + rel_path.len();
         recs.push(NestedZipRec {
-            rel_path,
+            name_start,
+            name_end,
             is_dir,
             method,
             crc32,
@@ -828,11 +831,13 @@ fn try_fast_unwrap_nested_zip<'a>(
         if options.cancel_flag.load(Ordering::Relaxed) {
             return Err(ZiprError::Cancelled);
         }
+        let rel_path = std::str::from_utf8(&bytes[rec.name_start..rec.name_end])
+            .expect("UTF-8 validated during CD scan");
         if rec.is_dir {
-            if rec.rel_path != last_dir {
+            if rel_path != last_dir {
                 path_buf.clear();
                 path_buf.push(nested_dest);
-                path_buf.push(rec.rel_path);
+                path_buf.push(rel_path);
                 match fs::create_dir(&*path_buf) {
                     Ok(()) => dirs_created += 1,
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -842,13 +847,13 @@ fn try_fast_unwrap_nested_zip<'a>(
                     }
                     Err(e) => return Err(ZiprError::Io(e)),
                 }
-                last_dir = rec.rel_path;
+                last_dir = rel_path;
             }
             continue;
         }
 
-        if let Some(slash) = rec.rel_path.rfind('/') {
-            let parent_rel = &rec.rel_path[..slash];
+        if let Some(slash) = rel_path.rfind('/') {
+            let parent_rel = &rel_path[..slash];
             if parent_rel != last_dir {
                 path_buf.clear();
                 path_buf.push(nested_dest);
@@ -885,7 +890,7 @@ fn try_fast_unwrap_nested_zip<'a>(
 
         path_buf.clear();
         path_buf.push(nested_dest);
-        path_buf.push(rec.rel_path);
+        path_buf.push(rel_path);
 
         let renamed_target;
         let write_target: &Path = if options.conflict != ConflictPolicy::Overwrite && path_buf.exists()
