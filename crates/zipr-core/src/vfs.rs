@@ -573,7 +573,10 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if is_windows_reserved_segment(&s) {
+                let is_win_drive = s.len() >= 2
+                    && s.as_bytes()[0].is_ascii_alphabetic()
+                    && s.as_bytes()[1] == b':';
+                if is_win_drive || is_windows_reserved_segment(&s) {
                     return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
                 }
                 clean.push(seg);
