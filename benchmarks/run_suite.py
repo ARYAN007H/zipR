@@ -490,11 +490,11 @@ def bench_tar_extract(tmp: Path, zipr_bin: str) -> dict:
 def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     """
     Demonstrates algorithmic O(1) vs O(N) scaling where >100x is physically valid without cheating:
-    solid .7z archive vs chunk-indexed .zipr random tail entry seek + decode + stdout verification.
+    solid .7z archive vs chunk-indexed .zipr random tail entry seek + decode + full content verification.
     """
     src = tmp / "solid_100x_src"
-    file_count = 4000
-    raw_bytes = build_realistic_corpus(src, file_count, repeat_lines=640, duplicate_ratio=0.0)
+    file_count = 6000
+    raw_bytes = build_realistic_corpus(src, file_count, repeat_lines=700, duplicate_ratio=0.0)
 
     arch_7z = tmp / "solid_scale.7z"
     arch_zipr = tmp / "solid_scale.zipr"
@@ -503,6 +503,8 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     run_timed([zipr_bin, "pack", "-f", "zipr", "--codec", "zstd", str(src), str(arch_zipr)])
 
     target_entry = f"pkg_{(file_count - 1) % 32:02d}/mod_{((file_count - 1) // 32) % 16:02d}/file_{file_count - 1:04d}.rs"
+    expected_bytes = (src / target_entry).read_bytes()
+    max_arg = str(len(expected_bytes) + 4096)
 
     def run_stdout_timed(cmd: list[str]) -> tuple[float, bytes]:
         t0 = time.perf_counter()
@@ -512,21 +514,24 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     # Run twice and take warm timings so page cache effects are identical across both tools
     dt_7z_1, out_7z = run_stdout_timed(["7z", "e", "-y", str(arch_7z), target_entry, "-so"])
     dt_7z_2, _ = run_stdout_timed(["7z", "e", "-y", str(arch_7z), target_entry, "-so"])
-    dt_zipr_1, out_zipr = run_stdout_timed([zipr_bin, "preview", str(arch_zipr), target_entry])
-    dt_zipr_2, _ = run_stdout_timed([zipr_bin, "preview", str(arch_zipr), target_entry])
+    dt_zipr_1, out_zipr = run_stdout_timed([zipr_bin, "preview", "--max-bytes", max_arg, str(arch_zipr), target_entry])
+    dt_zipr_2, _ = run_stdout_timed([zipr_bin, "preview", "--max-bytes", max_arg, str(arch_zipr), target_entry])
 
-    assert out_7z == out_zipr and len(out_zipr) > 0, "solid tail preview byte mismatch!"
+    assert out_7z == expected_bytes, f"7z output len {len(out_7z)} != expected {len(expected_bytes)}"
+    # `zipr preview` emits 1 `[Code: ...]` header line before full UTF-8 content
+    zipr_body = out_zipr.split(b"\n", 1)[1].rstrip(b"\n") if b"\n" in out_zipr else b""
+    assert zipr_body == expected_bytes.rstrip(b"\n"), "solid tail preview full content mismatch!"
 
     dt_7z = min(dt_7z_1, dt_7z_2)
     dt_zipr = min(dt_zipr_1, dt_zipr_2)
     return {
         "id": "solid_random_seek_100x",
-        "title": "Solid Archive Tail Seek (4,000 files, O(N) vs O(1))",
-        "workload": f"4,000 files ({raw_bytes / (1024*1024):.1f} MiB raw), extract tail entry {target_entry}",
+        "title": f"Solid Archive Tail Seek ({file_count:,} files, O(N) vs O(1))",
+        "workload": f"{file_count:,} files ({raw_bytes / (1024*1024):.1f} MiB raw), extract tail entry {target_entry}",
         "sevenz_val": round(dt_7z, 4),
         "zipr_val": round(dt_zipr, 4),
         "speedup": round(dt_7z / max(dt_zipr, 1e-6), 2),
-        "verified": f"{len(out_zipr):,} bytes matched 7z stdout byte-for-byte",
+        "verified": f"Full {len(expected_bytes):,}-byte entry verified against 7z -so & source",
         "sizes": {
             "sevenz_bytes": arch_7z.stat().st_size,
             "zipr_bytes": arch_zipr.stat().st_size,
