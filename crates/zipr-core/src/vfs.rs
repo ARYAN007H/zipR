@@ -358,7 +358,10 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
-            fs::write(target, &data)?;
+            if let Some(target_file) = open_or_replace_safe_file(target)? {
+                let mut f = target_file;
+                std::io::Write::write_all(&mut f, &data)?;
+            }
             #[cfg(unix)]
             if options.preserve_permissions {
                 if let Some(mode) = entry.permissions {
@@ -397,6 +400,50 @@ pub trait ArchiveContainer: Send + Sync {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Safely creates or truncates a destination file without following pre-existing symlinks.
+/// Fast path uses `create_new(true)` (a single `openat` syscall on clean destination folders).
+#[inline]
+pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(target)?;
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(ZiprError::PathTraversal(target.to_path_buf()));
+            }
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(target)?;
+            Ok(Some(f))
+        }
+        Err(e) => Err(ZiprError::Io(e)),
+    }
+}
+
+/// Safely writes a complete buffer to a destination file without following symlinks.
+#[inline]
+pub fn write_safe_file(target: &Path, data: &[u8]) -> Result<()> {
+    if let Some(mut f) = open_or_replace_safe_file(target)? {
+        std::io::Write::write_all(&mut f, data)?;
+    }
+    Ok(())
+}
+
+/// Verifies an existing path inside `dest_dir` is a real directory and never a symlink.
+#[inline]
+pub fn verify_existing_dir_not_symlink(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(ZiprError::PathTraversal(path.to_path_buf()));
+    }
+    Ok(())
 }
 
 pub struct SolidBlockCache {
@@ -484,8 +531,35 @@ impl VfsMountStack {
     }
 }
 
+#[inline]
+pub fn has_unsafe_path_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c == '\0'
+            || c < '\x20'
+            || c == '\x7F'
+            || ('\u{202A}'..='\u{202E}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+    })
+}
+
+#[inline]
+pub fn is_windows_reserved_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || (stem.len() == 4
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
 pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
-    if entry_path.contains('\0') {
+    if has_unsafe_path_chars(entry_path) {
         return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
     }
     // Zero-allocation fast path strictly for clean forward-slash Normal segments
@@ -497,7 +571,13 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     let mut clean = PathBuf::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if is_windows_reserved_segment(&s) {
+                    return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+                }
+                clean.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
@@ -511,18 +591,27 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
 }
 
 #[inline]
-fn is_clean_rel_vfs(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.starts_with("./")
-        && !path.contains('\\')
-        && !path.contains("..")
-        && !path.contains(':')
-        && !path.contains('\0')
-        && !path.contains("//")
-        && !path.contains("/./")
-        && path != "."
-        && !path.ends_with("/.")
+pub fn is_clean_rel_vfs(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with("./")
+        || path.contains('\\')
+        || path.contains("..")
+        || path.contains(':')
+        || path.contains("//")
+        || path.contains("/./")
+        || path == "."
+        || path.ends_with("/.")
+        || has_unsafe_path_chars(path)
+    {
+        return false;
+    }
+    for seg in path.split('/') {
+        if !seg.is_empty() && is_windows_reserved_segment(seg) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn prepare_extract_targets<'a>(
@@ -546,7 +635,7 @@ pub fn prepare_extract_targets<'a>(
         {
             continue;
         }
-        if entry.path.is_empty() {
+        if entry.path.is_empty() || entry.is_symlink {
             continue;
         }
 
@@ -584,14 +673,22 @@ pub fn prepare_extract_targets<'a>(
         }
     }
 
+    // Reject intra-archive directory/file path collisions cleanly instead of hitting EISDIR mid-write.
+    for (entry, target) in &file_targets {
+        if clean_dirs.contains(entry.path.trim_end_matches('/')) || fallback_dirs.contains(target) {
+            return Err(ZiprError::CorruptHeader(format!(
+                "conflicting file and directory path in archive: {}",
+                entry.path
+            )));
+        }
+    }
+
     let mut dirs_created = 0u64;
     if !clean_dirs.is_empty() {
         let mut sorted: Vec<&'a str> = clean_dirs.into_iter().collect();
         // Lexicographical order guarantees every parent precedes all of its descendants.
         sorted.sort_unstable();
         let mut dir_buf = options.dest_dir.clone();
-        let base_comps = dir_buf.as_os_str().len();
-        let _ = base_comps;
         for rel in sorted {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
@@ -600,7 +697,9 @@ pub fn prepare_extract_targets<'a>(
             dir_buf.push(rel);
             match fs::create_dir(&dir_buf) {
                 Ok(()) => dirs_created += 1,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    verify_existing_dir_not_symlink(&dir_buf)?;
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir_all(&dir_buf)?;
                     dirs_created += 1;
@@ -620,8 +719,10 @@ pub fn prepare_extract_targets<'a>(
             }
             if !created_set.contains(&d) {
                 fs::create_dir_all(&d)?;
+                verify_existing_dir_not_symlink(&d)?;
                 let mut cur = d.as_path();
                 while cur != options.dest_dir {
+                    verify_existing_dir_not_symlink(cur)?;
                     created_set.insert(cur.to_path_buf());
                     match cur.parent() {
                         Some(p) => cur = p,
@@ -689,8 +790,16 @@ pub fn read_to_end_capped<R: Read>(mut reader: R, max_bytes: Option<usize>) -> i
             Ok(buf)
         }
         None => {
+            const DEFAULT_CAP: usize = 2 * 1024 * 1024 * 1024;
             let mut buf = Vec::new();
-            reader.read_to_end(&mut buf)?;
+            let mut limited = reader.take((DEFAULT_CAP as u64).saturating_add(1));
+            limited.read_to_end(&mut buf)?;
+            if buf.len() > DEFAULT_CAP {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed stream exceeds 2 GiB safety limit",
+                ));
+            }
             Ok(buf)
         }
     }

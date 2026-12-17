@@ -12,6 +12,35 @@ use flate2::{
 use lzma_rust2::{Lzma2Reader, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzWriter};
 use zipr_core::{CodecId, Result, ZiprError};
 
+/// Maximum single upfront speculative allocation from untrusted header metadata (64 MiB).
+pub const MAX_PREALLOC_CAP: usize = 64 * 1024 * 1024;
+/// Hard ceiling on uncompressed stream output per entry/blob to block zip/codec bombs (2 GiB).
+pub const MAX_DECOMPRESS_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+
+#[inline]
+pub fn bounded_prealloc(input_len: usize, expected: Option<usize>) -> usize {
+    let ratio_cap = input_len.saturating_mul(256).max(4096);
+    match expected {
+        Some(exp) => exp.min(ratio_cap).min(MAX_PREALLOC_CAP),
+        None => input_len.saturating_mul(3).clamp(256, MAX_PREALLOC_CAP),
+    }
+}
+
+#[inline]
+fn read_to_end_bounded<R: Read>(reader: R, out: &mut Vec<u8>, codec: &str, limit: usize) -> Result<()> {
+    let capped = limit.min(MAX_DECOMPRESS_LIMIT);
+    let mut limited = reader.take((capped as u64).saturating_add(1));
+    limited.read_to_end(out)?;
+    if out.len() > capped {
+        out.clear();
+        return Err(ZiprError::Codec {
+            codec: codec.into(),
+            message: format!("decompressed output exceeds safety limit ({capped} bytes)"),
+        });
+    }
+    Ok(())
+}
+
 /// Zero-allocation raw Deflate decompression into a caller-owned reusable scratch buffer.
 #[inline]
 pub fn decompress_raw_deflate_into(
@@ -21,13 +50,16 @@ pub fn decompress_raw_deflate_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     out.clear();
-    if let Some(cap) = expected_size {
-        if cap == 0 {
-            return Ok(());
-        }
-        if out.capacity() < cap {
-            out.reserve(cap - out.capacity());
-        }
+    if expected_size == Some(0) {
+        return Ok(());
+    }
+    let prealloc = bounded_prealloc(input.len(), expected_size);
+    if out.capacity() < prealloc {
+        out.reserve(prealloc - out.capacity());
+    }
+    if let Some(cap) = expected_size
+        && cap <= prealloc
+    {
         dec.reset(false);
         let status = dec
             .decompress_vec(input, out, FlushDecompress::Finish)
@@ -39,24 +71,23 @@ pub fn decompress_raw_deflate_into(
             return Ok(());
         }
         out.clear();
-    } else if out.capacity() < input.len().saturating_mul(3).max(256) {
-        let needed = input.len().saturating_mul(3).max(256) - out.capacity();
-        out.reserve(needed);
     }
 
-    let mut reader = DeflateDecoder::new(input);
-    reader.read_to_end(out)?;
-    Ok(())
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let reader = DeflateDecoder::new(input);
+    read_to_end_bounded(reader, out, "Deflate(zlib-rs)", limit)
 }
 
 /// Fast raw Deflate decompression backed by SIMD `zlib-rs` (via `flate2`), pre-allocating
-/// directly into `Vec::with_capacity(expected_size)` when known to avoid re-allocations.
+/// safely using `bounded_prealloc` so untrusted sizes cannot trigger OOM.
 #[inline]
 pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
     if expected_size == Some(0) {
         return Ok(Vec::new());
     }
-    let cap = expected_size.unwrap_or_else(|| input.len().saturating_mul(3).max(256));
+    let cap = bounded_prealloc(input.len(), expected_size);
     let mut out = Vec::with_capacity(cap);
     let mut dec = Decompress::new(false);
     decompress_raw_deflate_into(input, expected_size, &mut dec, &mut out)?;
@@ -182,11 +213,14 @@ pub fn decompress_zstd_into(
     expected_size: Option<usize>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    if let Some(cap) = expected_size {
-        if cap == 0 {
-            out.clear();
-            return Ok(());
-        }
+    out.clear();
+    if expected_size == Some(0) {
+        return Ok(());
+    }
+    let prealloc = bounded_prealloc(input.len(), expected_size);
+    if let Some(cap) = expected_size
+        && cap <= prealloc
+    {
         out.resize(cap, 0);
         if let Some(d) = dec.inner.as_mut()
             && let Ok(written) = d.decompress_to_buffer(input, out.as_mut_slice())
@@ -195,11 +229,15 @@ pub fn decompress_zstd_into(
             return Ok(());
         }
     }
-    *out = zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
+    out.clear();
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let decoder = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
         codec: "Zstd".into(),
         message: e.to_string(),
     })?;
-    Ok(())
+    read_to_end_bounded(decoder, out, "Zstd", limit)
 }
 
 /// Reusable Zstd compression backed by caller-owned `zstd::bulk::Compressor` (`ZSTD_CCtx`).
@@ -233,20 +271,29 @@ pub fn decompress_zstd_with(
     input: &[u8],
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>> {
-    if let Some(cap) = expected_size {
-        if cap == 0 {
-            return Ok(Vec::new());
-        }
+    if expected_size == Some(0) {
+        return Ok(Vec::new());
+    }
+    let prealloc = bounded_prealloc(input.len(), expected_size);
+    if let Some(cap) = expected_size
+        && cap <= prealloc
+    {
         let mut out = vec![0u8; cap];
         if let Ok(written) = dec.decompress_to_buffer(input, &mut out) {
             out.truncate(written);
             return Ok(out);
         }
     }
-    zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
+    let mut out = Vec::with_capacity(prealloc);
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let decoder = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
         codec: "Zstd".into(),
         message: e.to_string(),
-    })
+    })?;
+    read_to_end_bounded(decoder, &mut out, "Zstd", limit)?;
+    Ok(out)
 }
 
 pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8>> {
@@ -324,46 +371,55 @@ pub fn decompress_bytes(
     input: &[u8],
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>> {
+    let cap = bounded_prealloc(input.len(), expected_size);
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
     match codec {
         CodecId::Store => Ok(input.to_vec()),
-        CodecId::Zstd => zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
-            codec: "Zstd".into(),
-            message: e.to_string(),
-        }),
+        CodecId::Zstd => {
+            let mut out = Vec::with_capacity(cap);
+            let dec = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: e.to_string(),
+            })?;
+            read_to_end_bounded(dec, &mut out, "Zstd", limit)?;
+            Ok(out)
+        }
         CodecId::Deflate => decompress_raw_deflate(input, expected_size),
         CodecId::Bzip2 => {
-            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
-            let mut dec = BzDecoder::new(input);
-            dec.read_to_end(&mut out)?;
+            let mut out = Vec::with_capacity(cap);
+            let dec = BzDecoder::new(input);
+            read_to_end_bounded(dec, &mut out, "Bzip2", limit)?;
             Ok(out)
         }
         CodecId::Lz4 => {
-            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 2));
-            let mut dec = lz4_flex::frame::FrameDecoder::new(input);
-            dec.read_to_end(&mut out)?;
+            let mut out = Vec::with_capacity(cap);
+            let dec = lz4_flex::frame::FrameDecoder::new(input);
+            read_to_end_bounded(dec, &mut out, "LZ4", limit)?;
             Ok(out)
         }
         CodecId::Brotli => {
-            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
-            let mut dec = brotli::Decompressor::new(input, 4096);
-            dec.read_to_end(&mut out)?;
+            let mut out = Vec::with_capacity(cap);
+            let dec = brotli::Decompressor::new(input, 4096);
+            read_to_end_bounded(dec, &mut out, "Brotli", limit)?;
             Ok(out)
         }
         CodecId::Lzma => {
-            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
-            let mut dec = LzmaReader::new_mem_limit(input, u32::MAX, None).map_err(|e| {
+            let mut out = Vec::with_capacity(cap);
+            let dec = LzmaReader::new_mem_limit(input, 256 * 1024 * 1024, None).map_err(|e| {
                 ZiprError::Codec {
                     codec: "LZMA".into(),
                     message: e.to_string(),
                 }
             })?;
-            dec.read_to_end(&mut out)?;
+            read_to_end_bounded(dec, &mut out, "LZMA", limit)?;
             Ok(out)
         }
         CodecId::Lzma2 => {
-            let mut out = Vec::with_capacity(expected_size.unwrap_or(input.len() * 3));
-            let mut dec = XzReader::new(input, false);
-            dec.read_to_end(&mut out)?;
+            let mut out = Vec::with_capacity(cap);
+            let dec = XzReader::new(input, false);
+            read_to_end_bounded(dec, &mut out, "XZ/LZMA2", limit)?;
             Ok(out)
         }
         CodecId::Lzw => crate::filters::decode_unix_compress_z(input),
@@ -376,8 +432,8 @@ pub fn decompress_bytes(
 
 pub fn decompress_raw_lzma2(input: &[u8], dict_size: u32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut dec = Lzma2Reader::new(input, dict_size.max(4096), None);
-    dec.read_to_end(&mut out)?;
+    let dec = Lzma2Reader::new(input, dict_size.clamp(4096, 128 * 1024 * 1024), None);
+    read_to_end_bounded(dec, &mut out, "LZMA2", MAX_DECOMPRESS_LIMIT)?;
     Ok(out)
 }
 
@@ -426,9 +482,10 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {
         let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
         let expected_isize =
             u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]) as usize;
-        if expected_isize <= 768 * 1024 * 1024 {
-            let compressed = &input[deflate_start..input.len() - 8];
-            let mut out = Vec::with_capacity(expected_isize);
+        let compressed = &input[deflate_start..input.len() - 8];
+        let prealloc = bounded_prealloc(compressed.len(), Some(expected_isize));
+        if expected_isize <= prealloc {
+            let mut out = Vec::with_capacity(prealloc);
             let mut dec = Decompress::new(false);
             if let Ok(Status::StreamEnd) =
                 dec.decompress_vec(compressed, &mut out, FlushDecompress::Finish)
@@ -448,16 +505,16 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
-    let mut dec = MultiGzDecoder::new(input);
-    dec.read_to_end(&mut out)?;
+    let mut out = Vec::with_capacity(bounded_prealloc(input.len(), None));
+    let dec = MultiGzDecoder::new(input);
+    read_to_end_bounded(dec, &mut out, "Gzip", MAX_DECOMPRESS_LIMIT)?;
     Ok(out)
 }
 
 pub fn decompress_zlib(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
-    let mut dec = ZlibDecoder::new(input);
-    dec.read_to_end(&mut out)?;
+    let mut out = Vec::with_capacity(bounded_prealloc(input.len(), None));
+    let dec = ZlibDecoder::new(input);
+    read_to_end_bounded(dec, &mut out, "Zlib", MAX_DECOMPRESS_LIMIT)?;
     Ok(out)
 }
 
@@ -509,4 +566,38 @@ pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
         });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_prealloc_blocks_tiny_input_oom_headers() {
+        assert!(bounded_prealloc(16, Some(u32::MAX as usize)) <= 4096);
+        assert!(bounded_prealloc(0, Some(usize::MAX)) <= 4096);
+        assert!(bounded_prealloc(1024 * 1024, Some(usize::MAX)) <= MAX_PREALLOC_CAP);
+    }
+
+    #[test]
+    fn reject_oversized_or_corrupt_streams_without_panics() {
+        let payload = b"zipR bomb cap check payload".repeat(20);
+        let packed_deflate = compress_bytes(CodecId::Deflate, &payload, 6).unwrap();
+        let packed_zstd = compress_bytes(CodecId::Zstd, &payload, 3).unwrap();
+
+        // Inflated expected_size hint must not OOM; genuine data still decodes cleanly
+        assert_eq!(
+            decompress_raw_deflate(&packed_deflate, Some(u32::MAX as usize)).unwrap(),
+            payload
+        );
+        assert_eq!(
+            decompress_bytes(CodecId::Zstd, &packed_zstd, Some(u32::MAX as usize)).unwrap(),
+            payload
+        );
+
+        // Exceeding explicit bounded limit must return Err(Codec)
+        let mut big = Vec::new();
+        let dec = DeflateDecoder::new(&packed_deflate[..]);
+        assert!(read_to_end_bounded(dec, &mut big, "Deflate", 16).is_err());
+    }
 }

@@ -108,6 +108,23 @@ enum Commands {
     },
 }
 
+fn sanitize_terminal_text(s: &str, preserve_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let is_bidi = ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c);
+        if is_bidi || c == '\x7F' || (c < '\x20' && (!preserve_newlines || (c != '\n' && c != '\t'))) {
+            if c == '\x1b' {
+                out.push_str("\\x1b");
+            } else {
+                out.push('?');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let registry = ZiprRegistry::default();
@@ -132,7 +149,7 @@ fn main() -> Result<()> {
                 let stats = container.stats();
                 println!(
                     "{} ({}) — {} entries ({} files, {} dirs), {} -> {}",
-                    container.source_name(),
+                    sanitize_terminal_text(container.source_name(), false),
                     stats.format.descriptor().name,
                     stats.entry_count,
                     stats.file_count,
@@ -156,7 +173,7 @@ fn main() -> Result<()> {
                             human_size(e.packed_size)
                         },
                         e.codec.label(),
-                        e.path,
+                        sanitize_terminal_text(&e.path, false),
                         if e.encrypted { " [ENC]" } else { "" }
                     );
                 }
@@ -239,7 +256,7 @@ fn main() -> Result<()> {
                 .entries()
                 .iter()
                 .find(|e| e.path == entry || e.name == entry)
-                .ok_or_else(|| anyhow::anyhow!("Entry '{entry}' not found"))?;
+                .ok_or_else(|| anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false)))?;
             let data = container.read_entry_bytes(found.id, password.as_deref(), Some(max_bytes))?;
             match classify_preview(&found.name, found.size, &data, max_bytes) {
                 PreviewKind::Code {
@@ -249,11 +266,11 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     println!("[Code: {language} | {line_count} lines]");
-                    println!("{text}");
+                    println!("{}", sanitize_terminal_text(&text, true));
                 }
                 PreviewKind::Markdown { raw, .. } => {
                     println!("[Markdown Preview]");
-                    println!("{raw}");
+                    println!("{}", sanitize_terminal_text(&raw, true));
                 }
                 PreviewKind::Image { mime, bytes } => {
                     println!("[Image: {mime} | {} bytes]", bytes.len());
@@ -281,7 +298,9 @@ fn main() -> Result<()> {
                     );
                 }
                 PreviewKind::Encrypted => println!("[Encrypted entry — provide --password]"),
-                PreviewKind::Directory { path } => println!("[Directory: {path}]"),
+                PreviewKind::Directory { path } => {
+                    println!("[Directory: {}]", sanitize_terminal_text(&path, false))
+                }
             }
         }
         Commands::Verify { archive, password } => {
@@ -337,3 +356,26 @@ fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_terminal_text;
+
+    #[test]
+    fn neutralizes_ansi_bidi_and_c0_sequences() {
+        let malicious = "\x1b[31mRED\x1b]0;pwned\x07\u{202E}exe.txt\nline2\tcol";
+        let single_line = sanitize_terminal_text(malicious, false);
+        assert!(!single_line.contains('\x1b'));
+        assert!(!single_line.contains('\x07'));
+        assert!(!single_line.contains('\u{202E}'));
+        assert!(!single_line.contains('\n'));
+        assert!(single_line.contains("\\x1b[31mRED\\x1b]0;pwned?exe.txt?line2?col"));
+
+        let multi_line = sanitize_terminal_text("ok\n\t\x1b[2Jclear", true);
+        assert!(multi_line.contains('\n'));
+        assert!(multi_line.contains('\t'));
+        assert!(!multi_line.contains('\x1b'));
+        assert!(multi_line.contains("\\x1b[2Jclear"));
+    }
+}
+

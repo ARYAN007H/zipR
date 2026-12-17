@@ -17,18 +17,37 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-const statusPayload = {
-  name: 'zipR',
-  version: '0.1.0',
-  status: 'ok',
-  repository: 'https://github.com/ARYAN007H/zipR',
-  runtime: 'native-rust-gpui',
-  supported_formats_count: 59,
-  ci_receipt: 'https://github.com/ARYAN007H/zipR/actions/runs/49918384569',
-};
+async function getStatusPayload() {
+  let ciReceipt = 'https://github.com/ARYAN007H/zipR/actions';
+  let benchSchema = 'zipr-bench-v2';
+  try {
+    const raw = await fs.readFile(path.join(docsRoot, 'data', 'benchmarks.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed.ci_url === 'string' && parsed.ci_url.startsWith('https://')) {
+      ciReceipt = parsed.ci_url;
+    }
+    if (typeof parsed.schema === 'string') {
+      benchSchema = parsed.schema;
+    }
+  } catch {
+    // Fallback to Actions index if receipt file is unavailable
+  }
+
+  return {
+    name: 'zipR',
+    version: '0.1.0',
+    status: 'ok',
+    repository: 'https://github.com/ARYAN007H/zipR',
+    runtime: 'native-rust-gpui',
+    supported_formats_count: 59,
+    benchmark_schema: benchSchema,
+    ci_receipt: ciReceipt,
+  };
+}
 
 const server = http.createServer(async (req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (urlPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -37,8 +56,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (urlPath === '/api/status') {
+    const payload = await getStatusPayload();
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(statusPayload, null, 2));
+    res.end(JSON.stringify(payload, null, 2));
     return;
   }
 

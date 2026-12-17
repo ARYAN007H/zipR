@@ -104,11 +104,17 @@ impl ArchiveContainer for DiskImageContainer {
                 acc
             }
             DiskSpan::ZlibBlocks { blocks, size } => {
-                let mut acc = Vec::with_capacity(*size);
+                let mut acc = Vec::with_capacity((*size).min(64 * 1024 * 1024));
                 for &(off, len) in blocks {
                     let end = off.saturating_add(len).min(bytes.len());
                     if off < bytes.len() {
                         acc.extend_from_slice(&decompress_zlib(&bytes[off..end])?);
+                        if acc.len() > 512 * 1024 * 1024 {
+                            return Err(ZiprError::Codec {
+                                codec: "DMG-Zlib".into(),
+                                message: "decompressed DMG extent exceeds 512 MiB limit".into(),
+                            });
+                        }
                     }
                 }
                 acc.truncate(*size);
@@ -165,6 +171,7 @@ fn parse_iso9660(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             root_lba,
             root_len,
             is_joliet,
+            0,
             &mut visited,
             &mut entries,
             &mut spans,
@@ -180,14 +187,17 @@ fn walk_iso_dir(
     dir_lba: usize,
     dir_len: usize,
     is_joliet: bool,
+    depth: usize,
     visited: &mut HashSet<usize>,
     entries: &mut Vec<VfsEntry>,
     spans: &mut Vec<DiskSpan>,
 ) {
-    if !visited.insert(dir_lba) || entries.len() > 50_000 {
+    if depth >= 64 || !visited.insert(dir_lba) || entries.len() > 50_000 {
         return;
     }
-    let start = dir_lba * 2048;
+    let Some(start) = dir_lba.checked_mul(2048) else {
+        return;
+    };
     let end = start.saturating_add(dir_len).min(bytes.len());
     let mut pos = start;
     while pos < end {
@@ -200,7 +210,7 @@ fn walk_iso_dir(
             pos = next_sector;
             continue;
         }
-        if pos + rec_len > end || rec_len < 34 {
+        if pos.checked_add(rec_len).is_none_or(|n| n > end) || rec_len < 34 {
             break;
         }
         let rec = &bytes[pos..pos + rec_len];
@@ -233,15 +243,18 @@ fn walk_iso_dir(
             format!("{prefix}/{name}")
         };
         let is_dir = (flags & 0x02) != 0;
+        let Some(ext_offset) = ext_lba.checked_mul(2048) else {
+            continue;
+        };
         let mut e = VfsEntry::from_raw_path(entries.len() as u64, &full_path, is_dir);
         e.size = if is_dir { 0 } else { data_len as u64 };
         e.packed_size = e.size;
         e.codec = CodecId::Filesystem;
-        e.data_offset = (ext_lba * 2048) as u64;
+        e.data_offset = ext_offset as u64;
         e.data_len = e.size;
         entries.push(e);
         spans.push(DiskSpan::Raw {
-            offset: ext_lba * 2048,
+            offset: ext_offset,
             len: data_len,
         });
 
@@ -252,6 +265,7 @@ fn walk_iso_dir(
                 ext_lba,
                 data_len,
                 is_joliet,
+                depth + 1,
                 visited,
                 entries,
                 spans,
@@ -270,11 +284,13 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
-    let base = part_lba * 512;
+    let base = part_lba.saturating_mul(512);
 
     for i in 0..num_parts.min(128) {
-        let off = base + i * entry_size;
-        if off + 128 > bytes.len() {
+        let Some(off) = i.checked_mul(entry_size).and_then(|d| base.checked_add(d)) else {
+            break;
+        };
+        if off.checked_add(128).is_none_or(|end| end > bytes.len()) {
             break;
         }
         let rec = &bytes[off..off + 128];
@@ -293,8 +309,8 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         } else {
             format!("{}_{}.img", i, String::from_utf16_lossy(&u16s))
         };
-        let byte_off = first_lba * 512;
-        let byte_len = last_lba.saturating_sub(first_lba).saturating_add(1) * 512;
+        let byte_off = first_lba.saturating_mul(512);
+        let byte_len = last_lba.saturating_sub(first_lba).saturating_add(1).saturating_mul(512);
         let mut e = VfsEntry::from_raw_path(entries.len() as u64, &label, false);
         e.size = byte_len as u64;
         e.packed_size = byte_len as u64;
@@ -327,13 +343,13 @@ fn parse_mbr(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             &format!("{i}.type_{ptype:02x}.img"),
             false,
         );
-        e.size = (sectors * 512) as u64;
+        e.size = (sectors as u64).saturating_mul(512);
         e.packed_size = e.size;
         e.codec = CodecId::Filesystem;
         entries.push(e);
         spans.push(DiskSpan::Raw {
-            offset: lba_start * 512,
-            len: sectors * 512,
+            offset: lba_start.saturating_mul(512),
+            len: sectors.saturating_mul(512),
         });
     }
     Ok((entries, spans))
@@ -373,6 +389,9 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         return Err(ZiprError::CorruptHeader("FAT image truncated".into()));
     }
     let bytes_per_sec = u16::from_le_bytes([bytes[11], bytes[12]]) as usize;
+    if !(512..=4096).contains(&bytes_per_sec) || !bytes_per_sec.is_power_of_two() {
+        return Err(ZiprError::CorruptHeader("invalid FAT sector size".into()));
+    }
     let sec_per_clus = (bytes[13] as usize).max(1);
     let rsvd_secs = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
     let num_fats = bytes[16] as usize;
@@ -381,15 +400,37 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let fat_secs32 = u32::from_le_bytes(bytes[36..40].try_into().expect("4")) as usize;
     let fat_secs = if fat_secs16 != 0 { fat_secs16 } else { fat_secs32 };
 
-    let root_dir_off = (rsvd_secs + num_fats * fat_secs) * bytes_per_sec;
-    let root_dir_secs = (root_entries * 32).div_ceil(bytes_per_sec.max(1));
-    let data_start = root_dir_off + root_dir_secs * bytes_per_sec;
+    let fat_total_secs = num_fats
+        .checked_mul(fat_secs)
+        .and_then(|v| v.checked_add(rsvd_secs))
+        .ok_or_else(|| ZiprError::CorruptHeader("FAT header sector overflow".into()))?;
+    let root_dir_off = fat_total_secs
+        .checked_mul(bytes_per_sec)
+        .ok_or_else(|| ZiprError::CorruptHeader("FAT root directory offset overflow".into()))?;
+    if root_dir_off >= bytes.len() {
+        return Err(ZiprError::CorruptHeader("FAT root directory out of bounds".into()));
+    }
+    let root_dir_bytes = root_entries
+        .checked_mul(32)
+        .ok_or_else(|| ZiprError::CorruptHeader("FAT root entry count overflow".into()))?;
+    let root_dir_secs = root_dir_bytes.div_ceil(bytes_per_sec);
+    let data_start = root_dir_secs
+        .checked_mul(bytes_per_sec)
+        .and_then(|v| root_dir_off.checked_add(v))
+        .ok_or_else(|| ZiprError::CorruptHeader("FAT data offset overflow".into()))?;
+    let cluster_bytes = sec_per_clus
+        .checked_mul(bytes_per_sec)
+        .ok_or_else(|| ZiprError::CorruptHeader("FAT cluster size overflow".into()))?;
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
-    let scan_end = (root_dir_off + root_entries.max(64) * 32).min(bytes.len());
+    let scan_end = root_entries
+        .clamp(64, 65_536)
+        .saturating_mul(32)
+        .saturating_add(root_dir_off)
+        .min(bytes.len());
     let mut pos = root_dir_off;
-    while pos + 32 <= scan_end {
+    while pos + 32 <= scan_end && entries.len() < 65_536 {
         let rec = &bytes[pos..pos + 32];
         pos += 32;
         if rec[0] == 0 {
@@ -405,7 +446,13 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         let clus = ((u16::from_le_bytes([rec[20], rec[21]]) as usize) << 16)
             | (u16::from_le_bytes([rec[26], rec[27]]) as usize);
         let size = u32::from_le_bytes(rec[28..32].try_into().expect("4")) as usize;
-        let off = data_start + clus.saturating_sub(2) * sec_per_clus * bytes_per_sec;
+        let Some(off) = clus
+            .saturating_sub(2)
+            .checked_mul(cluster_bytes)
+            .and_then(|v| data_start.checked_add(v))
+        else {
+            continue;
+        };
 
         let mut e = VfsEntry::from_raw_path(entries.len() as u64, &name, is_dir);
         e.size = if is_dir { 0 } else { size as u64 };
@@ -422,10 +469,18 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         return Err(ZiprError::CorruptHeader("missing NTFS OEM ID".into()));
     }
     let bytes_per_sec = u16::from_le_bytes([bytes[11], bytes[12]]) as usize;
+    if !(512..=4096).contains(&bytes_per_sec) || !bytes_per_sec.is_power_of_two() {
+        return Err(ZiprError::CorruptHeader("invalid NTFS sector size".into()));
+    }
     let sec_per_clus = (bytes[13] as usize).max(1);
-    let cluster_size = bytes_per_sec * sec_per_clus;
-    let mft_lcn = u64::from_le_bytes(bytes[48..56].try_into().expect("8")) as usize;
-    let mft_off = mft_lcn * cluster_size;
+    let cluster_size = bytes_per_sec
+        .checked_mul(sec_per_clus)
+        .ok_or_else(|| ZiprError::CorruptHeader("NTFS cluster size overflow".into()))?;
+    let mft_lcn = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().expect("8")))
+        .map_err(|_| ZiprError::CorruptHeader("NTFS MFT offset overflow".into()))?;
+    let mft_off = mft_lcn
+        .checked_mul(cluster_size)
+        .ok_or_else(|| ZiprError::CorruptHeader("NTFS MFT offset overflow".into()))?;
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
@@ -433,8 +488,10 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let max_records = 512usize;
 
     for idx in 0..max_records {
-        let rec_off = mft_off + idx * record_size;
-        if rec_off + record_size > bytes.len() {
+        let Some(rec_off) = idx.checked_mul(record_size).and_then(|v| mft_off.checked_add(v)) else {
+            break;
+        };
+        if rec_off.checked_add(record_size).is_none_or(|end| end > bytes.len()) {
             break;
         }
         let rec = &bytes[rec_off..rec_off + record_size];
@@ -459,17 +516,18 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                 break;
             }
             let alen = u32::from_le_bytes(rec[apos + 4..apos + 8].try_into().expect("4")) as usize;
-            if alen < 16 || apos + alen > record_size {
+            if alen < 24 || apos.checked_add(alen).is_none_or(|end| end > record_size) {
                 break;
             }
             let non_res = rec[apos + 8];
             if atype == 0x30 && non_res == 0 && apos + 88 <= record_size {
                 // $FILE_NAME attribute
                 let content_off = u16::from_le_bytes([rec[apos + 20], rec[apos + 21]]) as usize;
-                let fn_base = apos + content_off;
-                if fn_base + 66 <= apos + alen {
+                if let Some(fn_base) = apos.checked_add(content_off)
+                    && fn_base + 66 <= apos + alen
+                {
                     let nlen = rec[fn_base + 64] as usize;
-                    let nend = (fn_base + 66 + nlen * 2).min(apos + alen);
+                    let nend = fn_base.saturating_add(66).saturating_add(nlen.saturating_mul(2)).min(apos + alen);
                     let u16s: Vec<u16> = rec[fn_base + 66..nend]
                         .chunks_exact(2)
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -482,15 +540,20 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                     let val_len =
                         u32::from_le_bytes(rec[apos + 16..apos + 20].try_into().expect("4")) as usize;
                     let val_off = u16::from_le_bytes([rec[apos + 20], rec[apos + 21]]) as usize;
-                    let dstart = apos + val_off;
-                    let dend = (dstart + val_len).min(apos + alen);
-                    real_size = val_len;
-                    resident_data = Some(rec[dstart..dend].to_vec());
+                    let dstart = apos.saturating_add(val_off);
+                    let dend = dstart.saturating_add(val_len).min(apos + alen);
+                    if dstart <= dend {
+                        real_size = val_len;
+                        resident_data = Some(rec[dstart..dend].to_vec());
+                    }
                 } else if apos + 56 <= apos + alen {
                     let run_off = u16::from_le_bytes([rec[apos + 32], rec[apos + 33]]) as usize;
-                    real_size =
-                        u64::from_le_bytes(rec[apos + 48..apos + 56].try_into().expect("8")) as usize;
-                    non_resident_runs = decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size);
+                    if run_off <= alen {
+                        real_size =
+                            u64::from_le_bytes(rec[apos + 48..apos + 56].try_into().expect("8")) as usize;
+                        non_resident_runs =
+                            decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size);
+                    }
                 }
             }
             apos += alen;
@@ -525,7 +588,7 @@ fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)
         }
         let len_bytes = (hdr & 0x0F) as usize;
         let off_bytes = (hdr >> 4) as usize;
-        if pos + len_bytes + off_bytes > runs.len() {
+        if len_bytes > 8 || off_bytes > 8 || pos.saturating_add(len_bytes).saturating_add(off_bytes) > runs.len() {
             break;
         }
         let mut run_len = 0u64;
@@ -541,9 +604,12 @@ fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)
             delta |= -1i64 << (off_bytes * 8);
         }
         pos += off_bytes;
-        cur_lcn += delta;
+        cur_lcn = cur_lcn.saturating_add(delta);
         if cur_lcn >= 0 {
-            out.push(((cur_lcn as usize) * cluster_size, (run_len as usize) * cluster_size));
+            out.push((
+                (cur_lcn as usize).saturating_mul(cluster_size),
+                (run_len as usize).saturating_mul(cluster_size),
+            ));
         }
     }
     out
@@ -628,7 +694,7 @@ fn parse_dmg(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let xml_len = u64::from_be_bytes(koly[224..232].try_into().expect("8")) as usize;
     let mut entries = Vec::new();
     let mut spans = Vec::new();
-    if xml_off + xml_len <= bytes.len() && xml_len > 0 {
+    if xml_off.checked_add(xml_len).is_some_and(|end| end <= bytes.len()) && xml_len > 0 {
         let mut e = VfsEntry::from_raw_path(0, "blkx_plist.xml", false);
         e.size = xml_len as u64;
         e.packed_size = xml_len as u64;
@@ -653,8 +719,8 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
 
     let mut pos = hdr_sz;
     let mut runs = Vec::new();
-    for _ in 0..total_chunks {
-        if pos + 12 > bytes.len() {
+    for _ in 0..total_chunks.min(65_536) {
+        if pos.checked_add(12).is_none_or(|end| end > bytes.len()) {
             break;
         }
         let ctype = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
@@ -662,14 +728,18 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
         let total_sz = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().expect("4")) as usize;
         let payload_len = total_sz.saturating_sub(12);
         if ctype == 0xCAC1 {
-            runs.push((pos + 12, chunk_sz * blk_sz));
+            runs.push((pos + 12, chunk_sz.saturating_mul(blk_sz)));
         }
-        pos += total_sz.max(12);
+        let next = pos.saturating_add(total_sz.max(12));
+        if next <= pos {
+            break;
+        }
+        pos = next;
         let _ = payload_len;
     }
 
     let mut e = VfsEntry::from_raw_path(0, "raw_partition.img", false);
-    e.size = (total_blks * blk_sz) as u64;
+    e.size = (total_blks as u64).saturating_mul(blk_sz as u64);
     e.packed_size = bytes.len() as u64;
     Ok((vec![e], vec![DiskSpan::Extents(runs)]))
 }

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use zipr_codecs::{
 };
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, prepare_extract_targets,
-    unique_rename_path,
+    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, open_or_replace_safe_file,
+    prepare_extract_targets, unique_rename_path,
 };
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
@@ -183,7 +183,7 @@ impl Rar5Container {
                             Ok(v) => v as usize,
                             Err(_) => break,
                         };
-                        let rec_end = (epos + rec_size).min(hdr_end);
+                        let rec_end = epos.saturating_add(rec_size).min(hdr_end);
                         if epos >= rec_end {
                             break;
                         }
@@ -326,7 +326,10 @@ impl Rar5Container {
             return Ok(());
         }
         let bytes = self.source.as_bytes();
-        let end = meta.packed_offset + meta.packed_size;
+        let end = meta
+            .packed_offset
+            .checked_add(meta.packed_size)
+            .ok_or_else(|| ZiprError::CorruptHeader("RAR5 entry data overflow".into()))?;
         if end > bytes.len() {
             return Err(ZiprError::CorruptHeader("RAR5 entry data truncated".into()));
         }
@@ -354,6 +357,12 @@ impl Rar5Container {
             raw_slice
         };
 
+        if meta.unpacked_size > 2 * 1024 * 1024 * 1024 {
+            return Err(ZiprError::Codec {
+                codec: "RAR5".into(),
+                message: "RAR5 entry unpacked size exceeds 2 GiB safety limit".into(),
+            });
+        }
         if meta.method == 0 {
             let len = (meta.unpacked_size as usize).min(payload.len());
             output.extend_from_slice(&payload[..len]);
@@ -539,8 +548,9 @@ impl ArchiveContainer for Rar5Container {
                             }
                         }
                     }
-                    let mut f = File::create(target)?;
-                    f.write_all(slice)?;
+                    if let Some(mut f) = open_or_replace_safe_file(target)? {
+                        f.write_all(slice)?;
+                    }
                     slice.len() as u64
                 } else {
                     self.decode_single_entry_into(
@@ -549,8 +559,9 @@ impl ArchiveContainer for Rar5Container {
                         options.verify_checksums,
                         scratch,
                     )?;
-                    let mut f = File::create(target)?;
-                    f.write_all(scratch)?;
+                    if let Some(mut f) = open_or_replace_safe_file(target)? {
+                        f.write_all(scratch)?;
+                    }
                     scratch.len() as u64
                 };
 
@@ -634,7 +645,7 @@ fn decode_rar5_lzss_into(
     if expected_size == 0 {
         return Ok(());
     }
-    let reserve_cap = expected_size.min(64 * 1024 * 1024);
+    let reserve_cap = expected_size.min(input.len().saturating_mul(256).max(4096)).min(64 * 1024 * 1024);
     if out.capacity() < reserve_cap {
         out.reserve(reserve_cap - out.capacity());
     }
@@ -675,8 +686,8 @@ fn decode_rar5_lzss_into(
         }
 
         let block_start_bit = br.bit_position();
-        let block_total_bits = block_size.saturating_sub(1) * 8 + bit_size;
-        let block_end_bit = block_start_bit + block_total_bits;
+        let block_total_bits = block_size.saturating_sub(1).saturating_mul(8).saturating_add(bit_size);
+        let block_end_bit = block_start_bit.saturating_add(block_total_bits);
 
         if table_present {
             block_tables = Some(read_rar5_tables(&mut br)?);
@@ -701,14 +712,14 @@ fn decode_rar5_lzss_into(
                     1
                 };
                 filters.push(Rar5FilterOp {
-                    start_out_pos: out.len() + block_start_delta,
+                    start_out_pos: out.len().saturating_add(block_start_delta),
                     block_len: block_length,
                     filter_type,
                     channels,
                 });
             } else if sym == 257 {
                 // Repeat previous match distance & length
-                copy_match(out, dist_hist[0], last_len, dict_size)?;
+                copy_match(out, dist_hist[0], last_len, dict_size, expected_size)?;
             } else if sym < 262 {
                 let d_idx = sym - 258;
                 let dist = dist_hist[d_idx];
@@ -732,7 +743,7 @@ fn decode_rar5_lzss_into(
                 }
                 let len = decode_rar5_length(&tables.len, &mut br)?;
                 last_len = len;
-                copy_match(out, dist, len, dict_size)?;
+                copy_match(out, dist, len, dict_size, expected_size)?;
             } else {
                 let mut len = slot_to_length(sym - 262, &mut br)?;
                 let dist_slot = tables.dist.decode(&mut br)? as usize;
@@ -740,22 +751,28 @@ fn decode_rar5_lzss_into(
                     dist_slot + 1
                 } else {
                     let extra = (dist_slot - 2) >> 1;
+                    if extra > 30 {
+                        return Err(ZiprError::Codec {
+                            codec: "RAR5".into(),
+                            message: "RAR5 distance extra bits overflow".into(),
+                        });
+                    }
                     let base = (2 | (dist_slot & 1)) << extra;
                     if extra >= 4 {
                         let hi = br.read_bits((extra - 4) as u8)? as usize;
                         let lo = tables.low_dist.decode(&mut br)? as usize;
-                        base + (hi << 4) + lo + 1
+                        base.saturating_add(hi << 4).saturating_add(lo).saturating_add(1)
                     } else {
                         let lo = br.read_bits(extra as u8)? as usize;
-                        base + lo + 1
+                        base.saturating_add(lo).saturating_add(1)
                     }
                 };
                 if dist > 0x100 {
-                    len += 1;
+                    len = len.saturating_add(1);
                     if dist > 0x2000 {
-                        len += 1;
+                        len = len.saturating_add(1);
                         if dist > 0x40000 {
-                            len += 1;
+                            len = len.saturating_add(1);
                         }
                     }
                 }
@@ -764,7 +781,7 @@ fn decode_rar5_lzss_into(
                 dist_hist[1] = dist_hist[0];
                 dist_hist[0] = dist;
                 last_len = len;
-                copy_match(out, dist, len, dict_size)?;
+                copy_match(out, dist, len, dict_size, expected_size)?;
             }
         }
 
@@ -880,17 +897,35 @@ fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
         return Ok(slot + 2);
     }
     let extra = (slot / 4).saturating_sub(1);
+    if extra > 24 {
+        return Err(ZiprError::Codec {
+            codec: "RAR5".into(),
+            message: "RAR5 length slot extra bits overflow".into(),
+        });
+    }
     let base = ((4 + (slot & 3)) << extra) + 2;
     let add = br.read_bits(extra as u8)? as usize;
-    Ok(base + add)
+    Ok(base.saturating_add(add))
 }
 
 #[inline(always)]
-fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, dict_size: usize) -> Result<()> {
+fn copy_match(
+    out: &mut Vec<u8>,
+    dist: usize,
+    len: usize,
+    dict_size: usize,
+    max_out_len: usize,
+) -> Result<()> {
     if dist == 0 || dist > out.len() || dist > dict_size {
         return Err(ZiprError::Codec {
             codec: "RAR5".into(),
             message: format!("invalid LZSS back-reference dist={dist}, out={}", out.len()),
+        });
+    }
+    if out.len().checked_add(len).is_none_or(|end| end > max_out_len) {
+        return Err(ZiprError::Codec {
+            codec: "RAR5".into(),
+            message: format!("LZSS match len={len} exceeds expected unpacked limit {max_out_len}"),
         });
     }
     let start = out.len() - dist;
@@ -1009,7 +1044,21 @@ mod tests {
             let b = expected[expected.len() - dist];
             expected.push(b);
         }
-        copy_match(&mut out, dist, len, 1 << 20).unwrap();
+        copy_match(&mut out, dist, len, 1 << 20, 1 << 20).unwrap();
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rar5_rejects_oversized_lzss_match_and_malformed_headers() {
+        let mut out = vec![b'A'; 64];
+        // Excess match beyond max_out_len must return Err cleanly without OOM
+        assert!(copy_match(&mut out, 1, 1024, 1 << 17, 128).is_err());
+        // Corrupt RAR5 archive payloads never panic
+        for junk in [
+            b"Rar!\x1A\x07\x01\x00".to_vec(),
+            b"Rar!\x1A\x07\x01\x00\x00\x00\x00\x00\xff\xff\xff\xff".to_vec(),
+        ] {
+            assert!(Rar5Container::open(ArchiveSource::from_bytes("bad.rar", junk)).is_err());
+        }
     }
 }

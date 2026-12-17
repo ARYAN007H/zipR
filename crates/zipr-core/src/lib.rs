@@ -8,8 +8,10 @@ pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
     ArchiveContainer, ArchiveSource, ArchiveStats, ConflictPolicy, ExtractOptions, ExtractSummary,
-    ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, human_size, normalize_vfs_path,
+    ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_unsafe_path_chars, human_size,
+    is_clean_rel_vfs, is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
     prepare_extract_targets, read_to_end_capped, sanitize_extract_path, unique_rename_path,
+    verify_existing_dir_not_symlink, write_safe_file,
 };
 
 #[cfg(test)]
@@ -88,5 +90,66 @@ mod tests {
 
         let traversal_entry = [VfsEntry::from_raw_path(0, "ok/../escape.txt", false)];
         assert!(prepare_extract_targets(&traversal_entry, &ExtractOptions::new(tmp.path())).is_err());
+    }
+
+    #[test]
+    fn blocks_bidi_controls_windows_reserved_and_collisions() {
+        let root = Path::new("/tmp/zipr_sec");
+        for bad in [
+            "safe\u{202E}gpj.exe",
+            "dir/\u{2066}hidden.txt",
+            "esc\x1b[31mred.txt",
+            "line\nbreak.txt",
+            "CON",
+            "sub/NUL.txt",
+            "dir/COM1 ",
+            "LPT9.",
+            "AUX.log",
+            "C:\\Windows\\System32\\cmd.exe",
+        ] {
+            assert!(sanitize_extract_path(root, bad).is_err(), "must reject {bad:?}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let collide = [
+            VfsEntry::from_raw_path(0, "pkg/item", true),
+            VfsEntry::from_raw_path(1, "pkg/item", false),
+        ];
+        assert!(prepare_extract_targets(&collide, &ExtractOptions::new(tmp.path())).is_err());
+
+        let mut sym = VfsEntry::from_raw_path(0, "evil_link", false);
+        sym.is_symlink = true;
+        sym.symlink_target = Some("/etc/passwd".into());
+        let (targets, _) =
+            prepare_extract_targets(&[sym], &ExtractOptions::new(tmp.path())).unwrap();
+        assert!(targets.is_empty(), "symlinks must never be queued for creation");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_dir_and_file_overwrite_attacks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        symlink(&outside, dest.join("escape_dir")).unwrap();
+        symlink(outside.join("secret.txt"), dest.join("escape_file.txt")).unwrap();
+
+        let entries_dir_attack = [VfsEntry::from_raw_path(0, "escape_dir/pwned.txt", false)];
+        assert!(
+            prepare_extract_targets(&entries_dir_attack, &ExtractOptions::new(&dest)).is_err(),
+            "writing through pre-existing symlink dir must fail"
+        );
+        assert!(!outside.join("pwned.txt").exists());
+
+        assert!(
+            write_safe_file(&dest.join("escape_file.txt"), b"overwritten").is_err(),
+            "overwriting pre-existing symlink file must fail"
+        );
+        assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"top-secret");
     }
 }

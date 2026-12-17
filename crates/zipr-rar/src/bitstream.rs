@@ -63,7 +63,7 @@ impl<'a> BitReader<'a> {
 
     #[inline(always)]
     pub fn peek_bits(&mut self, n: u8) -> u32 {
-        if n == 0 {
+        if n == 0 || n > 32 {
             return 0;
         }
         if self.bit_count < n {
@@ -90,6 +90,12 @@ impl<'a> BitReader<'a> {
     pub fn read_bits(&mut self, n: u8) -> Result<u32> {
         if n == 0 {
             return Ok(0);
+        }
+        if n > 32 {
+            return Err(ZiprError::Codec {
+                codec: "RAR-Bitstream".into(),
+                message: "bit read width exceeds 32 bits".into(),
+            });
         }
         if self.bit_count < n {
             self.refill();

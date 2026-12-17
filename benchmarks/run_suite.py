@@ -557,6 +557,119 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     }
 
 
+def total_tree_bytes(root: Path) -> tuple[int, int]:
+    files = 0
+    total = 0
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            files += 1
+            total += (Path(dirpath) / fn).stat().st_size
+    return files, total
+
+
+def bench_1gib_sustained(tmp: Path, zipr_bin: str) -> dict:
+    """
+    1.00 GiB (1,024 MiB = 1,073,741,824 bytes) sustained multi-file extraction endurance test:
+      - Generates 16 x 64 MiB deterministic semi-compressible shards (~1.00 GiB raw)
+      - Benchmarks 1 GiB .zip (Deflate) extraction and 1 GiB .tar extraction (`zipr` vs `7z`)
+      - Verifies exact file count and exact byte count (1,073,741,824 B) after each run, then cleans up
+    """
+    import random
+
+    rng = random.Random(202612171)
+    src = tmp / "endurance_1gb_src"
+    src.mkdir(parents=True, exist_ok=True)
+    shard_count = 16
+    shard_bytes = 64 * 1024 * 1024  # 64 MiB -> 16 * 64 MiB = 1,024 MiB = 1 GiB
+    # 64 KiB semi-compressible pattern (32 KiB structured ASCII + 32 KiB deterministic PRNG hex -> ~50% Deflate ratio)
+    struct_block = b"zipR-1GiB-sustained-endurance-frame-CRC32-verify-" * 672
+    rand_hex = rng.randbytes(16 * 1024).hex().encode("ascii")
+    unit_64k = (struct_block[: 32 * 1024] + rand_hex)[: 64 * 1024]
+    repeat_cnt = shard_bytes // len(unit_64k)
+
+    raw_bytes = 0
+    for i in range(shard_count):
+        fp = src / f"shard_{i:02d}.dat"
+        tag = f"SHARD={i:02d}:".encode("ascii")
+        first_block = tag + unit_64k[len(tag) :]
+        with open(fp, "wb") as f:
+            f.write(first_block)
+            for _ in range(repeat_cnt - 1):
+                f.write(unit_64k)
+        raw_bytes += shard_bytes
+
+    assert raw_bytes == 1024 * 1024 * 1024
+
+    # 1) 1.00 GiB .zip (Deflate) sustained extraction
+    zip_arch = tmp / "sustained_1gb.zip"
+    subprocess.run([zipr_bin, "pack", "-f", "zip", str(src), str(zip_arch)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["7z", "t", str(zip_arch)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    zip_arch_bytes = zip_arch.stat().st_size
+
+    zip_out_7z = tmp / "out_1gb_zip_7z"
+    zip_out_zipr = tmp / "out_1gb_zip_zipr"
+    dt_zip_7z = run_timed(["7z", "x", "-y", f"-o{zip_out_7z}", str(zip_arch)])
+    dt_zip_zipr = run_timed([zipr_bin, "extract", "-o", str(zip_out_zipr), str(zip_arch)])
+
+    assert total_tree_bytes(zip_out_7z) == (shard_count, raw_bytes), "7z 1 GiB zip output mismatch"
+    assert total_tree_bytes(zip_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB zip output mismatch"
+    shutil.rmtree(zip_out_7z, ignore_errors=True)
+    shutil.rmtree(zip_out_zipr, ignore_errors=True)
+    zip_arch.unlink(missing_ok=True)
+
+    # 2) 1.00 GiB .tar sustained extraction
+    tar_arch = tmp / "sustained_1gb.tar"
+    with tarfile.open(tar_arch, "w") as tf:
+        for fp in sorted(src.iterdir()):
+            tf.add(fp, arcname=fp.name)
+    tar_arch_bytes = tar_arch.stat().st_size
+    shutil.rmtree(src, ignore_errors=True)
+
+    tar_out_7z = tmp / "out_1gb_tar_7z"
+    tar_out_zipr = tmp / "out_1gb_tar_zipr"
+    dt_tar_7z = run_timed(["7z", "x", "-y", f"-o{tar_out_7z}", str(tar_arch)])
+    dt_tar_zipr = run_timed([zipr_bin, "extract", "-o", str(tar_out_zipr), str(tar_arch)])
+
+    assert total_tree_bytes(tar_out_7z) == (shard_count, raw_bytes), "7z 1 GiB tar output mismatch"
+    assert total_tree_bytes(tar_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB tar output mismatch"
+    shutil.rmtree(tar_out_7z, ignore_errors=True)
+    shutil.rmtree(tar_out_zipr, ignore_errors=True)
+    tar_arch.unlink(missing_ok=True)
+
+    raw_mib = raw_bytes / (1024 * 1024)
+    return {
+        "raw_bytes": raw_bytes,
+        "raw_gib": 1.0,
+        "file_count": shard_count,
+        "workloads": [
+            {
+                "id": "zip_1gib_extract",
+                "title": "1.00 GiB .zip Sustained Extraction (Deflate)",
+                "workload": f"{shard_count} × 64 MiB shards (1,024 MiB raw, archive {zip_arch_bytes / (1024*1024):.1f} MiB)",
+                "sevenz_val": round(dt_zip_7z, 3),
+                "zipr_val": round(dt_zip_zipr, 3),
+                "sevenz_mb_s": round(raw_mib / max(dt_zip_7z, 1e-6), 1),
+                "zipr_mb_s": round(raw_mib / max(dt_zip_zipr, 1e-6), 1),
+                "speedup": round(dt_zip_7z / max(dt_zip_zipr, 1e-6), 2),
+                "baseline": "7-Zip 26.00 (x64)",
+                "verified": f"{shard_count} files / {raw_bytes:,} B + CRC32 verified",
+            },
+            {
+                "id": "tar_1gib_extract",
+                "title": "1.00 GiB .tar Sustained Extraction (POSIX TAR)",
+                "workload": f"{shard_count} × 64 MiB shards (1,024 MiB raw, archive {tar_arch_bytes / (1024*1024):.1f} MiB)",
+                "sevenz_val": round(dt_tar_7z, 3),
+                "zipr_val": round(dt_tar_zipr, 3),
+                "sevenz_mb_s": round(raw_mib / max(dt_tar_7z, 1e-6), 1),
+                "zipr_mb_s": round(raw_mib / max(dt_tar_zipr, 1e-6), 1),
+                "speedup": round(dt_tar_7z / max(dt_tar_zipr, 1e-6), 2),
+                "baseline": "7-Zip 26.00 (x64)",
+                "verified": f"{shard_count} files / {raw_bytes:,} B extracted cleanly",
+            },
+        ],
+    }
+
+
 def _parse_strace_summary(stderr_text: str) -> dict:
     """Parse `strace -f -c` table total syscalls, syscall count breakdown, and error count."""
     rows = []
@@ -702,6 +815,7 @@ def main():
             bench_tar_extract(tmp, zipr_bin),
         ]
         scaling_100x = bench_solid_random_seek_100x(tmp, zipr_bin)
+        sustained_1gb = bench_1gib_sustained(tmp, zipr_bin)
         hardware_proofs = collect_hardware_proofs(tmp, zipr_bin, cpu_info)
 
     codec_raw = subprocess.check_output([zipr_bin, "bench", "--mb", "16"], text=True)
@@ -712,6 +826,7 @@ def main():
         "versions": get_tool_versions(zipr_bin),
         "benchmarks": results,
         "scaling_100x": scaling_100x,
+        "sustained_1gb": sustained_1gb,
         "hardware_proofs": hardware_proofs,
         "codec_bench_stdout": codec_raw.strip(),
     }
@@ -725,6 +840,8 @@ def main():
         print(f"{row['title']:<46} {row['sevenz_val']:>8.3f}s {row['zipr_val']:>8.3f}s {row['speedup']:>8.2f}x  {row['baseline']}")
     print("-" * 92)
     print(f"{scaling_100x['title']:<46} {scaling_100x['sevenz_val']:>8.4f}s {scaling_100x['zipr_val']:>8.4f}s {scaling_100x['speedup']:>8.2f}x  7-Zip 26.00 (x64)")
+    for w in sustained_1gb["workloads"]:
+        print(f"{w['title']:<46} {w['sevenz_val']:>8.3f}s {w['zipr_val']:>8.3f}s {w['speedup']:>8.2f}x  {w['zipr_mb_s']:>6.1f} MiB/s vs {w['sevenz_mb_s']:>6.1f} MiB/s")
     print(f"Spawn floor (zipr --version): min={hardware_proofs['process_spawn_min_ms']}ms, median={hardware_proofs['process_spawn_median_ms']}ms")
     if "tar_3000_syscalls" in hardware_proofs:
         tz = hardware_proofs["tar_3000_syscalls"]["zipr"]

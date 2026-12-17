@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,8 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
-    prepare_extract_targets, read_to_end_capped, unique_rename_path,
+    open_or_replace_safe_file, prepare_extract_targets, read_to_end_capped, unique_rename_path,
+    write_safe_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -54,7 +55,10 @@ impl ZipEntryMeta {
         }
         let fname_len = u16::from_le_bytes([bytes[off + 26], bytes[off + 27]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[off + 28], bytes[off + 29]]) as usize;
-        Ok(off + 30 + fname_len + extra_len)
+        off.checked_add(30)
+            .and_then(|n| n.checked_add(fname_len))
+            .and_then(|n| n.checked_add(extra_len))
+            .ok_or_else(|| ZiprError::CorruptHeader("PKZIP LFH offset overflow".into()))
     }
 }
 
@@ -134,7 +138,10 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
         }
 
         let name_start = cur + 46;
-        let next = name_start + fname_len + extra_len + comment_len;
+        let next = name_start
+            .checked_add(fname_len)?
+            .checked_add(extra_len)?
+            .checked_add(comment_len)?;
         if next > cd_end {
             return None;
         }
@@ -423,8 +430,9 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            let mut f = File::create(target)?;
-                            f.write_all(raw)?;
+                            if let Some(mut f) = open_or_replace_safe_file(target)? {
+                                f.write_all(raw)?;
+                            }
                             raw.len() as u64
                         }
                         FastZipMethod::Deflate => {
@@ -446,8 +454,9 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            let mut f = File::create(target)?;
-                            f.write_all(scratch)?;
+                            if let Some(mut f) = open_or_replace_safe_file(target)? {
+                                f.write_all(scratch)?;
+                            }
                             scratch.len() as u64
                         }
                         FastZipMethod::Zstd => {
@@ -465,7 +474,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            fs::write(target, &decoded)?;
+                            write_safe_file(target, &decoded)?;
                             decoded.len() as u64
                         }
                         FastZipMethod::Bzip2 => {
@@ -486,7 +495,7 @@ impl ArchiveContainer for ZipContainer {
                                     });
                                 }
                             }
-                            fs::write(target, &decoded)?;
+                            write_safe_file(target, &decoded)?;
                             decoded.len() as u64
                         }
                         FastZipMethod::Fallback => unreachable!(),
@@ -506,7 +515,7 @@ impl ArchiveContainer for ZipContainer {
                             });
                         }
                     }
-                    fs::write(target, &data)?;
+                    write_safe_file(target, &data)?;
                     data.len() as u64
                 };
 
@@ -626,8 +635,7 @@ impl SevenZContainer {
         let dec = BlockDecoder::new(1, block_idx, &archive, &pw, &mut cursor2);
         let out: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
         dec.for_each_entries(&mut |entry, reader| {
-            let mut buf = Vec::with_capacity(entry.size as usize);
-            reader.read_to_end(&mut buf)?;
+            let buf = read_to_end_capped(reader, None)?;
             if !entry.is_directory
                 && let Ok(mut guard) = out.lock()
             {
@@ -774,7 +782,7 @@ impl ArchiveContainer for SevenZContainer {
                 }
             }
             let _ = entry;
-            File::create(&target)?;
+            let _ = open_or_replace_safe_file(&target)?;
             completed_files.fetch_add(1, Ordering::Relaxed);
             files_extracted.fetch_add(1, Ordering::Relaxed);
         }
@@ -831,10 +839,10 @@ impl ArchiveContainer for SevenZContainer {
                     }
                 }
 
-                scratch.clear();
-                reader.read_to_end(&mut scratch)?;
-                let mut f = File::create(&target)?;
-                f.write_all(&scratch)?;
+                scratch = read_to_end_capped(reader, None)?;
+                if let Some(mut f) = open_or_replace_safe_file(&target)? {
+                    f.write_all(&scratch)?;
+                }
 
                 let len = scratch.len() as u64;
                 let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
@@ -905,7 +913,7 @@ fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
     if bytes.len() < 1024 || !bytes.len().is_multiple_of(512) {
         return None;
     }
-    let mut entries = Vec::with_capacity((bytes.len() / 8192).max(64));
+    let mut entries = Vec::with_capacity((bytes.len() / 8192).clamp(64, 65_536));
     let mut spans = Vec::with_capacity(entries.capacity());
     let mut pos = 0usize;
 
@@ -1136,13 +1144,14 @@ impl ArchiveContainer for TarContainer {
                 return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
             }
             let slice = &bytes[span.offset..end];
-            let mut f = File::create(target)?;
-            if slice.len() <= 256 * 1024 {
-                stage.clear();
-                stage.extend_from_slice(slice);
-                f.write_all(&stage)?;
-            } else {
-                f.write_all(slice)?;
+            if let Some(mut f) = open_or_replace_safe_file(target)? {
+                if slice.len() <= 256 * 1024 {
+                    stage.clear();
+                    stage.extend_from_slice(slice);
+                    f.write_all(&stage)?;
+                } else {
+                    f.write_all(slice)?;
+                }
             }
 
             #[cfg(unix)]

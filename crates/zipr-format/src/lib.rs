@@ -17,8 +17,8 @@ use zipr_codecs::{
 };
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, prepare_extract_targets,
-    unique_rename_path,
+    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, open_or_replace_safe_file,
+    prepare_extract_targets, unique_rename_path, write_safe_file,
 };
 
 pub const ZIPR_HEADER_MAGIC: &[u8; 6] = b"ZIPR\x01\x00";
@@ -213,6 +213,14 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
     }
     let chunk_count = cur.u32()? as usize;
     let entry_count = cur.u32()? as usize;
+    // Minimum encoded byte size per record prevents untrusted header OOM allocations:
+    // chunk: 32 (blake3) + 8 (offset) + 4 + 4 + 1 + 1 + 24 (nonce) = 74 bytes
+    // entry: 8 + 4 + 1 + 8 + 1 + 1 + 32 + 4 = 59 bytes
+    if chunk_count > cur.0.len() / 74 || entry_count > cur.0.len() / 59 {
+        return Err(ZiprError::CorruptHeader(
+            "zipR directory counts exceed buffer size".into(),
+        ));
+    }
 
     let mut chunks = Vec::with_capacity(chunk_count);
     for _ in 0..chunk_count {
@@ -249,9 +257,20 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
         let mut file_blake3 = [0u8; 32];
         file_blake3.copy_from_slice(cur.take(32)?);
         let cidx_len = cur.u32()? as usize;
+        if cidx_len > cur.0.len() / 4 {
+            return Err(ZiprError::CorruptHeader(
+                "zipR entry chunk_indices exceed buffer size".into(),
+            ));
+        }
         let mut chunk_indices = Vec::with_capacity(cidx_len);
         for _ in 0..cidx_len {
-            chunk_indices.push(cur.u32()?);
+            let cidx = cur.u32()?;
+            if (cidx as usize) >= chunks.len() {
+                return Err(ZiprError::CorruptHeader(
+                    "zipR entry references out-of-bounds chunk index".into(),
+                ));
+            }
+            chunk_indices.push(cidx);
         }
         entries.push(ZiprEntryMeta {
             id,
@@ -628,7 +647,9 @@ impl ZiprContainer {
 
         let bytes = self.source.as_bytes();
         let start = desc.offset as usize;
-        let end = start + desc.packed_len as usize;
+        let end = start
+            .checked_add(desc.packed_len as usize)
+            .ok_or_else(|| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
         if end > bytes.len() {
             return Err(ZiprError::CorruptHeader("zipR chunk truncated".into()));
         }
@@ -733,7 +754,7 @@ impl ArchiveContainer for ZiprContainer {
         };
 
         let limit = max_bytes.unwrap_or(meta.size as usize).min(meta.size as usize);
-        let mut out = Vec::with_capacity(limit);
+        let mut out = Vec::with_capacity(limit.min(64 * 1024 * 1024));
         for &cidx in &meta.chunk_indices {
             if out.len() >= limit {
                 break;
@@ -843,15 +864,14 @@ impl ArchiveContainer for ZiprContainer {
 
             let meta = &self.dir.entries[entry.id as usize];
             if meta.chunk_indices.is_empty() {
-                File::create(&target)?;
+                let _ = open_or_replace_safe_file(&target)?;
             } else if meta.chunk_indices.len() == 1 {
                 let cidx = meta.chunk_indices[0] as usize;
                 let chunk = chunk_slots[cidx]
                     .as_ref()
                     .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
-                fs::write(&target, chunk)?;
-            } else {
-                let mut f = File::create(&target)?;
+                write_safe_file(&target, chunk)?;
+            } else if let Some(mut f) = open_or_replace_safe_file(&target)? {
                 for &cidx in &meta.chunk_indices {
                     let chunk = chunk_slots[cidx as usize]
                         .as_ref()
@@ -1028,6 +1048,28 @@ mod tests {
         corrupt[HEADER_SIZE + 12] ^= 0x5A;
         let c_bad = ZiprContainer::open(ArchiveSource::from_bytes("bad.zipr", corrupt)).unwrap();
         assert!(c_bad.extract_to(&ExtractOptions::new(base_tmp.join("bad")), None).is_err());
+
+        // Malicious ZDIR with u32::MAX chunk_count / entry_count / cidx_len must cleanly return Err without OOM
+        let mut zdir_boom = Vec::from(&b"ZDIR"[..]);
+        zdir_boom.extend_from_slice(&u32::MAX.to_le_bytes());
+        zdir_boom.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_binary_dir(&zdir_boom).is_err());
+
+        // Valid 0-chunk/1-entry ZDIR claiming u32::MAX chunk_indices must fail cleanly
+        let mut zdir_cidx_boom = Vec::from(&b"ZDIR"[..]);
+        zdir_cidx_boom.extend_from_slice(&0u32.to_le_bytes());
+        zdir_cidx_boom.extend_from_slice(&1u32.to_le_bytes());
+        zdir_cidx_boom.extend_from_slice(&0u64.to_le_bytes()); // id
+        zdir_cidx_boom.extend_from_slice(&1u32.to_le_bytes()); // path_len
+        zdir_cidx_boom.push(b'a');
+        zdir_cidx_boom.push(0); // is_dir
+        zdir_cidx_boom.extend_from_slice(&0u64.to_le_bytes()); // size
+        zdir_cidx_boom.push(0); // mtime none
+        zdir_cidx_boom.push(0); // perms none
+        zdir_cidx_boom.extend_from_slice(&[0u8; 32]); // blake3
+        zdir_cidx_boom.extend_from_slice(&u32::MAX.to_le_bytes()); // malicious cidx_len
+        assert!(decode_binary_dir(&zdir_cidx_boom).is_err());
+
         let _ = fs::remove_dir_all(&base_tmp);
     }
 }

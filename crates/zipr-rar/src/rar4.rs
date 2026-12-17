@@ -50,11 +50,14 @@ impl Rar4Container {
             let htype = bytes[pos + 2];
             let hflags = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]);
             let hsize = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]) as usize;
-            if hsize < 7 || pos + hsize > bytes.len() {
+            let hdr_end = pos
+                .checked_add(hsize)
+                .ok_or_else(|| ZiprError::CorruptHeader("RAR4 header overflow".into()))?;
+            if hsize < 7 || hdr_end > bytes.len() {
                 return Err(ZiprError::CorruptHeader("RAR4 block truncated".into()));
             }
 
-            let crc_calc = (crc32_hash(&bytes[pos + 2..pos + hsize]) & 0xFFFF) as u16;
+            let crc_calc = (crc32_hash(&bytes[pos + 2..hdr_end]) & 0xFFFF) as u16;
             if crc_calc != hdr_crc && htype != HEAD_ENDARC {
                 return Err(ZiprError::ChecksumMismatch {
                     entry: format!("rar4-block-0x{htype:02x}"),
@@ -63,14 +66,16 @@ impl Rar4Container {
                 });
             }
 
-            let add_size: usize = if (hflags & 0x8000) != 0 && pos + 11 <= pos + hsize {
+            let add_size: usize = if (hflags & 0x8000) != 0 && pos + 11 <= hdr_end {
                 u32::from_le_bytes(bytes[pos + 7..pos + 11].try_into().expect("4")) as usize
             } else {
                 0
             };
 
             if htype == HEAD_MAIN {
-                pos += hsize + add_size;
+                pos = hdr_end
+                    .checked_add(add_size)
+                    .ok_or_else(|| ZiprError::CorruptHeader("RAR4 block offset overflow".into()))?;
                 continue;
             }
             if htype == HEAD_ENDARC {
@@ -149,11 +154,15 @@ impl Rar4Container {
                     encrypted,
                 });
 
-                pos = data_offset.saturating_add(pack_size);
+                pos = data_offset
+                    .checked_add(pack_size)
+                    .ok_or_else(|| ZiprError::CorruptHeader("RAR4 entry offset overflow".into()))?;
                 continue;
             }
 
-            pos += hsize + add_size;
+            pos = hdr_end
+                .checked_add(add_size)
+                .ok_or_else(|| ZiprError::CorruptHeader("RAR4 block offset overflow".into()))?;
         }
 
         Ok(Self {
@@ -195,7 +204,10 @@ impl ArchiveContainer for Rar4Container {
             return Err(ZiprError::PasswordRequired);
         }
         let bytes = self.source.as_bytes();
-        let end = meta.data_offset + meta.packed_size;
+        let end = meta
+            .data_offset
+            .checked_add(meta.packed_size)
+            .ok_or_else(|| ZiprError::CorruptHeader("RAR4 entry offset overflow".into()))?;
         if end > bytes.len() {
             return Err(ZiprError::CorruptHeader("RAR4 entry truncated".into()));
         }
