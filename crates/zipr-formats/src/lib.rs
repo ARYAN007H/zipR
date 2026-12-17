@@ -6,7 +6,7 @@ pub mod zip_writer;
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufReader, Cursor, ErrorKind, Read, Write};
+use std::io::{self, BufReader, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -915,7 +915,7 @@ impl ZiprRegistry {
                     if aborted.load(Ordering::Relaxed) {
                         break;
                     }
-                    let mut entry =
+                    let entry =
                         item_res.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
                     let path_cow = entry
                         .path()
