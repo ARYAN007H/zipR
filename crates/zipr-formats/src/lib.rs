@@ -298,9 +298,7 @@ impl ZiprRegistry {
         const CHAN_CAP: usize = 16;
         let (tx, rx) = flume::bounded::<Vec<TarWriteItem>>(CHAN_CAP);
         let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(128);
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1).clamp(2, 4))
-            .unwrap_or(3);
+        let workers = 2usize;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -676,11 +674,16 @@ impl ZiprRegistry {
 
                     let len = raw_size as usize;
                     let mut buf = pool_rx.try_recv().unwrap_or_default();
-                    buf.resize(len, 0);
+                    buf.clear();
                     if len > 0 {
-                        reader
-                            .read_exact(&mut buf)
+                        buf.reserve(len);
+                        (&mut reader)
+                            .take(raw_size)
+                            .read_to_end(&mut buf)
                             .map_err(|e| ZiprError::CorruptHeader(format!("TAR entry body: {e}")))?;
+                        if buf.len() != len {
+                            return Err(ZiprError::CorruptHeader("truncated TAR entry".into()));
+                        }
                         let pad = (512 - (len & 511)) & 511;
                         if pad > 0 {
                             reader.read_exact(&mut pad_buf[..pad]).map_err(|e| {

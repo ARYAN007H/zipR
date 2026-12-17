@@ -310,18 +310,19 @@ def bench_tar_gz_extract(tmp: Path, zipr_bin: str) -> dict:
                 full = Path(root_dir) / fn
                 tf.add(full, arcname=full.relative_to(src).as_posix())
 
+    shutil.rmtree(src, ignore_errors=True)
+
     out_tar = tmp / "targz_out_tar"
     out_tar.mkdir()
     dt_base = run_timed(["tar", "-xzf", str(archive), "-C", str(out_tar)])
+    c_tar = count_files(str(out_tar))
+    assert c_tar == 1500, f"tar.gz base count mismatch: {c_tar}"
+    shutil.rmtree(out_tar, ignore_errors=True)
 
     out_zipr = tmp / "targz_out_zipr"
     dt_zipr = run_timed([zipr_bin, "extract", "-r", "-o", str(out_zipr), str(archive)])
-
-    c_tar = count_files(str(out_tar))
     cz = count_files(str(out_zipr))
-    assert c_tar == cz == 1500, f"tar.gz mismatch: tar={c_tar}, zipr={cz}"
-    shutil.rmtree(src, ignore_errors=True)
-    shutil.rmtree(out_tar, ignore_errors=True)
+    assert cz == 1500, f"tar.gz zipr mismatch: {cz}"
     shutil.rmtree(out_zipr, ignore_errors=True)
     archive.unlink(missing_ok=True)
 
