@@ -498,16 +498,15 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
 
     rng = random.Random(20261217)
     src = tmp / "solid_100x_src"
-    file_count = 3600
+    file_count = 2800
 
     raw_bytes = 0
     for i in range(file_count):
-        sub = src / f"pkg_{i % 32:02d}" / f"mod_{(i // 32) % 16:02d}"
+        sub = src / f"pkg_{i // 100:02d}"
         sub.mkdir(parents=True, exist_ok=True)
         fp = sub / f"file_{i:04d}.txt"
         header = f"// unique_shard={i:04d} tag={i * 2654435761 & 0xFFFFFFFF:08x}\n".encode("ascii")
-        # 128 KiB deterministic per-file hex (~64 KiB LZMA2/Zstd compressed per file -> ~230 MiB solid stream)
-        # Prevents solid LZMA2 cross-file dictionary deduplication so 7z must range-decode all ~230 MiB to reach the tail.
+        # 128 KiB deterministic per-file hex (~64 KiB compressed per file -> ~205 MiB solid stream)
         unique_hex = rng.randbytes(64 * 1024).hex().encode("ascii") + b"\n"
         payload = header + unique_hex
         fp.write_bytes(payload)
@@ -516,10 +515,12 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
     arch_7z = tmp / "solid_scale.7z"
     arch_zipr = tmp / "solid_scale.zipr"
 
-    run_timed(["7z", "a", "-t7z", "-mx=1", "-ms=on", "-mmt=on", str(arch_7z), "."], cwd=src)
+    # -ms=4g creates a true single solid stream (matching default -mx=5 behavior without slow -mx=5 packing in CI)
+    run_timed(["7z", "a", "-t7z", "-mx=1", "-ms=4g", "-mmt=on", str(arch_7z), "."], cwd=src)
     run_timed([zipr_bin, "pack", "-f", "zipr", "--codec", "zstd", str(src), str(arch_zipr)])
 
-    target_entry = f"pkg_{(file_count - 1) % 32:02d}/mod_{((file_count - 1) // 32) % 16:02d}/file_{file_count - 1:04d}.txt"
+    tail_idx = file_count - 1
+    target_entry = f"pkg_{tail_idx // 100:02d}/file_{tail_idx:04d}.txt"
     expected_bytes = (src / target_entry).read_bytes()
     max_arg = str(len(expected_bytes) + 4096)
 
