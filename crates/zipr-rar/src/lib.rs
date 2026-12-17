@@ -156,19 +156,28 @@ mod tests {
         push_rar5_store_block(&mut archive, b"sub/large.txt", &large_a);
         push_rar5_store_block(&mut archive, b"small.txt", small_b);
 
-        let tmp = tempfile::tempdir().unwrap();
+        let base_tmp = std::env::temp_dir().join(format!(
+            "zipr_rar_edge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&base_tmp).unwrap();
         let c = Rar5Container::open(ArchiveSource::from_bytes("multi.rar", archive.clone()))
             .unwrap();
         let sum = c
-            .extract_to(&zipr_core::ExtractOptions::new(tmp.path()), None)
+            .extract_to(&zipr_core::ExtractOptions::new(&base_tmp), None)
             .unwrap();
         assert_eq!(sum.files_extracted, 3);
-        assert_eq!(std::fs::read(tmp.path().join("sub/empty.dat")).unwrap(), b"");
+        assert_eq!(std::fs::read(base_tmp.join("sub/empty.dat")).unwrap(), b"");
         assert_eq!(
-            std::fs::read(tmp.path().join("sub/large.txt")).unwrap(),
+            std::fs::read(base_tmp.join("sub/large.txt")).unwrap(),
             large_a
         );
-        assert_eq!(std::fs::read(tmp.path().join("small.txt")).unwrap(), small_b);
+        assert_eq!(std::fs::read(base_tmp.join("small.txt")).unwrap(), small_b);
 
         // Corrupt last payload byte; CRC32 check must reject extraction
         let mut bad = archive;
@@ -178,10 +187,11 @@ mod tests {
         assert!(
             c_bad
                 .extract_to(
-                    &zipr_core::ExtractOptions::new(tmp.path().join("bad_out")),
+                    &zipr_core::ExtractOptions::new(base_tmp.join("bad_out")),
                     None
                 )
                 .is_err()
         );
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

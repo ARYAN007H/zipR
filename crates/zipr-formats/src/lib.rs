@@ -564,10 +564,10 @@ impl ZiprRegistry {
                         }
                     }
 
-                    let nested_arc = match owned_arc {
-                        Some(a) => a,
-                        None => Arc::new(data.to_vec()),
-                    };
+                    let nested_arc = owned_arc
+                        .as_ref()
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| Arc::new(data.to_vec()));
                     let nested_src = ArchiveSource::from_arc(entry.name.clone(), nested_arc);
                     if let Ok(nested) = self.open_source(nested_src, options.password.as_deref()) {
                         let nested_dir_name = strip_nested_ext(&entry.name);

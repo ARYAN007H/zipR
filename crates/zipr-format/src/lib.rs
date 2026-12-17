@@ -950,7 +950,16 @@ mod tests {
 
     #[test]
     fn zipr_edge_cases_empty_multichunk_unicode_conflict_and_corruption() {
-        let tmp = tempfile::tempdir().unwrap();
+        let base_tmp = std::env::temp_dir().join(format!(
+            "zipr_fmt_edge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base_tmp);
+        fs::create_dir_all(&base_tmp).unwrap();
         let multi_chunk: Vec<u8> = (0..(2 * 1024 * 1024 + 777))
             .map(|i| ((i * 31) ^ (i >> 5)) as u8)
             .collect();
@@ -991,7 +1000,7 @@ mod tests {
         assert_eq!(c.read_entry_bytes(2, None, None).unwrap(), b"unicode-payload");
         assert_eq!(c.read_entry_bytes(3, None, None).unwrap(), multi_chunk);
 
-        let out = tmp.path().join("out");
+        let out = base_tmp.join("out");
         let sum = c.extract_to(&ExtractOptions::new(&out), None).unwrap();
         assert_eq!(sum.files_extracted, 3);
         assert!(out.join("empty_dir").is_dir());
@@ -1019,6 +1028,7 @@ mod tests {
         let mut corrupt = encoded;
         corrupt[HEADER_SIZE + 12] ^= 0x5A;
         let c_bad = ZiprContainer::open(ArchiveSource::from_bytes("bad.zipr", corrupt)).unwrap();
-        assert!(c_bad.extract_to(&ExtractOptions::new(tmp.path().join("bad")), None).is_err());
+        assert!(c_bad.extract_to(&ExtractOptions::new(base_tmp.join("bad")), None).is_err());
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }
