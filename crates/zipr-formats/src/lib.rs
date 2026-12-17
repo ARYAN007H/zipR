@@ -205,8 +205,11 @@ impl ZiprRegistry {
         })
     }
 
-    /// Streams `.tar.gz` / `.tgz` directly through `zlib-rs` without allocating an intermediate
-    /// whole-archive TAR buffer in memory, overlapping decompression with parallel disk writes.
+    /// Fast `.tar.gz` / `.tgz` extractor:
+    /// For normal `.tar.gz` streams whose decompressed TAR fits within `FAST_TARGZ_CAP` (256 MiB),
+    /// inflates once via `zlib-rs`, parses TAR headers in O(entries) without per-file Vec copies,
+    /// and dispatches directly to `TarContainer::extract_to` (or `extract_layer_parallel` if nested
+    /// archives exist). Automatically falls back to bounded streaming for >256 MiB payloads.
     #[allow(clippy::too_many_arguments)]
     fn try_stream_tar_gz(
         &self,
@@ -219,6 +222,92 @@ impl ZiprRegistry {
         progress: Option<&flume::Sender<ProgressUpdate>>,
         start: Instant,
     ) -> Result<Option<ExtractSummary>> {
+        let stem = strip_nested_ext(source.name());
+        let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
+        let base_dest = options.dest_dir.join(&stem_tar);
+
+        const FAST_TARGZ_CAP: usize = 256 * 1024 * 1024;
+        let raw_bytes = source.as_bytes();
+        if raw_bytes.len() <= 64 * 1024 * 1024 {
+            let isize_hint = if raw_bytes.len() >= 18 {
+                let tail = &raw_bytes[raw_bytes.len() - 4..];
+                u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize
+            } else {
+                0
+            };
+            let cap_hint = isize_hint
+                .max(raw_bytes.len().saturating_mul(4))
+                .clamp(64 * 1024, FAST_TARGZ_CAP);
+            let mut tar_buf = Vec::with_capacity(cap_hint);
+            let dec = flate2::read::MultiGzDecoder::new(Cursor::new(raw_bytes));
+            if dec
+                .take((FAST_TARGZ_CAP as u64) + 1)
+                .read_to_end(&mut tar_buf)
+                .is_ok()
+                && tar_buf.len() <= FAST_TARGZ_CAP
+                && let Ok(tar_container) = core_archives::TarContainer::open(
+                    ArchiveSource::from_bytes(stem_tar.clone(), tar_buf),
+                )
+            {
+                let entries = tar_container.entries();
+                let total_files = entries.iter().filter(|e| !e.is_dir && !e.is_symlink).count() as u64;
+                let total_bytes: u64 = entries
+                    .iter()
+                    .filter(|e| !e.is_dir && !e.is_symlink)
+                    .map(|e| e.size)
+                    .sum();
+                let has_nested = depth < max_depth
+                    && entries.iter().any(|e| {
+                        !e.is_dir && !e.is_symlink && looks_like_archive_ext(&e.path)
+                    });
+
+                fs::create_dir_all(&base_dest)?;
+                verify_existing_dir_not_symlink(&base_dest)?;
+
+                if !has_nested {
+                    guard.reserve_files_and_bytes(total_files, total_bytes)?;
+                    let sub_opts = ExtractOptions {
+                        dest_dir: base_dest,
+                        password: options.password.clone(),
+                        conflict: options.conflict,
+                        verify_checksums: options.verify_checksums,
+                        preserve_permissions: options.preserve_permissions,
+                        selected_ids: options.selected_ids.clone(),
+                        cancel_flag: options.cancel_flag.clone(),
+                    };
+                    let mut sum = tar_container.extract_to(&sub_opts, progress)?;
+                    sum.elapsed_ms = start.elapsed().as_millis() as u64;
+                    return Ok(Some(sum));
+                }
+
+                let f_cnt = AtomicU64::new(0);
+                let d_cnt = AtomicU64::new(1);
+                let b_cnt = AtomicU64::new(0);
+                let s_cnt = AtomicU64::new(0);
+                self.extract_layer_parallel(
+                    &tar_container,
+                    &base_dest,
+                    options,
+                    depth,
+                    max_depth,
+                    guard,
+                    ancestors,
+                    &f_cnt,
+                    &d_cnt,
+                    &b_cnt,
+                    &s_cnt,
+                    progress,
+                )?;
+                return Ok(Some(ExtractSummary {
+                    files_extracted: f_cnt.load(Ordering::Relaxed),
+                    dirs_created: d_cnt.load(Ordering::Relaxed),
+                    bytes_written: b_cnt.load(Ordering::Relaxed),
+                    skipped: s_cnt.load(Ordering::Relaxed),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+
         source.advise_sequential();
         let reader = BufReader::with_capacity(
             256 * 1024,
@@ -236,9 +325,6 @@ impl ZiprRegistry {
             vfs_path: String,
         }
 
-        let stem = strip_nested_ext(source.name());
-        let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
-        let base_dest = options.dest_dir.join(stem_tar);
         fs::create_dir_all(&base_dest)?;
         verify_existing_dir_not_symlink(&base_dest)?;
 

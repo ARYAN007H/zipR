@@ -576,6 +576,13 @@ def bench_1gib_sustained(tmp: Path, zipr_bin: str) -> dict:
     """
     import random
 
+    # Ensure prior benchmark artifacts do not sit in Linux dirty page cache during 1 GiB runs.
+    for child in list(tmp.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
     rng = random.Random(202612171)
     src = tmp / "endurance_1gb_src"
     src.mkdir(parents=True, exist_ok=True)
@@ -609,11 +616,11 @@ def bench_1gib_sustained(tmp: Path, zipr_bin: str) -> dict:
     zip_out_7z = tmp / "out_1gb_zip_7z"
     zip_out_zipr = tmp / "out_1gb_zip_zipr"
     dt_zip_7z = run_timed(["7z", "x", "-y", f"-o{zip_out_7z}", str(zip_arch)])
-    dt_zip_zipr = run_timed([zipr_bin, "extract", "-o", str(zip_out_zipr), str(zip_arch)])
-
     assert total_tree_bytes(zip_out_7z) == (shard_count, raw_bytes), "7z 1 GiB zip output mismatch"
-    assert total_tree_bytes(zip_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB zip output mismatch"
     shutil.rmtree(zip_out_7z, ignore_errors=True)
+
+    dt_zip_zipr = run_timed([zipr_bin, "extract", "-o", str(zip_out_zipr), str(zip_arch)])
+    assert total_tree_bytes(zip_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB zip output mismatch"
     shutil.rmtree(zip_out_zipr, ignore_errors=True)
     zip_arch.unlink(missing_ok=True)
 
@@ -628,11 +635,11 @@ def bench_1gib_sustained(tmp: Path, zipr_bin: str) -> dict:
     tar_out_7z = tmp / "out_1gb_tar_7z"
     tar_out_zipr = tmp / "out_1gb_tar_zipr"
     dt_tar_7z = run_timed(["7z", "x", "-y", f"-o{tar_out_7z}", str(tar_arch)])
-    dt_tar_zipr = run_timed([zipr_bin, "extract", "-o", str(tar_out_zipr), str(tar_arch)])
-
     assert total_tree_bytes(tar_out_7z) == (shard_count, raw_bytes), "7z 1 GiB tar output mismatch"
-    assert total_tree_bytes(tar_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB tar output mismatch"
     shutil.rmtree(tar_out_7z, ignore_errors=True)
+
+    dt_tar_zipr = run_timed([zipr_bin, "extract", "-o", str(tar_out_zipr), str(tar_arch)])
+    assert total_tree_bytes(tar_out_zipr) == (shard_count, raw_bytes), "zipr 1 GiB tar output mismatch"
     shutil.rmtree(tar_out_zipr, ignore_errors=True)
     tar_arch.unlink(missing_ok=True)
 
