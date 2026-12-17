@@ -369,7 +369,7 @@ mod tests {
         assert!(!single_line.contains('\x07'));
         assert!(!single_line.contains('\u{202E}'));
         assert!(!single_line.contains('\n'));
-        assert!(single_line.contains("\\x1b[31mRED\\x1b]0;pwned?exe.txt?line2?col"));
+        assert_eq!(single_line, "\\x1b[31mRED\\x1b]0;pwned??exe.txt?line2?col");
 
         let multi_line = sanitize_terminal_text("ok\n\t\x1b[2Jclear", true);
         assert!(multi_line.contains('\n'));
