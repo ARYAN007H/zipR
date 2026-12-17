@@ -618,12 +618,6 @@ impl ArchiveContainer for Rar5Container {
 }
 
 /// Clean-room RAR5 Huffman + LZSS block decoder written strictly from the published RAR5 specification.
-fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decode_rar5_lzss_into(input, expected_size, dict_size, &mut out)?;
-    Ok(out)
-}
-
 fn decode_rar5_lzss_into(
     input: &[u8],
     expected_size: usize,

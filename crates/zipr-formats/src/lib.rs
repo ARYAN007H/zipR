@@ -544,7 +544,8 @@ impl ZiprRegistry {
 
                 if depth < max_depth && is_extractable_nested_archive(&entry.name, data).is_some() {
                     if data.starts_with(b"PK\x03\x04") {
-                        nested_dest_buf.clone_from(target.parent().unwrap_or(layer_dest));
+                        nested_dest_buf.clear();
+                        nested_dest_buf.push(target.parent().unwrap_or(layer_dest));
                         push_strip_nested_ext(nested_dest_buf, &entry.name);
                         if let Some((f_cnt, d_cnt, b_cnt, s_cnt)) = try_fast_unwrap_nested_zip(
                             data,
@@ -1273,6 +1274,7 @@ mod tests {
                 tb.append_data(&mut hdr, "inner/leaf.zip", Cursor::new(&leaf_bytes))
                     .unwrap();
                 tb.finish().unwrap();
+                drop(tb);
                 buf
             };
             fs::write(&mid_tgz_path, compress_gzip(&raw_tar, 6).unwrap()).unwrap();
