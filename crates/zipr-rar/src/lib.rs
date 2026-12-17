@@ -106,4 +106,82 @@ mod tests {
         let out = c.read_entry_bytes(0, None, None).unwrap();
         assert_eq!(out, payload);
     }
+
+    fn push_rar5_store_block(archive: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
+        let payload_crc = crc32_hash(payload);
+        let mut body = Vec::new();
+        body.push(2); // HDR_FILE
+        body.push(2); // HFL_DATA
+        // Encode lengths as RAR5 vint
+        fn push_vint(dst: &mut Vec<u8>, mut v: usize) {
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                dst.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        push_vint(&mut body, payload.len());
+        body.push(0x04); // CRC32 present
+        push_vint(&mut body, payload.len());
+        body.push(0x20); // attrs
+        body.extend_from_slice(&payload_crc.to_le_bytes());
+        body.push(0x00); // Store
+        body.push(0x00); // host_os
+        push_vint(&mut body, name.len());
+        body.extend_from_slice(name);
+
+        let mut hdr_with_size = Vec::new();
+        push_vint(&mut hdr_with_size, body.len());
+        hdr_with_size.extend_from_slice(&body);
+        let hdr_crc = crc32_hash(&hdr_with_size);
+
+        archive.extend_from_slice(&hdr_crc.to_le_bytes());
+        archive.extend_from_slice(&hdr_with_size);
+        archive.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn rar5_multi_entry_empty_and_corrupt_crc_edge_cases() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR5_MAGIC);
+        let large_a = b"RAR5-first-entry-buffer-isolation-check-".repeat(400);
+        let small_b = b"tiny";
+        push_rar5_store_block(&mut archive, b"sub/empty.dat", b"");
+        push_rar5_store_block(&mut archive, b"sub/large.txt", &large_a);
+        push_rar5_store_block(&mut archive, b"small.txt", small_b);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let c = Rar5Container::open(ArchiveSource::from_bytes("multi.rar", archive.clone()))
+            .unwrap();
+        let sum = c
+            .extract_to(&zipr_core::ExtractOptions::new(tmp.path()), None)
+            .unwrap();
+        assert_eq!(sum.files_extracted, 3);
+        assert_eq!(std::fs::read(tmp.path().join("sub/empty.dat")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(tmp.path().join("sub/large.txt")).unwrap(),
+            large_a
+        );
+        assert_eq!(std::fs::read(tmp.path().join("small.txt")).unwrap(), small_b);
+
+        // Corrupt last payload byte; CRC32 check must reject extraction
+        let mut bad = archive;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        let c_bad = Rar5Container::open(ArchiveSource::from_bytes("corrupt.rar", bad)).unwrap();
+        assert!(
+            c_bad
+                .extract_to(
+                    &zipr_core::ExtractOptions::new(tmp.path().join("bad_out")),
+                    None
+                )
+                .is_err()
+        );
+    }
 }

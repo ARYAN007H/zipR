@@ -304,13 +304,26 @@ impl Rar5Container {
     }
 
     fn decode_single_entry(&self, idx: usize, password: Option<&str>) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decode_single_entry_into(idx, password, true, &mut out)?;
+        Ok(out)
+    }
+
+    fn decode_single_entry_into(
+        &self,
+        idx: usize,
+        password: Option<&str>,
+        verify_checksums: bool,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        output.clear();
         let meta = self
             .metas
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(idx.to_string()))?;
         let entry = &self.entries[idx];
         if entry.is_dir {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let bytes = self.source.as_bytes();
         let end = meta.packed_offset + meta.packed_size;
@@ -341,35 +354,42 @@ impl Rar5Container {
             raw_slice
         };
 
-        let mut output = if meta.method == 0 {
+        if meta.method == 0 {
             let len = (meta.unpacked_size as usize).min(payload.len());
-            payload[..len].to_vec()
+            output.extend_from_slice(&payload[..len]);
         } else {
-            decode_rar5_lzss(payload, meta.unpacked_size as usize, 1usize << meta.dict_bits)?
-        };
+            decode_rar5_lzss_into(
+                payload,
+                meta.unpacked_size as usize,
+                1usize << meta.dict_bits,
+                output,
+            )?;
+        }
 
-        if let Some(expected_b2) = meta.blake2sp {
-            let actual = blake2sp_hash(&output);
-            if actual != expected_b2 {
-                return Err(ZiprError::ChecksumMismatch {
-                    entry: entry.path.clone(),
-                    expected: "blake2sp".into(),
-                    actual: "mismatch".into(),
-                });
+        if verify_checksums {
+            if let Some(expected_b2) = meta.blake2sp {
+                let actual = blake2sp_hash(output);
+                if actual != expected_b2 {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: "blake2sp".into(),
+                        actual: "mismatch".into(),
+                    });
+                }
+            }
+            if let Some(expected_crc) = meta.crc32 {
+                let actual = crc32_hash(output);
+                if actual != expected_crc {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: format!("{actual:08x}"),
+                    });
+                }
             }
         }
-        if let Some(expected_crc) = meta.crc32 {
-            let actual = crc32_hash(&output);
-            if actual != expected_crc {
-                return Err(ZiprError::ChecksumMismatch {
-                    entry: entry.path.clone(),
-                    expected: format!("{expected_crc:08x}"),
-                    actual: format!("{actual:08x}"),
-                });
-            }
-        }
-        let _ = output.truncate(meta.unpacked_size as usize);
-        Ok(output)
+        output.truncate(meta.unpacked_size as usize);
+        Ok(())
     }
 }
 
@@ -384,6 +404,18 @@ impl ArchiveContainer for Rar5Container {
 
     fn entries(&self) -> &[VfsEntry] {
         &self.entries
+    }
+
+    fn try_borrow_store_slice(&self, entry_id: u64) -> Option<&[u8]> {
+        let idx = entry_id as usize;
+        let meta = self.metas.get(idx)?;
+        if meta.method != 0 || meta.crypt.is_some() || self.entries[idx].is_dir {
+            return None;
+        }
+        let bytes = self.source.as_bytes();
+        let end = meta.packed_offset.checked_add(meta.packed_size)?;
+        let len = (meta.unpacked_size as usize).min(meta.packed_size);
+        bytes.get(meta.packed_offset..end)?.get(..len)
     }
 
     fn read_entry_bytes(
@@ -432,6 +464,7 @@ impl ArchiveContainer for Rar5Container {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
@@ -461,70 +494,114 @@ impl ArchiveContainer for Rar5Container {
             solid_chains.push(cur_chain);
         }
 
-        let write_entry = |entry: &VfsEntry, target_ref: &Path| -> Result<()> {
-            if options.cancel_flag.load(Ordering::Relaxed) {
-                return Err(ZiprError::Cancelled);
-            }
-            let target_owned;
-            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
-                match options.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    ConflictPolicy::Rename => {
-                        target_owned = unique_rename_path(target_ref);
-                        &target_owned
-                    }
-                    ConflictPolicy::Overwrite => target_ref,
+        let write_entry =
+            |entry: &VfsEntry, target_ref: &Path, scratch: &mut Vec<u8>| -> Result<()> {
+                if options.cancel_flag.load(Ordering::Relaxed) {
+                    return Err(ZiprError::Cancelled);
                 }
-            } else {
-                target_ref
+                let target_owned;
+                let target: &Path =
+                    if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
+                        match options.conflict {
+                            ConflictPolicy::Skip => {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            ConflictPolicy::Rename => {
+                                target_owned = unique_rename_path(target_ref);
+                                &target_owned
+                            }
+                            ConflictPolicy::Overwrite => target_ref,
+                        }
+                    } else {
+                        target_ref
+                    };
+
+                let len: u64 = if let Some(slice) = self.try_borrow_store_slice(entry.id) {
+                    if options.verify_checksums {
+                        let meta = &self.metas[entry.id as usize];
+                        if let Some(expected_b2) = meta.blake2sp {
+                            if blake2sp_hash(slice) != expected_b2 {
+                                return Err(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: "blake2sp".into(),
+                                    actual: "mismatch".into(),
+                                });
+                            }
+                        }
+                        if let Some(expected_crc) = meta.crc32 {
+                            let actual = crc32_hash(slice);
+                            if actual != expected_crc {
+                                return Err(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: format!("{expected_crc:08x}"),
+                                    actual: format!("{actual:08x}"),
+                                });
+                            }
+                        }
+                    }
+                    let mut f = File::create(target)?;
+                    f.write_all(slice)?;
+                    slice.len() as u64
+                } else {
+                    self.decode_single_entry_into(
+                        entry.id as usize,
+                        options.password.as_deref(),
+                        options.verify_checksums,
+                        scratch,
+                    )?;
+                    let mut f = File::create(target)?;
+                    f.write_all(scratch)?;
+                    scratch.len() as u64
+                };
+
+                #[cfg(unix)]
+                if options.preserve_permissions {
+                    if let Some(mode) = entry.permissions {
+                        use std::os::unix::fs::PermissionsExt;
+                        let safe_mode = mode & 0o777;
+                        if safe_mode != 0 {
+                            let _ =
+                                fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
+                        }
+                    }
+                }
+
+                let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
+                let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+                files_extracted.fetch_add(1, Ordering::Relaxed);
+
+                if let Some(tx) = progress
+                    && (done_f.is_multiple_of(64) || done_f == total_files)
+                {
+                    let _ = tx.try_send(ProgressUpdate {
+                        completed_files: done_f,
+                        total_files,
+                        processed_bytes: done_b,
+                        total_bytes,
+                        current_entry: entry.path.clone(),
+                    });
+                }
+                Ok(())
             };
 
-            let data = self.decode_single_entry(entry.id as usize, options.password.as_deref())?;
-            let mut f = File::create(target)?;
-            f.write_all(&data)?;
-
-            #[cfg(unix)]
-            if options.preserve_permissions {
-                if let Some(mode) = entry.permissions {
-                    use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = mode & 0o777;
-                    if safe_mode != 0 {
-                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
-                    }
-                }
-            }
-
-            let len = data.len() as u64;
-            let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
-            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
-            files_extracted.fetch_add(1, Ordering::Relaxed);
-
-            if let Some(tx) = progress
-                && (done_f.is_multiple_of(64) || done_f == total_files)
-            {
-                let _ = tx.try_send(ProgressUpdate {
-                    completed_files: done_f,
-                    total_files,
-                    processed_bytes: done_b,
-                    total_bytes,
-                    current_entry: entry.path.clone(),
-                });
-            }
-            Ok(())
-        };
-
         let (res_non_solid, res_solid) = rayon::join(
-            || -> Result<()> { non_solid.par_iter().try_for_each(|(e, t)| write_entry(e, t)) },
             || -> Result<()> {
-                solid_chains.par_iter().try_for_each(|chain| -> Result<()> {
-                    for &(e, t) in chain {
-                        write_entry(e, t)?;
-                    }
-                    Ok(())
-                })
+                non_solid.par_iter().try_for_each_init(
+                    || Vec::<u8>::with_capacity(1024 * 1024),
+                    |scratch, (e, t)| write_entry(e, t, scratch),
+                )
+            },
+            || -> Result<()> {
+                solid_chains.par_iter().try_for_each_init(
+                    || Vec::<u8>::with_capacity(1024 * 1024),
+                    |scratch, chain| -> Result<()> {
+                        for &(e, t) in chain {
+                            write_entry(e, t, scratch)?;
+                        }
+                        Ok(())
+                    },
+                )
             },
         );
         res_non_solid?;
@@ -542,10 +619,25 @@ impl ArchiveContainer for Rar5Container {
 
 /// Clean-room RAR5 Huffman + LZSS block decoder written strictly from the published RAR5 specification.
 fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_rar5_lzss_into(input, expected_size, dict_size, &mut out)?;
+    Ok(out)
+}
+
+fn decode_rar5_lzss_into(
+    input: &[u8],
+    expected_size: usize,
+    dict_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
     if expected_size == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(expected_size.min(64 * 1024 * 1024));
+    let reserve_cap = expected_size.min(64 * 1024 * 1024);
+    if out.capacity() < reserve_cap {
+        out.reserve(reserve_cap - out.capacity());
+    }
     let mut br = BitReader::new(input);
     let mut dist_hist = [0usize; 4];
     let mut last_len = 0usize;
@@ -616,15 +708,31 @@ fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Res
                 });
             } else if sym == 257 {
                 // Repeat previous match distance & length
-                copy_match(&mut out, dist_hist[0], last_len, dict_size)?;
+                copy_match(out, dist_hist[0], last_len, dict_size)?;
             } else if sym < 262 {
                 let d_idx = sym - 258;
                 let dist = dist_hist[d_idx];
-                dist_hist.copy_within(0..d_idx, 1);
-                dist_hist[0] = dist;
+                match d_idx {
+                    0 => {}
+                    1 => {
+                        dist_hist[1] = dist_hist[0];
+                        dist_hist[0] = dist;
+                    }
+                    2 => {
+                        dist_hist[2] = dist_hist[1];
+                        dist_hist[1] = dist_hist[0];
+                        dist_hist[0] = dist;
+                    }
+                    _ => {
+                        dist_hist[3] = dist_hist[2];
+                        dist_hist[2] = dist_hist[1];
+                        dist_hist[1] = dist_hist[0];
+                        dist_hist[0] = dist;
+                    }
+                }
                 let len = decode_rar5_length(&tables.len, &mut br)?;
                 last_len = len;
-                copy_match(&mut out, dist, len, dict_size)?;
+                copy_match(out, dist, len, dict_size)?;
             } else {
                 let mut len = slot_to_length(sym - 262, &mut br)?;
                 let dist_slot = tables.dist.decode(&mut br)? as usize;
@@ -651,10 +759,12 @@ fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Res
                         }
                     }
                 }
-                dist_hist.copy_within(0..3, 1);
+                dist_hist[3] = dist_hist[2];
+                dist_hist[2] = dist_hist[1];
+                dist_hist[1] = dist_hist[0];
                 dist_hist[0] = dist;
                 last_len = len;
-                copy_match(&mut out, dist, len, dict_size)?;
+                copy_match(out, dist, len, dict_size)?;
             }
         }
 
@@ -677,7 +787,7 @@ fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Res
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 struct Rar5Tables {

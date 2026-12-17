@@ -54,51 +54,54 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn ensure(&mut self, n: u8) {
+        if self.bit_count < n {
+            self.refill();
+        }
+    }
+
+    #[inline(always)]
     pub fn peek_bits(&mut self, n: u8) -> u32 {
         if n == 0 {
             return 0;
         }
-        self.refill();
         if self.bit_count < n {
-            let missing = n - self.bit_count;
-            return ((self.bit_buf << missing) & ((1u64 << n) - 1)) as u32;
+            self.refill();
+            if self.bit_count < n {
+                let missing = n - self.bit_count;
+                return ((self.bit_buf << missing) & ((1u64 << n) - 1)) as u32;
+            }
         }
         ((self.bit_buf >> (self.bit_count - n)) & ((1u64 << n) - 1)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn skip_bits(&mut self, n: u8) {
-        if n == 0 {
-            return;
-        }
         if self.bit_count >= n {
             self.bit_count -= n;
-            if self.bit_count == 0 {
-                self.bit_buf = 0;
-            } else {
-                self.bit_buf &= (1u64 << self.bit_count) - 1;
-            }
         } else {
             self.bit_count = 0;
             self.bit_buf = 0;
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_bits(&mut self, n: u8) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
-        self.refill();
         if self.bit_count < n {
-            return Err(ZiprError::Codec {
-                codec: "RAR-Bitstream".into(),
-                message: "unexpected end of compressed bitstream".into(),
-            });
+            self.refill();
+            if self.bit_count < n {
+                return Err(ZiprError::Codec {
+                    codec: "RAR-Bitstream".into(),
+                    message: "unexpected end of compressed bitstream".into(),
+                });
+            }
         }
-        let val = self.peek_bits(n);
-        self.skip_bits(n);
+        let val = ((self.bit_buf >> (self.bit_count - n)) & ((1u64 << n) - 1)) as u32;
+        self.bit_count -= n;
         Ok(val)
     }
 
@@ -119,6 +122,7 @@ impl<'a> BitReader<'a> {
 
 const QUICK_BITS: u8 = 11;
 const QUICK_SIZE: usize = 1 << QUICK_BITS;
+const QUICK_MASK: u64 = (QUICK_SIZE as u64) - 1;
 
 /// Canonical prefix Huffman table supporting up to 15-bit code lengths.
 #[derive(Clone)]
@@ -128,8 +132,8 @@ pub struct HuffTable {
     max_code: [i64; 16],
     val_ptr: [usize; 16],
     symbols: Vec<u16>,
-    quick_sym: [u16; QUICK_SIZE],
-    quick_len: [u8; QUICK_SIZE],
+    /// Packed `(code_len << 16) | symbol`; 0 means > QUICK_BITS slow path.
+    quick: [u32; QUICK_SIZE],
 }
 
 impl HuffTable {
@@ -187,17 +191,14 @@ impl HuffTable {
             }
         }
 
-        let mut quick_sym = [0u16; QUICK_SIZE];
-        let mut quick_len = [0u8; QUICK_SIZE];
+        let mut quick = [0u32; QUICK_SIZE];
         for (sym, &(scode, len)) in sym_codes.iter().enumerate() {
             if len > 0 && len <= QUICK_BITS {
                 let shift = QUICK_BITS - len;
                 let base = (scode as usize) << shift;
                 let fill = 1usize << shift;
-                for i in 0..fill {
-                    quick_sym[base + i] = sym as u16;
-                    quick_len[base + i] = len;
-                }
+                let packed = ((len as u32) << 16) | (sym as u32);
+                quick[base..base + fill].fill(packed);
             }
         }
 
@@ -207,8 +208,7 @@ impl HuffTable {
             max_code,
             val_ptr,
             symbols,
-            quick_sym,
-            quick_len,
+            quick,
         })
     }
 
@@ -220,11 +220,37 @@ impl HuffTable {
                 message: "empty Huffman table".into(),
             });
         }
-        let peek = br.peek_bits(QUICK_BITS) as usize;
-        let qlen = self.quick_len[peek];
-        if qlen != 0 {
-            br.skip_bits(qlen);
-            return Ok(self.quick_sym[peek]);
+        br.ensure(15);
+        if br.bit_count >= QUICK_BITS {
+            let peek = ((br.bit_buf >> (br.bit_count - QUICK_BITS)) & QUICK_MASK) as usize;
+            let q = self.quick[peek];
+            if q != 0 {
+                br.bit_count -= (q >> 16) as u8;
+                return Ok(q as u16);
+            }
+            // Slow path (12..=15 bit codes) directly from buffered register when bits suffice
+            if br.bit_count >= self.max_len {
+                let mut code = ((br.bit_buf >> (br.bit_count - QUICK_BITS)) & QUICK_MASK) as i64;
+                for len in (QUICK_BITS as usize + 1)..=self.max_len as usize {
+                    let bit = ((br.bit_buf >> (br.bit_count - len as u8)) & 1) as i64;
+                    code = (code << 1) | bit;
+                    if code <= self.max_code[len] {
+                        br.bit_count -= len as u8;
+                        let idx = self.val_ptr[len] + (code - self.min_code[len] as i64) as usize;
+                        return self.symbols.get(idx).copied().ok_or_else(|| ZiprError::Codec {
+                            codec: "RAR-Huffman".into(),
+                            message: "symbol index out of range".into(),
+                        });
+                    }
+                }
+            }
+        } else {
+            let peek = br.peek_bits(QUICK_BITS) as usize;
+            let q = self.quick[peek];
+            if q != 0 {
+                br.skip_bits((q >> 16) as u8);
+                return Ok(q as u16);
+            }
         }
 
         let mut code = 0i64;

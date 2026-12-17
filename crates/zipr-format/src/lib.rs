@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -11,7 +11,8 @@ use lru::LruCache;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zipr_codecs::{
-    blake3_hash, compress_bytes, decompress_bytes, decrypt_xchacha20, derive_key_argon2id,
+    ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_zstd_into,
+    decompress_bytes, decompress_zstd_into, decrypt_xchacha20, derive_key_argon2id,
     encrypt_xchacha20,
 };
 use zipr_core::{
@@ -368,40 +369,57 @@ pub fn encode_zipr_bytes_with_stats(
         file_chunk_refs[file_idx] = refs;
     }
 
-    // Compress & optionally encrypt all unique chunks in parallel using Rayon.
+    // Compress & optionally encrypt all unique chunks in parallel using Rayon with thread-local ZSTD_CCtx reuse.
     let packed_chunks: Vec<(ZiprChunkDesc, Vec<u8>)> = unique_slices
         .par_iter()
         .enumerate()
-        .map(|(idx, (slice, hash))| -> Result<(ZiprChunkDesc, Vec<u8>)> {
-            let compressed = compress_bytes(opts.codec, slice, opts.level)?;
-            let (chosen_codec, payload) = if compressed.len() < slice.len() {
-                (opts.codec, compressed)
-            } else {
-                (CodecId::Store, slice.to_vec())
-            };
+        .map_init(
+            || {
+                (
+                    ZstdBulkCompressor::new(opts.level),
+                    Vec::<u8>::with_capacity(opts.chunk_size.min(256 * 1024)),
+                )
+            },
+            |(zstd_comp, comp_scratch), (idx, (slice, hash))| -> Result<(ZiprChunkDesc, Vec<u8>)> {
+                let (chosen_codec, payload) = if opts.codec == CodecId::Zstd {
+                    compress_zstd_into(zstd_comp, slice, comp_scratch)?;
+                    if comp_scratch.len() < slice.len() {
+                        (CodecId::Zstd, comp_scratch.clone())
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
+                } else {
+                    let compressed = compress_bytes(opts.codec, slice, opts.level)?;
+                    if compressed.len() < slice.len() {
+                        (opts.codec, compressed)
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
+                };
 
-            let mut nonce = [0u8; 24];
-            let (final_bytes, encrypted) = if let Some(key) = &key_opt {
-                nonce[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
-                nonce[8..24].copy_from_slice(&hash[..16]);
-                (encrypt_xchacha20(key, &nonce, &payload)?, true)
-            } else {
-                (payload, false)
-            };
+                let mut nonce = [0u8; 24];
+                let (final_bytes, encrypted) = if let Some(key) = &key_opt {
+                    nonce[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                    nonce[8..24].copy_from_slice(&hash[..16]);
+                    (encrypt_xchacha20(key, &nonce, &payload)?, true)
+                } else {
+                    (payload, false)
+                };
 
-            Ok((
-                ZiprChunkDesc {
-                    blake3: *hash,
-                    offset: 0,
-                    packed_len: final_bytes.len() as u32,
-                    raw_len: slice.len() as u32,
-                    codec: chosen_codec,
-                    encrypted,
-                    nonce,
-                },
-                final_bytes,
-            ))
-        })
+                Ok((
+                    ZiprChunkDesc {
+                        blake3: *hash,
+                        offset: 0,
+                        packed_len: final_bytes.len() as u32,
+                        raw_len: slice.len() as u32,
+                        codec: chosen_codec,
+                        encrypted,
+                        nonce,
+                    },
+                    final_bytes,
+                ))
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
 
     let unique_chunks_count = packed_chunks.len();
@@ -595,11 +613,12 @@ impl ZiprContainer {
         Ok(Some(key))
     }
 
-    fn decode_chunk_uncached(
+    fn decode_chunk_with(
         &self,
         chunk_idx: u32,
         key: Option<&[u8; 32]>,
         verify: bool,
+        zstd_dec: &mut ZstdBulkDecompressor,
     ) -> Result<Vec<u8>> {
         let desc = self
             .dir
@@ -618,7 +637,17 @@ impl ZiprContainer {
         let decoded = if desc.encrypted {
             let k = key.ok_or(ZiprError::PasswordRequired)?;
             let decrypted = decrypt_xchacha20(k, &desc.nonce, raw_slice)?;
-            decompress_bytes(desc.codec, &decrypted, Some(desc.raw_len as usize))?
+            if desc.codec == CodecId::Zstd {
+                let mut out = Vec::new();
+                decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), &mut out)?;
+                out
+            } else {
+                decompress_bytes(desc.codec, &decrypted, Some(desc.raw_len as usize))?
+            }
+        } else if desc.codec == CodecId::Zstd {
+            let mut out = Vec::new();
+            decompress_zstd_into(zstd_dec, raw_slice, Some(desc.raw_len as usize), &mut out)?;
+            out
         } else {
             decompress_bytes(desc.codec, raw_slice, Some(desc.raw_len as usize))?
         };
@@ -631,6 +660,16 @@ impl ZiprContainer {
             });
         }
         Ok(decoded)
+    }
+
+    fn decode_chunk_uncached(
+        &self,
+        chunk_idx: u32,
+        key: Option<&[u8; 32]>,
+        verify: bool,
+    ) -> Result<Vec<u8>> {
+        let mut zstd_dec = ZstdBulkDecompressor::new();
+        self.decode_chunk_with(chunk_idx, key, verify, &mut zstd_dec)
     }
 
     fn decode_chunk(&self, chunk_idx: u32, key: Option<&[u8; 32]>) -> Result<Arc<Vec<u8>>> {
@@ -716,22 +755,29 @@ impl ArchiveContainer for ZiprContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
-        // Check encryption key requirement once upfront.
-        let mut needed_set: HashSet<u32> = HashSet::with_capacity(file_targets.len());
+        // Check encryption key requirement and mark unique needed chunks in O(1) without hashing.
+        let mut needed_flags = vec![false; self.dir.chunks.len()];
+        let mut needed_indices = Vec::with_capacity(self.dir.chunks.len());
         let mut needs_key = false;
         for (entry, _) in &file_targets {
             if let Some(meta) = self.dir.entries.get(entry.id as usize) {
                 for &cidx in &meta.chunk_indices {
-                    needed_set.insert(cidx);
-                    if self
-                        .dir
-                        .chunks
-                        .get(cidx as usize)
-                        .is_some_and(|c| c.encrypted)
+                    if let Some(flag) = needed_flags.get_mut(cidx as usize)
+                        && !*flag
                     {
-                        needs_key = true;
+                        *flag = true;
+                        needed_indices.push(cidx);
+                        if self
+                            .dir
+                            .chunks
+                            .get(cidx as usize)
+                            .is_some_and(|c| c.encrypted)
+                        {
+                            needs_key = true;
+                        }
                     }
                 }
             }
@@ -747,16 +793,19 @@ impl ArchiveContainer for ZiprContainer {
             None
         };
 
-        // Decode every unique chunk ONCE in parallel across all cores.
-        let needed_indices: Vec<u32> = needed_set.into_iter().collect();
+        // Decode every unique chunk ONCE in parallel across all cores with per-worker ZSTD_DCtx reuse.
         let decoded_pairs: Vec<(u32, Vec<u8>)> = needed_indices
             .par_iter()
-            .map(|&cidx| {
+            .map_init(ZstdBulkDecompressor::new, |zstd_dec, &cidx| {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     return Err(ZiprError::Cancelled);
                 }
-                let data =
-                    self.decode_chunk_uncached(cidx, key.as_ref(), options.verify_checksums)?;
+                let data = self.decode_chunk_with(
+                    cidx,
+                    key.as_ref(),
+                    options.verify_checksums,
+                    zstd_dec,
+                )?;
                 Ok((cidx, data))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -897,5 +946,79 @@ mod tests {
             .read_entry_bytes(1, Some("zipR-secret!"), None)
             .unwrap();
         assert_eq!(dec, shared);
+    }
+
+    #[test]
+    fn zipr_edge_cases_empty_multichunk_unicode_conflict_and_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let multi_chunk: Vec<u8> = (0..(2 * 1024 * 1024 + 777))
+            .map(|i| ((i * 31) ^ (i >> 5)) as u8)
+            .collect();
+        let inputs = vec![
+            ZiprInputFile {
+                vfs_path: "empty.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: Vec::new(),
+            },
+            ZiprInputFile {
+                vfs_path: "empty_dir".into(),
+                is_dir: true,
+                modified_unix: None,
+                permissions: Some(0o755),
+                data: Vec::new(),
+            },
+            ZiprInputFile {
+                vfs_path: "日本語/café_🚀.txt".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: b"unicode-payload".to_vec(),
+            },
+            ZiprInputFile {
+                vfs_path: "big/span.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: multi_chunk.clone(),
+            },
+        ];
+
+        let encoded = encode_zipr_bytes(&inputs, &ZiprPackOptions::default()).unwrap();
+        let c = ZiprContainer::open(ArchiveSource::from_bytes("edge.zipr", encoded.clone())).unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), b"");
+        assert_eq!(c.read_entry_bytes(2, None, None).unwrap(), b"unicode-payload");
+        assert_eq!(c.read_entry_bytes(3, None, None).unwrap(), multi_chunk);
+
+        let out = tmp.path().join("out");
+        let sum = c.extract_to(&ExtractOptions::new(&out), None).unwrap();
+        assert_eq!(sum.files_extracted, 3);
+        assert!(out.join("empty_dir").is_dir());
+        assert_eq!(fs::read(out.join("empty.bin")).unwrap(), b"");
+        assert_eq!(fs::read(out.join("日本語/café_🚀.txt")).unwrap(), b"unicode-payload");
+        assert_eq!(fs::read(out.join("big/span.bin")).unwrap(), multi_chunk);
+
+        // Verify ConflictPolicy::Skip preserves sentinel and ConflictPolicy::Rename keeps both
+        fs::write(out.join("日本語/café_🚀.txt"), b"keep-existing").unwrap();
+        let mut skip_opts = ExtractOptions::new(&out);
+        skip_opts.conflict = ConflictPolicy::Skip;
+        let skip_sum = c.extract_to(&skip_opts, None).unwrap();
+        assert_eq!(skip_sum.skipped, 3);
+        assert_eq!(
+            fs::read(out.join("日本語/café_🚀.txt")).unwrap(),
+            b"keep-existing"
+        );
+
+        let mut ren_opts = ExtractOptions::new(&out);
+        ren_opts.conflict = ConflictPolicy::Rename;
+        c.extract_to(&ren_opts, None).unwrap();
+        assert!(out.join("日本語/café_🚀 (1).txt").exists());
+
+        // Single-bit flip in chunk payload must be caught by BLAKE3 verification
+        let mut corrupt = encoded;
+        corrupt[HEADER_SIZE + 12] ^= 0x5A;
+        let c_bad = ZiprContainer::open(ArchiveSource::from_bytes("bad.zipr", corrupt)).unwrap();
+        assert!(c_bad.extract_to(&ExtractOptions::new(tmp.path().join("bad")), None).is_err());
     }
 }

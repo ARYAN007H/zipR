@@ -59,4 +59,34 @@ mod tests {
         assert!(cache.get(1, 0).is_none());
         assert!(cache.get(1, 1).is_some());
     }
+
+    #[test]
+    fn normalize_vfs_path_and_traversal_edge_cases() {
+        assert_eq!(normalize_vfs_path("./a\\b//c/./file.txt"), "a/b/c/file.txt");
+        assert_eq!(normalize_vfs_path("/leading/slash/dir/"), "leading/slash/dir");
+        assert_eq!(normalize_vfs_path("."), "");
+        assert_eq!(normalize_vfs_path("clean/sub/item.rs"), "clean/sub/item.rs");
+
+        let root = Path::new("/tmp/zipr_dest");
+        assert!(sanitize_extract_path(root, "a\\..\\..\\evil").is_err());
+        assert!(sanitize_extract_path(root, "dir/sub\0file").is_err());
+        assert!(sanitize_extract_path(root, "././").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = vec![
+            VfsEntry::from_raw_path(0, "keep/alpha.txt", false),
+            VfsEntry::from_raw_path(1, "skip/beta.txt", false),
+            VfsEntry::from_raw_path(2, "keep/dir", true),
+        ];
+        let mut opts = ExtractOptions::new(tmp.path());
+        opts.selected_ids = Some(vec![0, 2]);
+        let (targets, _dirs) = prepare_extract_targets(&entries, &opts).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0.id, 0);
+        assert!(tmp.path().join("keep/dir").is_dir());
+        assert!(!tmp.path().join("skip").exists());
+
+        let traversal_entry = [VfsEntry::from_raw_path(0, "ok/../escape.txt", false)];
+        assert!(prepare_extract_targets(&traversal_entry, &ExtractOptions::new(tmp.path())).is_err());
+    }
 }

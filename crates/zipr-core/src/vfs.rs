@@ -82,6 +82,14 @@ impl ArchiveSource {
             Self::Mapped { name, .. } | Self::Memory { name, .. } => name,
         }
     }
+
+    #[inline]
+    pub fn advise_sequential(&self) {
+        #[cfg(unix)]
+        if let Self::Mapped { mmap, .. } = self {
+            let _ = mmap.advise(memmap2::Advice::Sequential);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +152,18 @@ impl VfsEntry {
 }
 
 pub fn normalize_vfs_path(raw: &str) -> String {
+    if !raw.is_empty()
+        && !raw.starts_with('/')
+        && !raw.ends_with('/')
+        && !raw.starts_with("./")
+        && !raw.contains('\\')
+        && !raw.contains("//")
+        && !raw.contains("/./")
+        && raw != "."
+        && !raw.ends_with("/.")
+    {
+        return raw.to_string();
+    }
     let replaced = raw.replace('\\', "/");
     let trimmed = replaced.trim_matches('/');
     let mut parts = Vec::new();
@@ -269,6 +289,11 @@ pub trait ArchiveContainer: Send + Sync {
 
     fn read_entry_arc(&self, entry_id: u64, password: Option<&str>) -> Result<Arc<Vec<u8>>> {
         Ok(Arc::new(self.read_entry_bytes(entry_id, password, None)?))
+    }
+
+    /// Optional zero-copy borrow of an unencrypted Store entry payload backed by mmap/memory.
+    fn try_borrow_store_slice(&self, _entry_id: u64) -> Option<&[u8]> {
+        None
     }
 
     /// High-throughput parallel extraction: deduplicates and pre-creates parent directories
@@ -490,6 +515,16 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     Ok(dest_dir.join(clean))
 }
 
+#[inline]
+fn is_clean_rel_vfs(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains("..")
+        && !path.contains(':')
+        && !path.contains('\0')
+}
+
 pub fn prepare_extract_targets<'a>(
     entries: &'a [VfsEntry],
     options: &ExtractOptions,
@@ -501,7 +536,8 @@ pub fn prepare_extract_targets<'a>(
         .as_ref()
         .map(|ids| ids.iter().copied().collect());
 
-    let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut clean_dirs: HashSet<&'a str> = HashSet::new();
+    let mut fallback_dirs: HashSet<PathBuf> = HashSet::new();
     let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -513,36 +549,87 @@ pub fn prepare_extract_targets<'a>(
         if entry.path.is_empty() {
             continue;
         }
-        let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
-        if entry.is_dir {
-            unique_dirs.insert(target);
-        } else {
-            if let Some(parent) = target.parent() {
-                unique_dirs.insert(parent.to_path_buf());
+
+        if is_clean_rel_vfs(&entry.path) {
+            if entry.is_dir {
+                let mut cur = entry.path.trim_end_matches('/');
+                while !cur.is_empty() && clean_dirs.insert(cur) {
+                    match cur.rfind('/') {
+                        Some(pos) => cur = &cur[..pos],
+                        None => break,
+                    }
+                }
+            } else {
+                if let Some(pos) = entry.path.rfind('/') {
+                    let mut cur = &entry.path[..pos];
+                    while !cur.is_empty() && clean_dirs.insert(cur) {
+                        match cur.rfind('/') {
+                            Some(p2) => cur = &cur[..p2],
+                            None => break,
+                        }
+                    }
+                }
+                file_targets.push((entry, options.dest_dir.join(&entry.path)));
             }
-            file_targets.push((entry, target));
+        } else {
+            let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
+            if entry.is_dir {
+                fallback_dirs.insert(target);
+            } else {
+                if let Some(parent) = target.parent() {
+                    fallback_dirs.insert(parent.to_path_buf());
+                }
+                file_targets.push((entry, target));
+            }
         }
     }
 
-    let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
-    dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-    let mut created_set: HashSet<PathBuf> = HashSet::new();
     let mut dirs_created = 0u64;
-    for d in dirs_vec {
-        if options.cancel_flag.load(Ordering::Relaxed) {
-            return Err(ZiprError::Cancelled);
-        }
-        if !created_set.contains(&d) {
-            fs::create_dir_all(&d)?;
-            let mut cur = d.as_path();
-            while cur != options.dest_dir {
-                created_set.insert(cur.to_path_buf());
-                match cur.parent() {
-                    Some(p) => cur = p,
-                    None => break,
-                }
+    if !clean_dirs.is_empty() {
+        let mut sorted: Vec<&'a str> = clean_dirs.into_iter().collect();
+        // Lexicographical order guarantees every parent precedes all of its descendants.
+        sorted.sort_unstable();
+        let mut dir_buf = options.dest_dir.clone();
+        let base_comps = dir_buf.as_os_str().len();
+        let _ = base_comps;
+        for rel in sorted {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
             }
-            dirs_created += 1;
+            dir_buf.clone_from(&options.dest_dir);
+            dir_buf.push(rel);
+            match fs::create_dir(&dir_buf) {
+                Ok(()) => dirs_created += 1,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&dir_buf)?;
+                    dirs_created += 1;
+                }
+                Err(e) => return Err(ZiprError::Io(e)),
+            }
+        }
+    }
+
+    if !fallback_dirs.is_empty() {
+        let mut dirs_vec: Vec<PathBuf> = fallback_dirs.into_iter().collect();
+        dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        let mut created_set: HashSet<PathBuf> = HashSet::new();
+        for d in dirs_vec {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            if !created_set.contains(&d) {
+                fs::create_dir_all(&d)?;
+                let mut cur = d.as_path();
+                while cur != options.dest_dir {
+                    created_set.insert(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                dirs_created += 1;
+            }
         }
     }
 

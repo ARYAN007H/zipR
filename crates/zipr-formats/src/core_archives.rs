@@ -275,6 +275,19 @@ impl ArchiveContainer for ZipContainer {
         &self.entries
     }
 
+    fn try_borrow_store_slice(&self, entry_id: u64) -> Option<&[u8]> {
+        let idx = entry_id as usize;
+        let meta = self.metas.get(idx)?;
+        if meta.encrypted || !matches!(meta.method, FastZipMethod::Store) || self.entries[idx].is_dir
+        {
+            return None;
+        }
+        let bytes = self.source.as_bytes();
+        let data_start = meta.data_start(bytes).ok()?;
+        let end = data_start.checked_add(meta.compressed_size)?;
+        bytes.get(data_start..end)
+    }
+
     #[inline]
     fn read_entry_bytes(
         &self,
@@ -348,6 +361,7 @@ impl ArchiveContainer for ZipContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
@@ -720,6 +734,7 @@ impl ArchiveContainer for SevenZContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
@@ -864,6 +879,109 @@ struct TarSpan {
     size: usize,
 }
 
+#[inline]
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        return None; // base-256 GNU extension falls back to `tar` crate
+    }
+    let mut val = 0u64;
+    let mut any = false;
+    for b in field {
+        if *b == b' ' && !any {
+            continue;
+        }
+        if *b == 0 || *b == b' ' {
+            break;
+        }
+        if !b.is_ascii_digit() || *b >= b'8' {
+            return None;
+        }
+        val = val.checked_mul(8)?.checked_add((*b - b'0') as u64)?;
+        any = true;
+    }
+    Some(val)
+}
+
+#[inline]
+fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
+    if bytes.len() < 1024 || !bytes.len().is_multiple_of(512) {
+        return None;
+    }
+    let mut entries = Vec::with_capacity((bytes.len() / 8192).max(64));
+    let mut spans = Vec::with_capacity(entries.capacity());
+    let mut pos = 0usize;
+
+    while pos + 512 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        // Validate standard ustar/gnu header checksum treating [148..156] as spaces
+        let expected_chk = parse_tar_octal(&hdr[148..156])?;
+        let mut sum: u32 = 8 * (b' ' as u32);
+        for &b in &hdr[0..148] {
+            sum += b as u32;
+        }
+        for &b in &hdr[156..512] {
+            sum += b as u32;
+        }
+        if sum as u64 != expected_chk {
+            return None;
+        }
+
+        let typeflag = hdr[156];
+        // Fast path handles standard regular files ('0' or '\0') and directories ('5');
+        // symlinks, PAX ('x'/'g'), GNU long names ('L'/'K'), etc. fall back to `tar::Archive`.
+        if !matches!(typeflag, b'0' | 0 | b'5') {
+            return None;
+        }
+        // Bail cleanly if prefix[345..500] contains a prefix we should join or fallback
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name_str = std::str::from_utf8(&hdr[0..name_end]).ok()?;
+        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let full_path = if prefix_end > 0 && &hdr[257..263] == b"ustar\0" {
+            let prefix_str = std::str::from_utf8(&hdr[345..345 + prefix_end]).ok()?;
+            format!("{prefix_str}/{name_str}")
+        } else {
+            name_str.to_string()
+        };
+
+        let is_dir = typeflag == b'5' || full_path.ends_with('/');
+        let size = if is_dir {
+            0
+        } else {
+            parse_tar_octal(&hdr[124..136])?
+        };
+        let mode = parse_tar_octal(&hdr[100..108]).map(|m| m as u32);
+        let mtime = parse_tar_octal(&hdr[136..148]).map(|m| m as i64);
+
+        let data_offset = pos + 512;
+        let aligned = ((size as usize) + 511) & !511;
+        let next_pos = data_offset.checked_add(aligned)?;
+        if next_pos > bytes.len() {
+            return None;
+        }
+
+        let mut vfs = VfsEntry::from_raw_path(entries.len() as u64, &full_path, is_dir);
+        vfs.size = size;
+        vfs.packed_size = size;
+        vfs.codec = CodecId::Store;
+        vfs.modified_unix = mtime;
+        vfs.permissions = mode;
+        vfs.data_offset = data_offset as u64;
+        vfs.data_len = size;
+
+        entries.push(vfs);
+        spans.push(TarSpan {
+            offset: data_offset,
+            size: size as usize,
+        });
+        pos = next_pos;
+    }
+
+    Some((entries, spans))
+}
+
 /// POSIX/GNU TAR container with O(1) slice extraction.
 pub struct TarContainer {
     source: ArchiveSource,
@@ -874,6 +992,14 @@ pub struct TarContainer {
 impl TarContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
         let bytes = source.as_bytes();
+        if let Some((entries, spans)) = try_fast_open_tar(bytes) {
+            return Ok(Self {
+                source,
+                entries,
+                spans,
+            });
+        }
+
         let mut tar = TarArchive::new(Cursor::new(bytes));
         let mut entries = Vec::new();
         let mut spans = Vec::new();
@@ -932,6 +1058,17 @@ impl ArchiveContainer for TarContainer {
         &self.entries
     }
 
+    fn try_borrow_store_slice(&self, entry_id: u64) -> Option<&[u8]> {
+        let idx = entry_id as usize;
+        if self.entries.get(idx)?.is_dir {
+            return None;
+        }
+        let span = self.spans.get(idx)?;
+        let bytes = self.source.as_bytes();
+        let end = span.offset.checked_add(span.size)?.min(bytes.len());
+        bytes.get(span.offset..end)
+    }
+
     fn read_entry_bytes(
         &self,
         entry_id: u64,
@@ -963,6 +1100,7 @@ impl ArchiveContainer for TarContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
+        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;

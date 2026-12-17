@@ -63,20 +63,28 @@ pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Res
     Ok(out)
 }
 
-/// Fast raw Deflate compression backed by `zlib-rs` for parallel ZIP packing.
+/// Reusable raw Deflate compression using a caller-owned `flate2::Compress` context.
 #[inline]
-pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
+pub fn compress_raw_deflate_into(
+    input: &[u8],
+    comp: &mut Compress,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
     if input.is_empty() {
-        // Valid empty raw Deflate block (BFINAL=1, BTYPE=00 stored empty block: 0x03, 0x00)
-        return Ok(vec![0x03, 0x00]);
+        out.extend_from_slice(&[0x03, 0x00]);
+        return Ok(());
     }
-    let mut comp = Compress::new(FlateLevel::new(level.clamp(1, 9)), false);
-    let mut out = Vec::with_capacity(input.len() / 2 + 64);
+    comp.reset();
+    let est = input.len() / 2 + 64;
+    if out.capacity() < est {
+        out.reserve(est - out.capacity());
+    }
     let mut in_off = 0usize;
     loop {
         let prev_in = comp.total_in();
         let status = comp
-            .compress_vec(&input[in_off..], &mut out, FlushCompress::Finish)
+            .compress_vec(&input[in_off..], out, FlushCompress::Finish)
             .map_err(|e| ZiprError::Codec {
                 codec: "Deflate(zlib-rs)".into(),
                 message: e.to_string(),
@@ -90,7 +98,155 @@ pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
             out.reserve((input.len() - in_off).max(1024));
         }
     }
+    Ok(())
+}
+
+/// Fast raw Deflate compression backed by `zlib-rs` for parallel ZIP packing.
+#[inline]
+pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
+    if input.is_empty() {
+        // Valid empty raw Deflate block (BFINAL=1, BTYPE=00 stored empty block: 0x03, 0x00)
+        return Ok(vec![0x03, 0x00]);
+    }
+    let mut comp = Compress::new(FlateLevel::new(level.clamp(1, 9)), false);
+    let mut out = Vec::with_capacity(input.len() / 2 + 64);
+    compress_raw_deflate_into(input, &mut comp, &mut out)?;
     Ok(out)
+}
+
+/// Reusable Zstd compressor context wrapper so multi-core chunk encoding avoids
+/// allocating a new `ZSTD_CCtx` per chunk.
+pub struct ZstdBulkCompressor {
+    inner: Option<zstd::bulk::Compressor<'static>>,
+    level: u32,
+}
+
+impl ZstdBulkCompressor {
+    pub fn new(level: u32) -> Self {
+        let lvl = (level as i32).clamp(1, 22);
+        Self {
+            inner: zstd::bulk::Compressor::new(lvl).ok(),
+            level,
+        }
+    }
+}
+
+/// Reusable Zstd decompressor context wrapper so parallel extraction avoids
+/// allocating a new `ZSTD_DCtx` per chunk.
+pub struct ZstdBulkDecompressor {
+    inner: Option<zstd::bulk::Decompressor<'static>>,
+}
+
+impl Default for ZstdBulkDecompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZstdBulkDecompressor {
+    pub fn new() -> Self {
+        Self {
+            inner: zstd::bulk::Decompressor::new().ok(),
+        }
+    }
+}
+
+/// Reusable Zstd compression backed by caller-owned `ZstdBulkCompressor`.
+#[inline]
+pub fn compress_zstd_into(
+    comp: &mut ZstdBulkCompressor,
+    input: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let bound = input.len().saturating_add(input.len() >> 7).saturating_add(512);
+    out.resize(bound, 0);
+    if let Some(c) = comp.inner.as_mut()
+        && let Ok(written) = c.compress_to_buffer(input, out.as_mut_slice())
+    {
+        out.truncate(written);
+        return Ok(());
+    }
+    let lvl = (comp.level as i32).clamp(1, 22);
+    *out = zstd::stream::encode_all(input, lvl).map_err(|e| ZiprError::Codec {
+        codec: "Zstd".into(),
+        message: e.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Reusable Zstd decompression backed by caller-owned `ZstdBulkDecompressor`.
+#[inline]
+pub fn decompress_zstd_into(
+    dec: &mut ZstdBulkDecompressor,
+    input: &[u8],
+    expected_size: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if let Some(cap) = expected_size {
+        if cap == 0 {
+            out.clear();
+            return Ok(());
+        }
+        out.resize(cap, 0);
+        if let Some(d) = dec.inner.as_mut()
+            && let Ok(written) = d.decompress_to_buffer(input, out.as_mut_slice())
+        {
+            out.truncate(written);
+            return Ok(());
+        }
+    }
+    *out = zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
+        codec: "Zstd".into(),
+        message: e.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Reusable Zstd compression backed by caller-owned `zstd::bulk::Compressor` (`ZSTD_CCtx`).
+#[inline]
+pub fn compress_zstd_with(
+    comp: &mut zstd::bulk::Compressor<'_>,
+    input: &[u8],
+    level: u32,
+) -> Result<Vec<u8>> {
+    let bound = input.len().saturating_add(input.len() >> 7).saturating_add(512);
+    let mut out = vec![0u8; bound];
+    match comp.compress_to_buffer(input, &mut out) {
+        Ok(written) => {
+            out.truncate(written);
+            Ok(out)
+        }
+        Err(_) => {
+            let lvl = (level as i32).clamp(1, 22);
+            zstd::stream::encode_all(input, lvl).map_err(|e| ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: e.to_string(),
+            })
+        }
+    }
+}
+
+/// Reusable Zstd decompression backed by caller-owned `zstd::bulk::Decompressor` (`ZSTD_DCtx`).
+#[inline]
+pub fn decompress_zstd_with(
+    dec: &mut zstd::bulk::Decompressor<'_>,
+    input: &[u8],
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>> {
+    if let Some(cap) = expected_size {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; cap];
+        if let Ok(written) = dec.decompress_to_buffer(input, &mut out) {
+            out.truncate(written);
+            return Ok(out);
+        }
+    }
+    zstd::stream::decode_all(input).map_err(|e| ZiprError::Codec {
+        codec: "Zstd".into(),
+        message: e.to_string(),
+    })
 }
 
 pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8>> {
