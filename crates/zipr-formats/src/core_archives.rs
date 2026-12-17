@@ -840,7 +840,9 @@ impl ArchiveContainer for SevenZContainer {
                 }
 
                 scratch = read_to_end_capped(reader, None)?;
-                if let Some(mut f) = open_or_replace_safe_file(&target)? {
+                if let Some(mut f) = open_or_replace_safe_file(&target)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                {
                     f.write_all(&scratch)?;
                 }
 

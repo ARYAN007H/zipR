@@ -120,8 +120,9 @@ mod tests {
         let mut sym = VfsEntry::from_raw_path(0, "evil_link", false);
         sym.is_symlink = true;
         sym.symlink_target = Some("/etc/passwd".into());
+        let sym_entries = [sym];
         let (targets, _) =
-            prepare_extract_targets(&[sym], &ExtractOptions::new(tmp.path())).unwrap();
+            prepare_extract_targets(&sym_entries, &ExtractOptions::new(tmp.path())).unwrap();
         assert!(targets.is_empty(), "symlinks must never be queued for creation");
     }
 
