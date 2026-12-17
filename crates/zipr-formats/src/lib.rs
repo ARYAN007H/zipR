@@ -1309,11 +1309,11 @@ mod tests {
             .unwrap();
         assert_eq!(sum.files_extracted, 2);
         assert_eq!(
-            fs::read(out_deep.join("mid.tar/inner/leaf/deep/hello.txt")).unwrap(),
+            fs::read(out_deep.join("mid.tar/mid/inner/leaf/deep/hello.txt")).unwrap(),
             b"multi-layer-verified"
         );
         assert_eq!(
-            fs::read(out_deep.join("mid.tar/inner/leaf/deep/empty.txt")).unwrap(),
+            fs::read(out_deep.join("mid.tar/mid/inner/leaf/deep/empty.txt")).unwrap(),
             b""
         );
 
