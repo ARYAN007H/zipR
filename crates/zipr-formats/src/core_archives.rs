@@ -1207,16 +1207,17 @@ impl ArchiveContainer for TarContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        #[cfg(not(target_os = "linux"))]
-        self.source.advise_sequential();
-        #[cfg(target_os = "linux")]
-        if self.source.source_file().is_none() {
-            self.source.advise_sequential();
-        }
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
         let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let avg_size = total_bytes / total_files.max(1);
+        #[cfg(not(target_os = "linux"))]
+        self.source.advise_sequential();
+        #[cfg(target_os = "linux")]
+        if self.source.source_file().is_none() || avg_size < 64 * 1024 {
+            self.source.advise_sequential();
+        }
         let bytes = self.source.as_bytes();
 
         let write_one = |entry: &VfsEntry,
@@ -1287,17 +1288,11 @@ impl ArchiveContainer for TarContainer {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
-        let avg_size = total_bytes / total_files.max(1);
-        let has_unique_paths = if file_targets.len() > 1 && total_bytes >= 4 * 1024 * 1024 {
-            let mut seen = HashSet::with_capacity(file_targets.len());
-            file_targets
-                .iter()
-                .all(|(e, _)| seen.insert(e.path.as_str()))
-        } else {
-            false
-        };
+        let use_parallel = file_targets.len() > 1
+            && total_bytes >= 8 * 1024 * 1024
+            && avg_size >= 256 * 1024;
 
-        if has_unique_paths && avg_size >= 256 * 1024 {
+        if use_parallel {
             file_targets.par_iter().try_for_each(|(entry, target_ref)| {
                 write_one(
                     entry,
@@ -1306,19 +1301,6 @@ impl ArchiveContainer for TarContainer {
                     &processed_bytes,
                     &files_extracted,
                 )
-            })?;
-        } else if has_unique_paths && file_targets.len() >= 16 {
-            file_targets.par_chunks(64).try_for_each(|chunk| -> Result<()> {
-                for (entry, target_ref) in chunk {
-                    write_one(
-                        entry,
-                        target_ref,
-                        &skipped,
-                        &processed_bytes,
-                        &files_extracted,
-                    )?;
-                }
-                Ok(())
             })?;
         } else {
             for (entry, target_ref) in &file_targets {
