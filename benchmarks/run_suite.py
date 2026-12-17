@@ -498,10 +498,7 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
 
     rng = random.Random(20261217)
     src = tmp / "solid_100x_src"
-    file_count = 1500
-    comp_block = (
-        b'// structured telemetry frame {"codec":"lzma2-vs-zstd","chunk":1048576,"verify":"exact"}\n' * 700
-    )  # ~63 KiB compressible text
+    file_count = 3600
 
     raw_bytes = 0
     for i in range(file_count):
@@ -509,9 +506,10 @@ def bench_solid_random_seek_100x(tmp: Path, zipr_bin: str) -> dict:
         sub.mkdir(parents=True, exist_ok=True)
         fp = sub / f"file_{i:04d}.txt"
         header = f"// unique_shard={i:04d} tag={i * 2654435761 & 0xFFFFFFFF:08x}\n".encode("ascii")
-        # 64 KiB unique per-file high-entropy hex + 63 KiB compressible frame -> ~2:1 archive ratio across whole solid stream
-        unique_hex = rng.randbytes(32 * 1024).hex().encode("ascii") + b"\n"
-        payload = header + unique_hex + comp_block
+        # 128 KiB deterministic per-file hex (~64 KiB LZMA2/Zstd compressed per file -> ~230 MiB solid stream)
+        # Prevents solid LZMA2 cross-file dictionary deduplication so 7z must range-decode all ~230 MiB to reach the tail.
+        unique_hex = rng.randbytes(64 * 1024).hex().encode("ascii") + b"\n"
+        payload = header + unique_hex
         fp.write_bytes(payload)
         raw_bytes += len(payload)
 
