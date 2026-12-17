@@ -464,7 +464,6 @@ impl ArchiveContainer for Rar5Container {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;

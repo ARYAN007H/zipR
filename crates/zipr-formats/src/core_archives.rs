@@ -361,7 +361,6 @@ impl ArchiveContainer for ZipContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
@@ -734,7 +733,6 @@ impl ArchiveContainer for SevenZContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
@@ -1092,26 +1090,26 @@ impl ArchiveContainer for TarContainer {
         Ok(bytes[span.offset..span.offset + take].to_vec())
     }
 
-    /// Zero-copy mmap parallel TAR extraction: writes contiguous file spans straight from mmap
-    /// memory to disk across Rayon worker threads without heap allocations.
+    /// Sequential archive-order TAR extraction: avoids cross-thread VFS directory-inode
+    /// contention, Rayon futex stalls, and concurrent mmap page-fault locking on zero-CPU stores.
     fn extract_to(
         &self,
         options: &ExtractOptions,
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
         let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
-        let completed_files = AtomicU64::new(0);
-        let processed_bytes = AtomicU64::new(0);
-        let skipped = AtomicU64::new(0);
-        let files_extracted = AtomicU64::new(0);
+        let mut processed_bytes = 0u64;
+        let mut skipped = 0u64;
+        let mut files_extracted = 0u64;
         let bytes = self.source.as_bytes();
+        // Stage smaller entries through an L2-hot buffer so Linux `write()` doesn't fault mmap PTEs under inode locks.
+        let mut stage = Vec::<u8>::with_capacity(256 * 1024);
 
-        file_targets.par_iter().try_for_each(|(entry, target_ref)| -> Result<()> {
+        for (entry, target_ref) in file_targets {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
@@ -1119,8 +1117,8 @@ impl ArchiveContainer for TarContainer {
             let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
                 match options.conflict {
                     ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
+                        skipped += 1;
+                        continue;
                     }
                     ConflictPolicy::Rename => {
                         target_owned = unique_rename_path(target_ref);
@@ -1139,43 +1137,46 @@ impl ArchiveContainer for TarContainer {
             }
             let slice = &bytes[span.offset..end];
             let mut f = File::create(target)?;
-            f.write_all(slice)?;
+            if slice.len() <= 256 * 1024 {
+                stage.clear();
+                stage.extend_from_slice(slice);
+                f.write_all(&stage)?;
+            } else {
+                f.write_all(slice)?;
+            }
 
             #[cfg(unix)]
-            if options.preserve_permissions {
-                if let Some(mode) = entry.permissions {
-                    use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = mode & 0o777;
-                    if safe_mode != 0 {
-                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
-                    }
+            if options.preserve_permissions
+                && let Some(mode) = entry.permissions
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let safe_mode = mode & 0o777;
+                if safe_mode != 0 {
+                    let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
                 }
             }
 
-            let written_len = slice.len() as u64;
-            let done_b = processed_bytes.fetch_add(written_len, Ordering::Relaxed) + written_len;
-            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
-            files_extracted.fetch_add(1, Ordering::Relaxed);
+            processed_bytes += slice.len() as u64;
+            files_extracted += 1;
 
             if let Some(tx) = progress
-                && (done_f.is_multiple_of(64) || done_f == total_files)
+                && (files_extracted.is_multiple_of(64) || files_extracted == total_files)
             {
                 let _ = tx.try_send(ProgressUpdate {
-                    completed_files: done_f,
+                    completed_files: files_extracted,
                     total_files,
-                    processed_bytes: done_b,
+                    processed_bytes,
                     total_bytes,
                     current_entry: entry.path.clone(),
                 });
             }
-            Ok(())
-        })?;
+        }
 
         Ok(ExtractSummary {
-            files_extracted: files_extracted.load(Ordering::Relaxed),
+            files_extracted,
             dirs_created,
-            bytes_written: processed_bytes.load(Ordering::Relaxed),
-            skipped: skipped.load(Ordering::Relaxed),
+            bytes_written: processed_bytes,
+            skipped,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }

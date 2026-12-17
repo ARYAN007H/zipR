@@ -755,7 +755,6 @@ impl ArchiveContainer for ZiprContainer {
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
         let start = Instant::now();
-        self.source.advise_sequential();
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         // Check encryption key requirement and mark unique needed chunks in O(1) without hashing.
