@@ -61,21 +61,39 @@ pub fn decompress_raw_deflate_into(
         && cap <= prealloc
     {
         dec.reset(false);
-        let status = dec
-            .decompress_vec(input, out, FlushDecompress::Finish)
-            .map_err(|e| ZiprError::Codec {
-                codec: "Deflate(zlib-rs)".into(),
-                message: e.to_string(),
-            })?;
-        if matches!(status, Status::StreamEnd) {
-            return Ok(());
+        let mut in_off = 0usize;
+        let mut last_status = Status::Ok;
+        loop {
+            let prev_in = dec.total_in();
+            let prev_out = out.len();
+            let status = dec
+                .decompress_vec(&input[in_off..], out, FlushDecompress::Finish)
+                .map_err(|e| ZiprError::Codec {
+                    codec: "Deflate(zlib-rs)".into(),
+                    message: e.to_string(),
+                })?;
+            last_status = status;
+            let consumed = dec.total_in().saturating_sub(prev_in) as usize;
+            let produced = out.len().saturating_sub(prev_out);
+            in_off = in_off.saturating_add(consumed);
+            if matches!(status, Status::StreamEnd) {
+                return Ok(());
+            }
+            if matches!(status, Status::Ok) && out.len() < cap && (consumed > 0 || produced > 0) {
+                continue;
+            }
+            break;
         }
         // Only fall back when output outgrew speculative prealloc; otherwise surface truncation.
         if out.len() < cap {
+            let got = out.len();
             out.clear();
             return Err(ZiprError::Codec {
                 codec: "Deflate(zlib-rs)".into(),
-                message: "truncated or corrupt Deflate stream (missing end-of-block)".into(),
+                message: format!(
+                    "truncated or corrupt Deflate stream (status={last_status:?}, got={got}/{cap}, in={in_off}/{})",
+                    input.len()
+                ),
             });
         }
         out.clear();
