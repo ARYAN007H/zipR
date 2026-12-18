@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -16,8 +16,8 @@ use zipr_codecs::{
     encrypt_xchacha20,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
-    ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
+    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
+    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
     open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
 };
 #[cfg(unix)]

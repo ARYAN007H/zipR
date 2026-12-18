@@ -8,9 +8,10 @@ pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
     ArchiveContainer, ArchiveSource, ArchiveStats, ConflictPolicy, ExtractOptions, ExtractSummary,
-    ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_unsafe_path_chars, human_size,
-    is_clean_rel_vfs, is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
-    prepare_extract_targets, read_to_end_capped, sanitize_extract_path, unique_rename_path,
+    ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_duplicate_target_paths,
+    has_unsafe_path_chars, human_size, is_clean_rel_vfs, is_windows_reserved_segment,
+    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
+    read_to_end_capped, sanitize_extract_path, set_file_permissions_safe, unique_rename_path,
     verify_existing_dir_not_symlink, write_archive_slice_to_file, write_safe_file,
 };
 

@@ -10,7 +10,7 @@ pub use codecs::{
     run_live_benchmark,
 };
 pub use crypto::{
-    blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, decrypt_aes256_cbc_nopad,
+    blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad,
     decrypt_xchacha20, derive_key_argon2id, derive_rar5_keys, encrypt_xchacha20, sha256_hash,
 };
 pub use filters::{
