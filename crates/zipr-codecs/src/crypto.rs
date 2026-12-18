@@ -138,7 +138,7 @@ pub fn derive_rar5_keys(
 ) -> ([u8; 32], [u8; 32], [u8; 12]) {
     let clamped = kdf_count.min(24);
     let iterations = 1u32 << (clamped as u32);
-    let base_mac = Hmac::<Sha256>::new_from_slice(password.as_bytes())
+    let base_mac = <Hmac<Sha256> as Mac>::new_from_slice(password.as_bytes())
         .expect("HMAC-SHA256 accepts any key length");
 
     // U_1 = HMAC-SHA256(password, salt || INT_32_BE(1))
@@ -148,7 +148,7 @@ pub fn derive_rar5_keys(
     let mut u: [u8; 32] = mac.finalize().into_bytes().into();
     let mut t = u;
 
-    let mut dk_key = [0u8; 32];
+    let mut dk_key = if iterations == 1 { t } else { [0u8; 32] };
     let mut dk_hash = [0u8; 32];
     let mut psw_raw = [0u8; 32];
 
@@ -167,9 +167,6 @@ pub fn derive_rar5_keys(
         } else if i == iterations + 32 {
             psw_raw = t;
         }
-    }
-    if iterations == 1 {
-        dk_key = t;
     }
 
     let mut psw_check = [0u8; 12];
