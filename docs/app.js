@@ -9,955 +9,1041 @@ import {
   computeCodecBarWidth,
 } from './logic.js';
 
-const WORKBENCH_ARCHIVES = {
+const ARCHIVE_FIXTURES = {
   zip: {
     label: 'release_artifacts.zip',
-    meta: 'ZIP · mmap · Deflate (zlib-rs SIMD)',
     entries: [
       {
-        id: 'cargo',
         name: 'Cargo.toml',
-        scope: 'root',
-        rawBytes: 1126,
-        packedBytes: 540,
-        size: '1.1 KiB',
-        packed: '540 B',
         codec: 'Deflate',
-        kind: 'file',
-        code: `[workspace]\nresolver = "2"\nmembers = [\n  "crates/zipr-core",\n  "crates/zipr-codecs",\n  "crates/zipr-format",\n  "crates/zipr-rar",\n  "crates/zipr-formats",\n  "crates/zipr-cli",\n  "crates/zipr-app",\n]`,
-        hex: `00000000: 5b77 6f72 6b73 7061 6365 5d0a 7265 736f  [workspace].reso\n00000010: 6c76 6572 203d 2022 3222 0a6d 656d 6265  lver = "2".membe\n00000020: 7273 203d 205b 0a20 2022 6372 6174 6573  rs = [.  "crates`,
-        meta: `Container: release_artifacts.zip\nParser:    Zero-copy EOCD + Central Directory\nCodec:     Deflate (zlib-rs SIMD pool)\nCRC32:     0x9a41d80e (verified)\nOffset:    0x00000042 (no pre-seek on open)`,
+        rawBytes: 1142,
+        packedBytes: 518,
+        crc: '0x9A4F2C10',
+        offset: '0x00000000',
+        preview: `[workspace]\nresolver = "2"\nmembers = [\n  "crates/zipr-core",\n  "crates/zipr-codecs",\n  "crates/zipr-rar",\n  "crates/zipr-cli",\n]\n\n[workspace.package]\nversion = "0.1.0"\nauthors = ["ARYAN007H"]\nlicense = "MIT OR Apache-2.0"`,
       },
       {
-        id: 'mounted',
-        name: 'core_crates.zipr/',
-        scope: 'crates',
-        rawBytes: 392000,
-        packedBytes: 195380,
-        size: '382.8 KiB',
-        packed: '190.8 KiB',
-        codec: 'Zstd',
-        kind: 'mount',
-        target: 'nested_zipr',
-        code: `Mounted nested container: core_crates.zipr (click row again to enter layer)\n\nFooter Magic: RPIZ\\x01\\x00\nEntries:      2,000 indexed files\nDedup Saved:  50.0% unique BLAKE3 chunks\nDirectory:    Zstd-compressed binary footer`,
-        hex: `0002faa0: 5250 495a 0100 0200 0000 0000 0000 0000  RPIZ............\n0002fab0: 28b5 2ffd 2090 4c00 00d0 0700 0041 5243  (./. .L......ARC\n0002fac0: 84e2 19f1 a03b 7c11 4950 5a52 0100 0000  .....;|.IPZR....`,
-        meta: `Layer:       Nested Mount (Depth 2)\nFormat:      .zipr (FLAG_BINARY_DIR = 0x02)\nTail Seek:   O(1) binary directory lookup\nIntegrity:   BLAKE3 256-bit chunk digests`,
+        name: 'crates/zipr-codecs/src/codecs.rs',
+        codec: 'Deflate',
+        rawBytes: 18420,
+        packedBytes: 5190,
+        crc: '0x4E11B788',
+        offset: '0x00000248',
+        preview: `// SIMD zlib-rs decode loop (exact-size buffer retry safe)\npub fn decompress_deflate(input: &[u8], expected: usize) -> Result<Vec<u8>> {\n    let mut out = Vec::with_capacity(expected.max(64));\n    // Handles BufError when exact-size output matches stream end\n    decompress_with_growth(input, &mut out, expected)\n}`,
       },
       {
-        id: 'zlib_rs',
-        name: 'crates/zipr-codecs/src/lib.rs',
-        scope: 'crates',
-        rawBytes: 14800,
-        packedBytes: 4210,
-        size: '14.5 KiB',
-        packed: '4.1 KiB',
+        name: 'dist/zipr-linux-x64.bin',
         codec: 'Deflate',
-        kind: 'file',
-        code: `pub fn decompress_raw_deflate_into(\n    input: &[u8],\n    hint: Option<usize>,\n    dec: &mut flate2::Decompress,\n    out: &mut Vec<u8>,\n) -> Result<()> {\n    dec.reset(false);\n    out.clear();\n    // Reuses worker scratch capacity across entries\n    decompress_with_flate2(dec, input, out)\n}`,
-        hex: `00001800: 7075 6220 666e 2064 6563 6f6d 7072 6573  pub fn decompres\n00001810: 735f 7261 775f 6465 666c 6174 655f 696e  s_raw_deflate_in`,
-        meta: `Entry:       crates/zipr-codecs/src/lib.rs\nWorker Pool: Thread-local reusable Decompress\nHeap Churn:  0 per-file decoder allocations`,
+        rawBytes: 4291584,
+        packedBytes: 1621008,
+        crc: '0xCC73E029',
+        offset: '0x00001712',
+        preview: `ELF 64-bit LSB pie executable, x86-64, dynamically linked\nBuildID[sha256]=86c6176dfd556eef5b75d58268c7bf21aee0e605\nFeatures: zlib-rs, zstd-mt, mmap, O_NOFOLLOW, copy_file_range\nVerified: 9/9 live cross-tool edge-case checks passed`,
       },
       {
-        id: 'fast_zip',
-        name: 'crates/zipr-formats/src/core_archives.rs',
-        scope: 'crates',
-        rawBytes: 47187,
-        packedBytes: 11240,
-        size: '46.1 KiB',
-        packed: '11.0 KiB',
+        name: 'docs/SECURITY.md',
         codec: 'Deflate',
-        kind: 'file',
-        code: `// Linear Central Directory parse: 0 LFH seeks during open()\nlet data_start = off + 30 + fname_len + extra_len;\nlet raw = &bytes[data_start..data_start + compressed_size];\ndecompress_raw_deflate_into(raw, Some(uncompressed_size), dec, scratch)?;`,
-        hex: `00004200: 504b 0304 1400 0000 0800 0000 0000 9a41  PK.............A\n00004210: d80e 420b 0000 842c 0000 2200 0000 6372  ..B....,.."...cr`,
-        meta: `Format:      PKZIP 2.0 / Central Directory Fast Path\nParallelism: Lock-free Rayon work-stealing slices\nVerification: CRC32 SIMD`,
+        rawBytes: 3412,
+        packedBytes: 1419,
+        crc: '0x18B20FA3',
+        offset: '0x0018D480',
+        preview: `# Security Policy\n\n- Blocks Zip Slip traversal ('../', absolute paths, NTFS ADS ':')\n- Opens output files with O_NOFOLLOW + fchmod\n- Rejects symlink directory escapes before writing\n- Constant-time MAC verification (ct_eq)\n- Strict Deflate StreamEnd & RFC 1952 FHCRC validation`,
       },
     ],
   },
   rar5: {
     label: 'corpus_rar5.rar',
-    meta: 'RAR5 · Clean-Room Spec · Huffman + LZSS',
     entries: [
       {
-        id: 'rar5_vint',
         name: 'crates/zipr-rar/src/rar5.rs',
-        scope: 'crates',
-        rawBytes: 30018,
-        packedBytes: 8420,
-        size: '29.3 KiB',
-        packed: '8.2 KiB',
         codec: 'RAR5',
-        kind: 'file',
-        code: `// Clean-room RAR5 block header + 11-bit quick Huffman LUT\nlet saved_checksum = br.read_bits(8)? as u8;\nlet block_total_bits = block_size.saturating_sub(1) * 8 + bit_size;\nlet sym = tables.main.decode(&mut br)? as usize;`,
-        hex: `00000000: 5261 7221 1a07 0100 9461 520b 0b01 0004  Rar!.....aR.....\n00000010: 1403 0002 7265 6164 6d65 2e6d 6400 0a00  ....readme.md...`,
-        meta: `Format:      RAR5 (Clean-room specification)\nHeader Sig:  52 61 72 21 1A 07 01 00\nBlock Check: 0x5A XOR header checksum\nHash Check:  BLAKE2sp + CRC32\nLicense:     100% UnRAR-free`,
+        rawBytes: 29980,
+        packedBytes: 8140,
+        crc: '0x71D48A92',
+        offset: '0x00000028',
+        preview: `// Clean-room RAR5 extractor built from public format specification\n// Zero UnRAR source code or linked binaries.\npub fn parse_vint(buf: &[u8]) -> Result<(u64, usize)> {\n    let mut val = 0u64;\n    let mut shift = 0u32;\n    // bounded 10-byte LEB128-style varint reader\n    ...\n}`,
       },
       {
-        id: 'rar5_copy',
-        name: 'bitstream_lut_11bit.bin',
-        scope: 'root',
-        rawBytes: 65536,
-        packedBytes: 18400,
-        size: '64.0 KiB',
-        packed: '18.0 KiB',
+        name: 'crates/zipr-rar/src/crypto.rs',
+        codec: 'RAR5-AES',
+        rawBytes: 6420,
+        packedBytes: 2290,
+        crc: '0x509AC122',
+        offset: '0x0000201C',
+        preview: `// PBKDF2-HMAC-SHA256 key derivation + AES-256-CBC\n// Regression fix: skip overwrite loop when kdf_count == 0\npub fn derive_rar5_key(pass: &[u8], salt: &[u8], log2_iters: u8) -> [u8; 32] {\n    assert!(log2_iters <= 24);\n    ...\n}`,
+      },
+      {
+        name: 'fixtures/blake2sp_check.bin',
         codec: 'RAR5',
-        kind: 'file',
-        code: `// Vectorized LZSS back-reference match expansion\nif dist >= len { out.extend_from_within(start..start + len); }\nelse if dist == 1 { out.resize(out.len() + len, out[start]); }\nelse { /* geometric doubling */ }`,
-        hex: `00000040: f85a 1280 4f01 002e 9c44 82b1 3c7a 1094  .Z..O....D..<z..`,
-        meta: `Lookup:      2,048-entry 11-bit Huffman quick LUT\nRefill:      Big-endian u32 fast refill\nConcurrency: Non-solid entries decoded across all cores`,
+        rawBytes: 131072,
+        packedBytes: 38412,
+        crc: '0x33FE88D1',
+        offset: '0x00002960',
+        preview: `RAR5 payload integrity fixture\nAlgorithm: BLAKE2sp (8-way parallel tree hash)\nResult: 300/300 files verified in 0.048s vs UNRAR 7.20 0.332s (6.87x)`,
       },
     ],
   },
-  iso: {
-    label: 'ubuntu-boot.iso',
-    meta: 'ISO-9660 + Joliet · Zero-Copy Mmap',
+  zipr: {
+    label: 'nested_release.zipr',
     entries: [
       {
-        id: 'pvd',
-        name: 'boot/grub/grub.cfg',
-        scope: 'boot',
-        rawBytes: 4096,
-        packedBytes: 4096,
-        size: '4.0 KiB',
-        packed: '4.0 KiB',
-        codec: 'Raw LBA',
-        kind: 'file',
-        code: `set timeout=5\nmenuentry "Try or Install Linux" {\n  linux /casper/vmlinuz quiet splash ---\n  initrd /casper/initrd\n}`,
-        hex: `00008000: 0143 4430 3031 0100 4c49 4e55 5820 2020  .CD001..LINUX   \n00008010: 5a49 5052 5f4c 4956 455f 424f 4f54 2020  ZIPR_LIVE_BOOT  `,
-        meta: `Volume:      ECMA-119 Primary Volume Descriptor (LBA 16)\nBlock Size:  2,048 bytes\nBacking:     Mmap slice (zero extraction temp files)`,
-      },
-      {
-        id: 'squash',
-        name: 'casper/filesystem.squashfs',
-        scope: 'boot',
-        rawBytes: 67108864,
-        packedBytes: 67108864,
-        size: '64.0 MiB',
-        packed: '64.0 MiB',
-        codec: 'SquashFS',
-        kind: 'file',
-        code: `SquashFS 4.0 Superblock detected at LBA 1024\nCompression: Zstd / XZ\nBlock Size:  131,072 bytes\nStatus:      Ready for recursive in-memory mount`,
-        hex: `00080000: 6873 7173 4208 0000 0000 0200 0000 0400  hsqsB...........`,
-        meta: `Format:      SquashFS 4.0 embedded image\nMagic:       hsqs (68 73 71 73)\nMount Mode:  Nested read-only VFS`,
-      },
-    ],
-  },
-  nested_zipr: {
-    label: 'core_crates.zipr',
-    meta: 'Nested .zipr Mount · Depth 2 · O(1) Tail Index',
-    entries: [
-      {
-        id: 'n_mod',
-        name: 'pkg_15/mod_14/file_1999.rs',
-        scope: 'pkg_15',
-        rawBytes: 41164,
-        packedBytes: 410,
-        size: '40.2 KiB',
-        packed: '410 B',
+        name: 'manifest.json',
         codec: 'Zstd',
-        kind: 'file',
-        code: `// Decoded directly via O(1) tail lookup\npub const BENCH_ENTRY_ID: usize = 1999;\n\npub fn verify_blake3_chunk(chunk: &[u8], digest: &[u8; 32]) -> bool {\n    blake3::hash(chunk).as_bytes() == digest\n}`,
-        hex: `00000000: 2f2f 2044 6563 6f64 6564 2064 6972 6563  // Decoded direc\n00000010: 746c 7920 7669 6120 4f28 3129 2074 6169  tly via O(1) tai`,
-        meta: `Archive:     core_crates.zipr\nChunk Index: 499 (dedup hit)\nVerify Hash: BLAKE3 OK`,
+        rawBytes: 912,
+        packedBytes: 422,
+        crc: 'BLAKE3:a94f..11c2',
+        offset: '0x00000040',
+        preview: `{\n  "format": "zipr-v1",\n  "index": "tail-directory-o1",\n  "dedup": "blake3-chunk-256k",\n  "auth": "argon2id + xchacha20-poly1305",\n  "author": "ARYAN007H"\n}`,
       },
       {
-        id: 'n_dir',
-        name: 'pkg_00/mod_00/file_0000.rs',
-        scope: 'root',
-        rawBytes: 41164,
-        packedBytes: 410,
-        size: '40.2 KiB',
-        packed: '410 B',
-        codec: 'Zstd',
-        kind: 'file',
-        code: `// Content-addressed duplicate blob pointer -> Chunk #0\npub fn parallel_extract_chunk(slot: usize, buf: &mut [u8]) {\n    rayon::scope(|s| s.spawn(|_| decode_zstd(slot, buf)));\n}`,
-        hex: `00000000: 2f2f 2044 6564 7570 6c69 6361 7465 6420  // Deduplicated \n00000010: 6368 756e 6b20 7265 6665 7265 6e63 6520  chunk reference `,
-        meta: `Archive:     core_crates.zipr\nChunk Index: 0 (50% dedup hit)\nEncryption:  Optional Argon2id + XChaCha20-Poly1305`,
+        name: 'inner/pkg_27.zipr',
+        codec: 'Zstd (nested)',
+        rawBytes: 131107,
+        packedBytes: 74210,
+        crc: 'BLAKE3:f208..9d30',
+        offset: '0x0C569200',
+        isNested: true,
+        preview: `Nested .zipr container — double-click or click Mount to inspect inner entries without extracting to disk.`,
+        children: [
+          {
+            name: 'pkg_27/file_2799.txt',
+            codec: 'Zstd',
+            rawBytes: 131107,
+            packedBytes: 74002,
+            crc: 'BLAKE3:0042..1849',
+            offset: '0x00000020',
+            preview: `Tail entry #2799 of 2,800-file solid archive.\n\nCI Run #50375641984 verification:\n- 7-Zip 26.00 (O(N) solid scan): 1.8499s\n- zipR 0.1.0  (O(1) tail seek):  0.0042s\n- Speedup: 441.75x (131,107 bytes matched byte-for-byte)`,
+          },
+          {
+            name: 'pkg_27/CHECKSUMS.b3',
+            codec: 'Stored',
+            rawBytes: 412,
+            packedBytes: 412,
+            crc: 'BLAKE3:8812..ff01',
+            offset: '0x00012142',
+            preview: `94c910...b3  pkg_27/file_2799.txt (131107 bytes)\nstatus: VERIFIED`,
+          },
+        ],
+      },
+      {
+        name: 'tail.dir',
+        codec: 'Binary Index',
+        rawBytes: 112400,
+        packedBytes: 112400,
+        crc: 'BLAKE3:4417..5000',
+        offset: '0x0C57B400',
+        preview: `O(1) binary tail directory\nEntries: 2,800\nChunk map: fixed header + offset/length table\nLookup complexity: O(1) seek to footer -> direct chunk read`,
       },
     ],
   },
 };
 
-function setupCopyButtons() {
-  document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+const state = {
+  bench: null,
+  formats: [],
+  raceId: 'normal_zip_extract',
+  scrubPct: 1,
+  playing: false,
+  rafId: null,
+  seekIdx: 27,
+  sheet: 'bench',
+  archiveKey: 'zip',
+  nestedMounted: false,
+  inspQuery: '',
+  inspIdx: 0,
+  inspMode: 'preview',
+  fmtCat: 'ALL',
+  fmtQuery: '',
+};
+
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function makeHexDump(text, startOffsetHex = '0x00000000') {
+  const bytes = new TextEncoder().encode(text.slice(0, 144));
+  const base = Number.parseInt(startOffsetHex, 16) || 0;
+  const lines = [];
+  for (let i = 0; i < bytes.length; i += 16) {
+    const slice = bytes.slice(i, i + 16);
+    const addr = (base + i).toString(16).padStart(8, '0');
+    const hex = Array.from(slice, (b) => b.toString(16).padStart(2, '0')).join(' ');
+    const ascii = Array.from(slice, (b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
+    lines.push(`${addr}  ${hex.padEnd(47, ' ')}  |${ascii}|`);
+  }
+  return lines.join('\n');
+}
+
+/* Copy buttons */
+function bindCopyButtons() {
+  document.querySelectorAll('.copy-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const targetId = btn.getAttribute('data-copy-target');
-      const el = document.getElementById(targetId);
-      if (!el) return;
-      const text = el.textContent.trim();
-      const markCopied = () => {
-        const prev = btn.textContent;
-        btn.textContent = 'Copied';
-        btn.classList.add('copied');
-        setTimeout(() => {
-          btn.textContent = prev;
-          btn.classList.remove('copied');
-        }, 1500);
-      };
-
+      const text = btn.getAttribute('data-copy') || '';
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-        }
-        markCopied();
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = orig; }, 1200);
       } catch {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-        markCopied();
+        btn.textContent = 'Copy manually';
       }
     });
   });
 }
 
-function initHeroInstrument(benchmarks) {
-  const modeRaceBtn = document.getElementById('mode-race-btn');
-  const modeGifBtn = document.getElementById('mode-gif-btn');
-  const racePanel = document.getElementById('inst-race-panel');
-  const gifPanel = document.getElementById('inst-gif-panel');
-  const scaleNote = document.getElementById('inst-scale-note');
-  const presetsEl = document.getElementById('race-presets');
-  const replayBtn = document.getElementById('race-replay-btn');
-  const clockZipr = document.getElementById('race-clock-zipr');
-  const clockBase = document.getElementById('race-clock-base');
-  const baseName = document.getElementById('race-base-name');
-  const baseBar = document.getElementById('race-base-bar');
-  const workloadLabel = document.getElementById('race-workload-label');
-  const speedupLabel = document.getElementById('race-speedup-label');
-  const laneBars = document.querySelectorAll('[data-lane]');
+/* Live Interactive Terminal REPL */
+function runReplCommand(rawInput) {
+  const screen = document.getElementById('replScreen');
+  if (!screen || !state.bench) return;
+  const cmd = rawInput.trim().toLowerCase();
+  if (!cmd) return;
 
-  if (!modeRaceBtn || !modeGifBtn || !racePanel || !gifPanel || !presetsEl) return;
+  if (cmd === 'clear') {
+    screen.innerHTML = `<span class="t-dim">Terminal cleared. Type 'help' for commands.</span>\n`;
+    return;
+  }
 
-  function setMode(mode) {
-    const isRace = mode === 'race';
-    modeRaceBtn.setAttribute('aria-selected', isRace ? 'true' : 'false');
-    modeGifBtn.setAttribute('aria-selected', isRace ? 'false' : 'true');
-    racePanel.hidden = !isRace;
-    gifPanel.hidden = isRace;
-    if (replayBtn) replayBtn.hidden = !isRace;
-    if (scaleNote) {
-      scaleNote.textContent = isRace ? '1:1 CI trace' : 'Terminal capture';
+  document.querySelectorAll('.repl-key').forEach((k) => {
+    k.classList.toggle('active', (k.dataset.cmd || '').toLowerCase() === cmd);
+  });
+
+  const lines = [];
+  lines.push(`<span class="t-cmd">aryan@epyc:~$ zipr ${escapeHtml(rawInput.trim())}</span>`);
+
+  if (cmd === 'help') {
+    lines.push(
+      `<span class="t-hi">Available replay commands (real Run #${state.bench.ci_run_id} outputs):</span>`,
+      `  bench         Show 9-run suite + 1 GiB sustained results`,
+      `  seek [0..27]  Jump to solid archive chunk & sync matrix below`,
+      `  list          List sample release_artifacts.zip entries`,
+      `  codecs        Print 16 MiB SIMD codec throughput table`,
+      `  strace        Show kernel syscall count comparison`,
+      `  verify        Print 9/9 live cross-tool edge-case checks`,
+      `  uname         Show benchmark runner specs`,
+      `  clear         Clear screen`
+    );
+  } else if (cmd === 'bench') {
+    lines.push(`<span class="t-dim">WORKLOAD              BASELINE    ZIPR    SPEEDUP</span>`);
+    for (const r of state.bench.benchmarks) {
+      const name = r.tab.padEnd(20, ' ').slice(0, 20);
+      const b = formatSeconds(r.sevenz_val).padStart(9, ' ');
+      const z = formatSeconds(r.zipr_val).padStart(8, ' ');
+      lines.push(`${escapeHtml(name)}  ${b}  ${z}  <span class="t-ok">${r.speedup.toFixed(2)}x</span>`);
     }
-  }
-
-  modeRaceBtn.addEventListener('click', () => setMode('race'));
-  modeGifBtn.addEventListener('click', () => setMode('gif'));
-
-  const raceIds = ['normal_zip_extract', 'parallel_zip_pack', 'rar5_extract', 'nested_zip_unwrap'];
-  const items = raceIds.map((id) => benchmarks.find((b) => b.id === id)).filter(Boolean);
-  if (items.length === 0) return;
-
-  let activeItem = items[0];
-  let rafId = null;
-
-  function renderPresetButtons() {
-    presetsEl.textContent = '';
-    items.forEach((item) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'race-preset-btn';
-      btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', item.id === activeItem.id ? 'true' : 'false');
-      btn.textContent = `${item.tab} (${item.speedup.toFixed(2)}×)`;
-      btn.addEventListener('click', () => {
-        activeItem = item;
-        renderPresetButtons();
-        startRace(item);
-      });
-      presetsEl.appendChild(btn);
-    });
-  }
-
-  function startRace(item) {
-    if (rafId) cancelAnimationFrame(rafId);
-
-    baseName.textContent = item.baseline || '7-Zip 26.00 (x64)';
-    workloadLabel.textContent = item.workload;
-    speedupLabel.textContent = `${item.speedup.toFixed(2)}× faster`;
-
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduceMotion) {
-      laneBars.forEach((el) => { el.style.width = '100%'; });
-      baseBar.style.width = '100%';
-      clockZipr.textContent = formatSeconds(item.zipr_val);
-      clockBase.textContent = formatSeconds(item.sevenz_val);
-      return;
+    for (const w of state.bench.sustained_1gb.workloads) {
+      const label = w.id === 'zip_1gib_extract' ? '1.00 GiB .zip' : '1.00 GiB .tar';
+      lines.push(
+        `${label.padEnd(20, ' ')}  ${formatSeconds(w.sevenz_val).padStart(9, ' ')}  ${formatSeconds(w.zipr_val).padStart(8, ' ')}  <span class="t-ok">${w.speedup.toFixed(2)}x</span> <span class="t-dim">(${w.zipr_mb_s} MiB/s)</span>`
+      );
     }
-
-    const totalVisualMs = Math.min(2200, Math.max(1050, item.sevenz_val * 240));
-    const ziprFraction = Math.max(0.06, item.zipr_val / item.sevenz_val);
-    const ziprFinishMs = totalVisualMs * ziprFraction;
-    const laneOffsets = [1.0, 0.94, 1.04, 0.97];
-    const startTs = performance.now();
-
-    function frame(now) {
-      const elapsed = Math.max(0, now - startTs);
-      const baseProgress = Math.min(1, elapsed / totalVisualMs);
-      const ziprProgress = Math.min(1, elapsed / ziprFinishMs);
-
-      laneBars.forEach((el, idx) => {
-        const pct = Math.min(100, Math.round(ziprProgress * 100 * laneOffsets[idx % 4]));
-        el.style.width = `${pct}%`;
-      });
-      baseBar.style.width = `${Math.round(baseProgress * 100)}%`;
-
-      clockZipr.textContent = formatSeconds(ziprProgress * item.zipr_val);
-      clockBase.textContent = formatSeconds(baseProgress * item.sevenz_val);
-
-      if (baseProgress < 1) {
-        rafId = requestAnimationFrame(frame);
-      } else {
-        laneBars.forEach((el) => { el.style.width = '100%'; });
-        baseBar.style.width = '100%';
-        clockZipr.textContent = formatSeconds(item.zipr_val);
-        clockBase.textContent = formatSeconds(item.sevenz_val);
-        rafId = null;
-      }
+  } else if (cmd.startsWith('seek')) {
+    const part = cmd.replace('seek', '').trim();
+    const num = part === '' ? 27 : Number.parseInt(part, 10);
+    const idx = Number.isFinite(num) ? Math.max(0, Math.min(27, num)) : 27;
+    selectSeekChunk(idx);
+    const scaling = state.bench.scaling_100x;
+    const isMeasured = idx === 27;
+    const est7z = isMeasured ? scaling.sevenz_val : (scaling.sevenz_val * (idx + 1)) / 28;
+    const speed = isMeasured ? scaling.speedup : est7z / scaling.zipr_val;
+    lines.push(
+      `Target:   pkg_${String(idx).padStart(2, '0')}/file_${String(idx * 100 + 99).padStart(4, '0')}.txt`,
+      `7-Zip:    ${est7z.toFixed(4)}s <span class="t-dim">(O(N) solid stream decode${isMeasured ? ', measured' : ', linear est.'})</span>`,
+      `zipR:     ${scaling.zipr_val.toFixed(4)}s <span class="t-dim">(O(1) tail dir jump + 1 chunk)</span>`,
+      `Speedup:  <span class="t-ok">${speed.toFixed(2)}x</span>  <span class="t-dim">(synced with Fig. 02 matrix below)</span>`
+    );
+  } else if (cmd === 'list') {
+    lines.push(`<span class="t-dim">OFFSET      CODEC     PACKED      RAW         PATH</span>`);
+    for (const e of ARCHIVE_FIXTURES.zip.entries) {
+      lines.push(
+        `${e.offset}  ${e.codec.padEnd(8, ' ')}  ${String(e.packedBytes).padStart(9, ' ')}B  ${String(e.rawBytes).padStart(9, ' ')}B  ${escapeHtml(e.name)}`
+      );
     }
-
-    rafId = requestAnimationFrame(frame);
+  } else if (cmd === 'codecs') {
+    lines.push(escapeHtml(state.bench.codec_bench_stdout));
+  } else if (cmd === 'strace') {
+    const z4 = state.bench.hardware_proofs.zip_400_syscalls;
+    const t3 = state.bench.hardware_proofs.tar_3000_syscalls;
+    lines.push(
+      `strace -f -c (Linux kernel syscalls):`,
+      `  400 .zip extract:   zipR ${z4.zipr.total_calls.toLocaleString()} vs 7-Zip ${z4.sevenz.total_calls.toLocaleString()}  <span class="t-ok">(8.46x fewer)</span>`,
+      `  3,000 .tar extract: zipR ${t3.zipr.total_calls.toLocaleString()} vs 7-Zip ${t3.sevenz.total_calls.toLocaleString()}  <span class="t-ok">(4.70x fewer)</span>`,
+      `  process spawn floor: ${state.bench.hardware_proofs.process_spawn_min_ms} ms min / ${state.bench.hardware_proofs.process_spawn_median_ms} ms median`
+    );
+  } else if (cmd === 'verify') {
+    const ec = state.bench.edge_case_checks;
+    for (const c of ec.checks) {
+      lines.push(`<span class="t-ok">[PASS]</span> ${escapeHtml(c.name.padEnd(30, ' '))} <span class="t-dim">${escapeHtml(c.detail)}</span>`);
+    }
+    lines.push(`<span class="t-hi">${ec.passed}/${ec.total} live cross-tool checks passed.</span>`);
+  } else if (cmd === 'uname' || cmd === 'whoami') {
+    const env = state.bench.environment;
+    lines.push(
+      `author: ARYAN007H`,
+      `binary: ${state.bench.versions.zipr}`,
+      `os:     ${env.os} (${env.arch})`,
+      `cpu:    ${env.cpu_model} (${env.logical_cores} logical cores)`
+    );
+  } else {
+    lines.push(`<span class="t-dim">Unknown command '${escapeHtml(cmd)}'. Try: help, bench, seek 27, codecs, strace, verify</span>`);
   }
 
-  if (replayBtn) {
-    replayBtn.addEventListener('click', () => startRace(activeItem));
-  }
-
-  renderPresetButtons();
-  startRace(activeItem);
+  screen.innerHTML = `${lines.join('\n')}\n`;
+  screen.scrollTop = screen.scrollHeight;
 }
 
-function initEnduranceAndProofs(data) {
-  const cardsEl = document.getElementById('endurance-cards');
-  const solidTitleEl = document.getElementById('solid-title');
-  const solidWorkloadEl = document.getElementById('solid-workload');
-  const solidZiprEl = document.getElementById('solid-zipr-val');
-  const solid7zEl = document.getElementById('solid-7z-val');
-  const solidVerifiedEl = document.getElementById('solid-verified');
-  const solidSpeedTagEl = document.getElementById('solid-speedup-tag');
-  const amdahlFormulaEl = document.getElementById('amdahl-formula');
-  const amdahlNoteEl = document.getElementById('amdahl-note');
-
-  const straceTabs = document.querySelectorAll('.strace-tab');
-  const straceZiprCallsEl = document.getElementById('strace-zipr-calls');
-  const straceZiprSubEl = document.getElementById('strace-zipr-sub');
-  const strace7zCallsEl = document.getElementById('strace-7z-calls');
-  const strace7zSubEl = document.getElementById('strace-7z-sub');
-  const straceSpawnEl = document.getElementById('strace-spawn-floor');
-  const straceSpawnSubEl = document.getElementById('strace-spawn-sub');
-  const straceBodyEl = document.getElementById('strace-table-body');
-
-  if (cardsEl && data.sustained_1gb && Array.isArray(data.sustained_1gb.workloads)) {
-    cardsEl.textContent = '';
-    data.sustained_1gb.workloads.forEach((w) => {
-      const card = document.createElement('article');
-      card.className = 'endurance-card';
-
-      const top = document.createElement('div');
-      top.className = 'end-top';
-
-      const title = document.createElement('h3');
-      title.className = 'end-title';
-      title.textContent = w.title;
-
-      const badge = document.createElement('span');
-      badge.className = w.speedup >= 1 ? 'end-badge' : 'end-badge is-neutral';
-      badge.textContent = w.speedup >= 1 ? `${w.speedup.toFixed(2)}× faster` : `${w.speedup.toFixed(2)}× baseline`;
-
-      top.append(title, badge);
-
-      const sub = document.createElement('p');
-      sub.className = 'end-sub';
-      sub.textContent = w.workload;
-
-      const metrics = document.createElement('div');
-      metrics.className = 'end-metrics';
-
-      const zMetric = document.createElement('div');
-      const zk = document.createElement('span');
-      zk.className = 'end-metric-k';
-      zk.textContent = 'zipR 0.1.0';
-      const zv = document.createElement('span');
-      zv.className = 'end-metric-v';
-      zv.textContent = `${w.zipr_mb_s.toFixed(1)} MiB/s`;
-      const zt = document.createElement('span');
-      zt.className = 'end-metric-t';
-      zt.textContent = `${formatSeconds(w.zipr_val)} elapsed`;
-      zMetric.append(zk, zv, zt);
-
-      const bMetric = document.createElement('div');
-      const bk = document.createElement('span');
-      bk.className = 'end-metric-k';
-      bk.textContent = w.baseline || '7-Zip 26.00 (x64)';
-      const bv = document.createElement('span');
-      bv.className = 'end-metric-v';
-      bv.textContent = `${w.sevenz_mb_s.toFixed(1)} MiB/s`;
-      const bt = document.createElement('span');
-      bt.className = 'end-metric-t';
-      bt.textContent = `${formatSeconds(w.sevenz_val)} elapsed`;
-      bMetric.append(bk, bv, bt);
-
-      metrics.append(zMetric, bMetric);
-
-      const bars = document.createElement('div');
-      bars.className = 'end-bars';
-      const maxRate = Math.max(w.zipr_mb_s, w.sevenz_mb_s, 1);
-
-      const zRail = document.createElement('div');
-      zRail.className = 'end-bar-rail';
-      const zFill = document.createElement('div');
-      zFill.className = 'end-bar-zipr';
-      zFill.style.width = `${Math.max(4, Math.round((w.zipr_mb_s / maxRate) * 100))}%`;
-      zRail.appendChild(zFill);
-
-      const bRail = document.createElement('div');
-      bRail.className = 'end-bar-rail';
-      const bFill = document.createElement('div');
-      bFill.className = 'end-bar-base';
-      bFill.style.width = `${Math.max(4, Math.round((w.sevenz_mb_s / maxRate) * 100))}%`;
-      bRail.appendChild(bFill);
-
-      bars.append(zRail, bRail);
-
-      const foot = document.createElement('div');
-      foot.className = 'end-foot';
-      foot.textContent = w.verified;
-
-      card.append(top, sub, metrics, bars, foot);
-      cardsEl.appendChild(card);
+function initRepl() {
+  const form = document.getElementById('replForm');
+  const input = document.getElementById('replInput');
+  document.querySelectorAll('.repl-key').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cmd = btn.dataset.cmd || 'bench';
+      input.value = '';
+      runReplCommand(cmd);
     });
-  }
-
-  if (data.scaling_100x) {
-    const s = data.scaling_100x;
-    if (solidTitleEl) solidTitleEl.textContent = s.title;
-    if (solidWorkloadEl) solidWorkloadEl.textContent = s.workload;
-    if (solidZiprEl) solidZiprEl.textContent = `${s.zipr_val.toFixed(4)}s`;
-    if (solid7zEl) solid7zEl.textContent = `${s.sevenz_val.toFixed(4)}s`;
-    if (solidVerifiedEl) solidVerifiedEl.textContent = s.verified;
-    if (solidSpeedTagEl) solidSpeedTagEl.textContent = `${s.speedup.toFixed(2)}×`;
-  }
-
-  const hp = data.hardware_proofs;
-  if (hp) {
-    if (amdahlFormulaEl && hp.amdahl_ceiling) {
-      amdahlFormulaEl.textContent = `${hp.amdahl_ceiling.formula}  (N = ${hp.amdahl_ceiling.N_cores} cores)`;
-    }
-    if (amdahlNoteEl && hp.amdahl_ceiling?.notes?.where_100x_is_real) {
-      amdahlNoteEl.textContent = `${hp.amdahl_ceiling.notes.where_100x_is_real} ${hp.amdahl_ceiling.notes.single_stream_tar_gz}`;
-    }
-    if (straceSpawnEl && typeof hp.process_spawn_min_ms === 'number') {
-      straceSpawnEl.textContent = `${hp.process_spawn_min_ms.toFixed(3)}ms`;
-    }
-    if (straceSpawnSubEl && typeof hp.process_spawn_median_ms === 'number') {
-      straceSpawnSubEl.textContent = `median ${hp.process_spawn_median_ms.toFixed(3)}ms (×10)`;
-    }
-
-    function renderStrace(key) {
-      const ds = hp[key];
-      if (!ds || !straceBodyEl) return;
-
-      straceTabs.forEach((btn) => {
-        btn.setAttribute('aria-selected', btn.dataset.strace === key ? 'true' : 'false');
-      });
-
-      straceZiprCallsEl.textContent = ds.zipr.total_calls.toLocaleString();
-      straceZiprSubEl.textContent = `${ds.zipr.total_errors} err · ${ds.zipr.kernel_wait_seconds}s sys`;
-      strace7zCallsEl.textContent = ds.sevenz.total_calls.toLocaleString();
-      strace7zSubEl.textContent = `${ds.sevenz.total_errors.toLocaleString()} err · ${ds.sevenz.kernel_wait_seconds}s sys`;
-
-      const names = [];
-      ds.zipr.top_syscalls.slice(0, 6).forEach((s) => {
-        if (!names.includes(s.syscall)) names.push(s.syscall);
-      });
-      ds.sevenz.top_syscalls.slice(0, 6).forEach((s) => {
-        if (!names.includes(s.syscall) && names.length < 7) names.push(s.syscall);
-      });
-
-      straceBodyEl.textContent = '';
-      names.forEach((name) => {
-        const zr = ds.zipr.top_syscalls.find((r) => r.syscall === name);
-        const s7 = ds.sevenz.top_syscalls.find((r) => r.syscall === name);
-
-        const tr = document.createElement('tr');
-        const tdName = document.createElement('td');
-        tdName.textContent = name;
-        const tdZCalls = document.createElement('td');
-        tdZCalls.textContent = zr ? zr.calls.toLocaleString() : '—';
-        const tdZTime = document.createElement('td');
-        tdZTime.textContent = zr ? `${(zr.seconds * 1000).toFixed(1)}ms` : '—';
-        const td7Calls = document.createElement('td');
-        td7Calls.textContent = s7 ? s7.calls.toLocaleString() : '—';
-        const td7Time = document.createElement('td');
-        td7Time.textContent = s7 ? `${(s7.seconds * 1000).toFixed(1)}ms` : '—';
-
-        tr.append(tdName, tdZCalls, tdZTime, td7Calls, td7Time);
-        straceBodyEl.appendChild(tr);
-      });
-    }
-
-    straceTabs.forEach((btn) => {
-      btn.addEventListener('click', () => renderStrace(btn.dataset.strace));
-    });
-    renderStrace(hp.zip_400_syscalls ? 'zip_400_syscalls' : 'tar_3000_syscalls');
-  }
+  });
+  form?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) return;
+    runReplCommand(input.value);
+    input.value = '';
+  });
+  runReplCommand('bench');
 }
 
-function initWorkbench() {
-  const containerTabsEl = document.getElementById('wb-container-tabs');
-  const filterInput = document.getElementById('wb-filter');
-  const crumbsEl = document.getElementById('wb-breadcrumbs');
-  const statsEl = document.getElementById('wb-stats');
-  const treeListEl = document.getElementById('wb-tree-list');
-  const listEl = document.getElementById('wb-list');
-  const previewEl = document.getElementById('wb-preview');
-  const selectedNameEl = document.getElementById('wb-selected-name');
-  const footprintFillEl = document.getElementById('wb-footprint-fill');
-  const footprintLabelEl = document.getElementById('wb-footprint-label');
-  const modeBtns = document.querySelectorAll('[data-wb-mode]');
+/* Race Plotter + Canvas2D 4-Core Oscilloscope */
+function getRaceItem(id) {
+  if (!state.bench) return null;
+  const found = state.bench.benchmarks.find((b) => b.id === id);
+  if (found) return found;
+  return state.bench.sustained_1gb.workloads.find((w) => w.id === id) || null;
+}
 
-  if (!containerTabsEl || !crumbsEl || !listEl || !previewEl) return;
+function getCssVar(name, fallback) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+}
 
-  let activeMountKey = 'zip';
-  let mountStack = ['zip'];
-  let activeScope = 'all';
-  let filterQuery = '';
-  let selectedId = WORKBENCH_ARCHIVES.zip.entries[0].id;
-  let mode = 'code';
+function drawCoreOscilloscope(item, progress) {
+  const canvas = document.getElementById('coreCanvas');
+  if (!canvas || !item) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
 
-  function render() {
-    const archive = WORKBENCH_ARCHIVES[activeMountKey] || WORKBENCH_ARCHIVES.zip;
-    const scopes = ['all', ...new Set(archive.entries.map((e) => e.scope))];
-    if (!scopes.includes(activeScope)) activeScope = 'all';
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(300, Math.round(rect.width || 1120));
+  const h = 118;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const scopedEntries =
-      activeScope === 'all'
-        ? archive.entries
-        : archive.entries.filter((e) => e.scope === activeScope);
-    const entries = filterWorkbenchEntries(scopedEntries, filterQuery);
+  ctx.clearRect(0, 0, w, h);
 
-    containerTabsEl.textContent = '';
-    for (const key of ['zip', 'rar5', 'iso', 'nested_zipr']) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'wb-archive-btn';
-      btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', activeMountKey === key ? 'true' : 'false');
-      btn.textContent = WORKBENCH_ARCHIVES[key].label;
-      btn.addEventListener('click', () => {
-        activeMountKey = key;
-        mountStack = key === 'nested_zipr' ? ['zip', 'nested_zipr'] : [key];
-        activeScope = 'all';
-        selectedId = WORKBENCH_ARCHIVES[key].entries[0].id;
-        render();
-      });
-      containerTabsEl.appendChild(btn);
-    }
+  const cAccent = getCssVar('--accent', '#6ea8ff');
+  const cBase = getCssVar('--canvas-base', '#5b677c');
+  const cTrack = getCssVar('--canvas-track', '#1b222e');
+  const cGrid = getCssVar('--grid-line', '#232b38');
+  const cMuted = getCssVar('--ink-muted', '#8b96a8');
 
-    crumbsEl.textContent = '';
-    mountStack.forEach((key, idx) => {
-      if (idx > 0) {
-        const sep = document.createElement('span');
-        sep.className = 'crumb-sep';
-        sep.textContent = '/';
-        crumbsEl.appendChild(sep);
-      }
-      const crumb = document.createElement('button');
-      crumb.type = 'button';
-      crumb.className = 'crumb-btn';
-      crumb.textContent = WORKBENCH_ARCHIVES[key].label;
-      crumb.addEventListener('click', () => {
-        activeMountKey = key;
-        mountStack = mountStack.slice(0, idx + 1);
-        activeScope = 'all';
-        selectedId = WORKBENCH_ARCHIVES[key].entries[0].id;
-        render();
-      });
-      crumbsEl.appendChild(crumb);
-    });
+  const labelW = 68;
+  const plotX = labelW;
+  const plotW = w - labelW - 8;
+  const maxT = Math.max(item.sevenz_val, item.zipr_val, 0.001);
+  const ziprFrac = Math.min(1, item.zipr_val / maxT);
 
-    statsEl.textContent = `${entries.length} entries · ${archive.meta}`;
+  const rows = [
+    { label: 'zR C0', type: 'zipr', start: 0, end: ziprFrac, gaps: 0.08 },
+    { label: 'zR C1', type: 'zipr', start: 0.02, end: ziprFrac * 0.96, gaps: 0.1 },
+    { label: 'zR C2', type: 'zipr', start: 0.03, end: ziprFrac * 0.98, gaps: 0.12 },
+    { label: 'zR C3', type: 'zipr', start: 0.01, end: ziprFrac * 0.94, gaps: 0.09 },
+    { label: 'BL C0', type: 'base', start: 0, end: 1.0, gaps: 0.05 },
+    { label: 'BL C1', type: 'base', start: 0.06, end: 0.85, gaps: 0.42 },
+  ];
 
-    treeListEl.textContent = '';
-    scopes.forEach((sc) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'tree-item';
-      btn.setAttribute('aria-selected', sc === activeScope ? 'true' : 'false');
-      btn.textContent = sc === 'all' ? './ (all entries)' : `${sc}/`;
-      btn.addEventListener('click', () => {
-        activeScope = sc;
-        render();
-      });
-      treeListEl.appendChild(btn);
-    });
+  const rowH = 13;
+  const gapY = 6;
+  const startY = 4;
 
-    listEl.textContent = '';
-    if (entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = 'No entries match this filter.';
-      listEl.appendChild(empty);
-      selectedNameEl.textContent = 'No selection';
-      previewEl.textContent = 'Clear the entry filter to inspect archive contents.';
-      if (footprintFillEl) footprintFillEl.style.width = '0%';
-      if (footprintLabelEl) footprintLabelEl.textContent = '0%';
-      return;
-    }
+  ctx.strokeStyle = cGrid;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const gx = Math.round(plotX + (plotW * i) / 4) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, h);
+    ctx.stroke();
+  }
 
-    const selected = entries.find((e) => e.id === selectedId) || entries[0];
-    selectedId = selected.id;
+  ctx.font = '500 11px "JetBrains Mono", monospace';
+  ctx.textBaseline = 'middle';
 
-    entries.forEach((entry) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'vfs-row';
-      btn.setAttribute('role', 'option');
-      btn.setAttribute('aria-selected', entry.id === selectedId ? 'true' : 'false');
+  rows.forEach((row, rIdx) => {
+    const y = startY + rIdx * (rowH + gapY);
+    ctx.fillStyle = row.type === 'zipr' ? cAccent : cMuted;
+    ctx.fillText(row.label, 0, y + rowH / 2);
 
-      const nameEl = document.createElement('span');
-      nameEl.className = entry.kind === 'mount' ? 'vfs-name is-mount' : 'vfs-name';
-      nameEl.textContent = entry.name;
+    ctx.fillStyle = cTrack;
+    ctx.fillRect(plotX, y, plotW, rowH);
 
-      const rawEl = document.createElement('span');
-      rawEl.textContent = entry.size;
-
-      const packedEl = document.createElement('span');
-      packedEl.textContent = entry.packed;
-
-      const codecEl = document.createElement('span');
-      codecEl.textContent = entry.codec;
-
-      const ratioEl = document.createElement('span');
-      ratioEl.textContent = formatRatioPct(entry.rawBytes, entry.packedBytes);
-
-      btn.append(nameEl, rawEl, packedEl, codecEl, ratioEl);
-      btn.addEventListener('click', () => {
-        if (entry.kind === 'mount' && selectedId === entry.id && entry.target) {
-          activeMountKey = entry.target;
-          if (!mountStack.includes(entry.target)) {
-            mountStack.push(entry.target);
-          }
-          activeScope = 'all';
-          selectedId = WORKBENCH_ARCHIVES[activeMountKey].entries[0].id;
-        } else {
-          selectedId = entry.id;
+    const maxDraw = Math.min(row.end, progress);
+    if (maxDraw > row.start) {
+      const segs = 28;
+      ctx.fillStyle = row.type === 'zipr' ? cAccent : cBase;
+      for (let s = 0; s < segs; s++) {
+        const s0 = s / segs;
+        const s1 = (s + 0.88) / segs;
+        if (s1 < row.start || s0 > maxDraw) continue;
+        const hash = Math.sin((rIdx + 1) * 31.7 + s * 12.9) * 0.5 + 0.5;
+        if (hash < row.gaps) continue;
+        const cx0 = plotX + Math.max(s0, row.start) * plotW;
+        const cx1 = plotX + Math.min(s1, maxDraw) * plotW;
+        if (cx1 > cx0) {
+          ctx.fillRect(cx0, y, cx1 - cx0, rowH);
         }
-        render();
-      });
-      listEl.appendChild(btn);
-    });
-
-    modeBtns.forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.wbMode === mode ? 'true' : 'false');
-    });
-
-    const ratio = formatRatioPct(selected.rawBytes, selected.packedBytes);
-    if (footprintFillEl) footprintFillEl.style.width = ratio;
-    if (footprintLabelEl) footprintLabelEl.textContent = `${selected.packed} / ${selected.size} (${ratio})`;
-
-    selectedNameEl.textContent = selected.name;
-    previewEl.textContent = selected[mode] || selected.code;
-  }
-
-  modeBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      mode = btn.dataset.wbMode;
-      render();
-    });
+      }
+    }
   });
 
-  if (filterInput) {
-    filterInput.addEventListener('input', (e) => {
-      filterQuery = e.target.value;
-      render();
-    });
-  }
-
-  render();
+  const sx = plotX + progress * plotW;
+  ctx.strokeStyle = cAccent;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(sx, 0);
+  ctx.lineTo(sx, h);
+  ctx.stroke();
 }
 
-function initBenchmarks(data) {
-  const tabsEl = document.getElementById('bench-tabs');
-  const titleEl = document.getElementById('bench-focus-title');
-  const workloadEl = document.getElementById('bench-focus-workload');
-  const speedupEl = document.getElementById('bench-focus-speedup');
-  const ziprTimeEl = document.getElementById('bench-zipr-time');
-  const sevenzTimeEl = document.getElementById('bench-7z-time');
-  const baselineLabelEl = document.getElementById('bench-baseline-label');
-  const ziprBarEl = document.getElementById('bench-zipr-bar');
-  const sevenzBarEl = document.getElementById('bench-7z-bar');
-  const cmdEl = document.getElementById('bench-focus-cmd');
-  const verifiedEl = document.getElementById('bench-focus-verified');
-  const ledgerBodyEl = document.getElementById('bench-ledger-body');
-  const codecLanesEl = document.getElementById('codec-lanes');
-  const envEl = document.getElementById('bench-env-summary');
-  const heroReceiptEl = document.getElementById('hero-receipt-label');
-  const benchCiLinkEl = document.getElementById('bench-ci-link');
-  const footerCiLinkEl = document.getElementById('footer-ci-link');
-  const navDownloadEl = document.getElementById('nav-download-link');
-  const heroDownloadEl = document.getElementById('hero-download-link');
+function renderRace() {
+  const item = getRaceItem(state.raceId);
+  if (!item) return;
+  const maxT = Math.max(item.sevenz_val, item.zipr_val, 0.001);
+  const currentT = maxT * state.scrubPct;
 
-  if (!data || !Array.isArray(data.benchmarks) || data.benchmarks.length === 0) return;
+  document.getElementById('raceWorkload').textContent = item.workload;
+  document.getElementById('raceBaseline').textContent = `vs ${item.baseline}`;
+  document.getElementById('scrubTime').textContent = formatSeconds(currentT);
+  document.getElementById('raceSpeedup').textContent = `${item.speedup.toFixed(2)}× faster`;
+  document.getElementById('baseLaneName').textContent = item.baseline;
 
-  const zip1gb = data.sustained_1gb?.workloads?.find((w) => w.id === 'zip_1gib_extract');
-  if (zip1gb) {
-    const vEl = document.getElementById('hero-stat-1gb');
-    const sEl = document.getElementById('hero-stat-1gb-sub');
-    if (vEl) vEl.textContent = `${zip1gb.zipr_mb_s.toFixed(1)} MiB/s`;
-    if (sEl) sEl.textContent = `${formatSeconds(zip1gb.zipr_val)} vs ${formatSeconds(zip1gb.sevenz_val)} · ${zip1gb.speedup.toFixed(2)}×`;
+  document.getElementById('tick25').textContent = formatSeconds(maxT * 0.25);
+  document.getElementById('tick50').textContent = formatSeconds(maxT * 0.5);
+  document.getElementById('tick75').textContent = formatSeconds(maxT * 0.75);
+  document.getElementById('tick100').textContent = formatSeconds(maxT);
+
+  const zDone = currentT >= item.zipr_val;
+  const bDone = currentT >= item.sevenz_val;
+  const zPct = Math.min(100, (Math.min(currentT, item.zipr_val) / maxT) * 100);
+  const bPct = Math.min(100, (Math.min(currentT, item.sevenz_val) / maxT) * 100);
+
+  document.getElementById('ziprBarFill').style.width = `${zPct}%`;
+  document.getElementById('baseBarFill').style.width = `${bPct}%`;
+
+  document.getElementById('ziprLaneStat').textContent = zDone
+    ? `${formatSeconds(item.zipr_val)} · Done`
+    : `${formatSeconds(currentT)} / ${formatSeconds(item.zipr_val)}`;
+  document.getElementById('baseLaneStat').textContent = bDone
+    ? `${formatSeconds(item.sevenz_val)} · Done`
+    : `${formatSeconds(currentT)} / ${formatSeconds(item.sevenz_val)}`;
+
+  const needle = document.getElementById('rulerNeedle');
+  needle.style.left = `${(state.scrubPct * 100).toFixed(2)}%`;
+
+  const shell = document.getElementById('rulerShell');
+  shell?.setAttribute('aria-valuenow', String(Math.round(state.scrubPct * 100)));
+
+  drawCoreOscilloscope(item, state.scrubPct);
+}
+
+function stopRacePlay() {
+  state.playing = false;
+  if (state.rafId) {
+    cancelAnimationFrame(state.rafId);
+    state.rafId = null;
   }
+  const btn = document.getElementById('playRaceBtn');
+  if (btn) btn.textContent = 'Play race';
+}
 
-  const zipRow = data.benchmarks.find((b) => b.id === 'normal_zip_extract');
-  const rarRow = data.benchmarks.find((b) => b.id === 'rar5_extract');
-  const packRow = data.benchmarks.find((b) => b.id === 'parallel_zip_pack');
+function startRacePlay() {
+  stopRacePlay();
+  state.playing = true;
+  state.scrubPct = 0;
+  const btn = document.getElementById('playRaceBtn');
+  if (btn) btn.textContent = 'Stop';
+  const durationMs = 2400;
+  const start = performance.now();
 
-  const setSpec = (idX, idSub, row) => {
-    const elX = document.getElementById(idX);
-    const elSub = document.getElementById(idSub);
-    if (elX && row) elX.textContent = `${row.speedup.toFixed(2)}×`;
-    if (elSub && row) elSub.textContent = `${formatSeconds(row.zipr_val)} vs ${formatSeconds(row.sevenz_val)}`;
+  const step = (now) => {
+    if (!state.playing) return;
+    const p = Math.min(1, (now - start) / durationMs);
+    state.scrubPct = p;
+    renderRace();
+    if (p < 1) {
+      state.rafId = requestAnimationFrame(step);
+    } else {
+      stopRacePlay();
+    }
   };
-  setSpec('hero-stat-zip-x', 'hero-stat-zip', zipRow);
-  setSpec('hero-stat-pack-x', 'hero-stat-pack', packRow);
-  setSpec('hero-stat-rar-x', 'hero-stat-rar', rarRow);
-
-  if (data.scaling_100x) {
-    const tx = document.getElementById('hero-stat-tail-x');
-    const ts = document.getElementById('hero-stat-tail');
-    if (tx) tx.textContent = `${data.scaling_100x.speedup.toFixed(2)}×`;
-    if (ts) ts.textContent = `${data.scaling_100x.zipr_val.toFixed(4)}s vs ${data.scaling_100x.sevenz_val.toFixed(4)}s`;
-  }
-
-  if (data.ci_url) {
-    [benchCiLinkEl, footerCiLinkEl, navDownloadEl, heroDownloadEl].forEach((a) => {
-      if (a) a.href = data.ci_url;
-    });
-  }
-  if (benchCiLinkEl && data.ci_run_id) {
-    benchCiLinkEl.textContent = `Inspect CI Run #${data.ci_run_id}`;
-  }
-  if (heroReceiptEl && data.environment && data.ci_run_id) {
-    const cpuShort = data.environment.cpu_model
-      .replace('Intel(R) ', '')
-      .replace(' 80-Core Processor', '')
-      .replace(' 64-Core Processor', '')
-      .toUpperCase();
-    heroReceiptEl.textContent = `${cpuShort} · ${data.environment.logical_cores} CORES · CI #${data.ci_run_id}`;
-  }
-  if (envEl && data.environment) {
-    const tools = [data.versions?.zipr, data.versions?.['7z'], data.versions?.unrar]
-      .filter((t) => t && t !== 'none' && t !== 'unknown')
-      .map((t) => t.split(' : ')[0].split('  ')[0].trim())
-      .join(' vs ');
-    envEl.textContent = `Measured on ${data.environment.cpu_model} (${data.environment.logical_cores} logical cores, ${data.environment.os}) · ${tools}.`;
-  }
-
-  let activeId = data.benchmarks[0].id;
-
-  function renderActive(item) {
-    activeId = item.id;
-    titleEl.textContent = item.title;
-    workloadEl.textContent = item.workload;
-    speedupEl.textContent = `${item.speedup.toFixed(2)}× faster`;
-    ziprTimeEl.textContent = formatSeconds(item.zipr_val);
-    sevenzTimeEl.textContent = formatSeconds(item.sevenz_val);
-    baselineLabelEl.textContent = item.baseline || '7-Zip 26.00 (x64)';
-    const { sevenzPct, ziprPct } = computeBarWidths(item.sevenz_val, item.zipr_val);
-    ziprBarEl.style.width = `${ziprPct}%`;
-    sevenzBarEl.style.width = `${sevenzPct}%`;
-    cmdEl.textContent = item.command;
-    verifiedEl.textContent = item.verified;
-
-    tabsEl.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.benchId === activeId ? 'true' : 'false');
-    });
-
-    ledgerBodyEl.querySelectorAll('tr').forEach((tr) => {
-      tr.classList.toggle('is-active', tr.dataset.benchId === activeId);
-    });
-  }
-
-  tabsEl.textContent = '';
-  ledgerBodyEl.textContent = '';
-
-  data.benchmarks.forEach((item) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tab-btn';
-    btn.setAttribute('role', 'tab');
-    btn.dataset.benchId = item.id;
-    const labelSpan = document.createElement('span');
-    labelSpan.textContent = item.tab;
-    const speedSpan = document.createElement('span');
-    speedSpan.className = 'tab-btn-x';
-    speedSpan.textContent = `${item.speedup.toFixed(2)}×`;
-    btn.append(labelSpan, speedSpan);
-    btn.addEventListener('click', () => renderActive(item));
-    tabsEl.appendChild(btn);
-
-    const tr = document.createElement('tr');
-    tr.dataset.benchId = item.id;
-    tr.style.cursor = 'pointer';
-    tr.addEventListener('click', () => renderActive(item));
-
-    const titleTd = document.createElement('td');
-    titleTd.textContent = item.title;
-
-    const workTd = document.createElement('td');
-    workTd.textContent = item.workload;
-
-    const baseTd = document.createElement('td');
-    baseTd.className = 'mono-num';
-    baseTd.textContent = formatSeconds(item.sevenz_val);
-    const baseTag = document.createElement('span');
-    baseTag.className = 'base-tool-tag';
-    baseTag.textContent = item.baseline || '7-Zip 26.00 (x64)';
-    baseTd.appendChild(baseTag);
-
-    const ziprTd = document.createElement('td');
-    ziprTd.className = 'mono-num';
-    ziprTd.textContent = formatSeconds(item.zipr_val);
-
-    const speedTd = document.createElement('td');
-    speedTd.className = 'speed-col';
-    speedTd.textContent = `${item.speedup.toFixed(2)}×`;
-
-    const verTd = document.createElement('td');
-    verTd.textContent = item.verified;
-
-    tr.append(titleTd, workTd, baseTd, ziprTd, speedTd, verTd);
-    ledgerBodyEl.appendChild(tr);
-  });
-
-  if (codecLanesEl && Array.isArray(data.codecs_16mb)) {
-    codecLanesEl.textContent = '';
-    const maxDec = Math.max(...data.codecs_16mb.map((c) => c.decompress_mb_s), 1);
-    data.codecs_16mb.forEach((codec) => {
-      const row = document.createElement('div');
-      row.className = 'codec-lane-row';
-
-      const top = document.createElement('div');
-      top.className = 'codec-lane-top';
-
-      const name = document.createElement('span');
-      name.textContent = `${codec.codec} (${codec.packed})`;
-
-      const val = document.createElement('span');
-      val.className = 'codec-lane-val';
-      val.textContent = `${codec.decompress_mb_s.toLocaleString()} MB/s dec · ${codec.compress_mb_s.toLocaleString()} MB/s enc`;
-
-      top.append(name, val);
-
-      const bar = document.createElement('div');
-      bar.className = 'codec-lane-bar';
-      const fill = document.createElement('div');
-      fill.className = 'codec-lane-fill';
-      fill.style.width = `${computeCodecBarWidth(codec.decompress_mb_s, maxDec)}%`;
-      bar.appendChild(fill);
-
-      row.append(top, bar);
-      codecLanesEl.appendChild(row);
-    });
-  }
-
-  initEnduranceAndProofs(data);
-  initHeroInstrument(data.benchmarks);
-  renderActive(data.benchmarks[0]);
+  state.rafId = requestAnimationFrame(step);
 }
 
-function initFormats(formats) {
-  const tabsEl = document.getElementById('format-tabs');
-  const searchEl = document.getElementById('format-search');
-  const bodyEl = document.getElementById('format-ledger-body');
-  const emptyEl = document.getElementById('format-empty');
-  const countLabelEl = document.getElementById('format-count-label');
-
-  if (!Array.isArray(formats) || !tabsEl || !bodyEl) return;
-
-  const counts = countByCategory(formats);
-  let activeCategory = 'ALL';
-  let query = '';
-
-  function renderRows() {
-    const filtered = filterFormats(formats, activeCategory, query);
-    countLabelEl.textContent = `${filtered.length} of ${formats.length} formats`;
-    bodyEl.textContent = '';
-    emptyEl.hidden = filtered.length > 0;
-
-    filtered.forEach((fmt) => {
-      const tr = document.createElement('tr');
-
-      const caps = [];
-      if (fmt.read) caps.push('Read');
-      if (fmt.write) caps.push('Write');
-      if (fmt.encryption) caps.push('Encrypt');
-      if (fmt.solid) caps.push('Solid');
-
-      const nameTd = document.createElement('td');
-      nameTd.className = 'fmt-name';
-      nameTd.textContent = fmt.name;
-
-      const extTd = document.createElement('td');
-      extTd.className = 'fmt-ext';
-      extTd.textContent = (fmt.extensions || []).slice(0, 4).map((e) => `.${e}`).join(' ');
-
-      const capsTd = document.createElement('td');
-      capsTd.className = 'fmt-caps';
-      capsTd.textContent = caps.join(' · ');
-
-      const notesTd = document.createElement('td');
-      notesTd.textContent = fmt.notes;
-
-      tr.append(nameTd, extTd, capsTd, notesTd);
-      bodyEl.appendChild(tr);
-    });
-  }
-
-  tabsEl.textContent = '';
-  Object.entries(CATEGORY_LABELS).forEach(([catKey, label]) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tab-btn';
-    btn.setAttribute('role', 'tab');
-    btn.dataset.category = catKey;
-    btn.textContent = `${label} (${counts[catKey] || 0})`;
-    btn.setAttribute('aria-selected', catKey === activeCategory ? 'true' : 'false');
-    btn.addEventListener('click', () => {
-      activeCategory = catKey;
-      tabsEl.querySelectorAll('.tab-btn').forEach((b) => {
-        b.setAttribute('aria-selected', b.dataset.category === activeCategory ? 'true' : 'false');
+function initRace() {
+  document.querySelectorAll('.race-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      stopRacePlay();
+      state.raceId = tab.dataset.race || 'normal_zip_extract';
+      state.scrubPct = 1;
+      document.querySelectorAll('.race-tab').forEach((t) => {
+        const active = t === tab;
+        t.classList.toggle('active', active);
+        t.setAttribute('aria-selected', String(active));
       });
-      renderRows();
+      renderRace();
     });
-    tabsEl.appendChild(btn);
   });
 
-  if (searchEl) {
-    searchEl.addEventListener('input', (e) => {
-      query = e.target.value;
-      renderRows();
+  const playBtn = document.getElementById('playRaceBtn');
+  playBtn?.addEventListener('click', () => {
+    if (state.playing) stopRacePlay();
+    else startRacePlay();
+  });
+
+  const shell = document.getElementById('rulerShell');
+  let dragging = false;
+  const updateFromClientX = (clientX) => {
+    const track = shell.querySelector('.ruler-track');
+    const r = track.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    state.scrubPct = pct;
+    renderRace();
+  };
+
+  shell?.addEventListener('pointerdown', (e) => {
+    stopRacePlay();
+    dragging = true;
+    shell.setPointerCapture?.(e.pointerId);
+    updateFromClientX(e.clientX);
+  });
+  shell?.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    updateFromClientX(e.clientX);
+  });
+  shell?.addEventListener('pointerup', () => { dragging = false; });
+  shell?.addEventListener('pointercancel', () => { dragging = false; });
+  shell?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') {
+      stopRacePlay();
+      state.scrubPct = Math.max(0, state.scrubPct - 0.05);
+      renderRace();
+    } else if (e.key === 'ArrowRight') {
+      stopRacePlay();
+      state.scrubPct = Math.min(1, state.scrubPct + 0.05);
+      renderRace();
+    }
+  });
+
+  window.addEventListener('resize', () => renderRace());
+  renderRace();
+}
+
+/* Band 3: 28-Chunk Solid Matrix + SVG Jump Arc */
+function renderSeekSvg(idx) {
+  const cellsG = document.getElementById('svgArcCells');
+  const arc = document.getElementById('svgJumpArc');
+  const dot = document.getElementById('svgJumpDot');
+  const label = document.getElementById('svgArcLabel');
+  if (!cellsG || !arc || !dot || !label) return;
+
+  const startX = 16;
+  const totalW = 1018;
+  const cellW = totalW / 28;
+  const accent = getCssVar('--accent', '#6ea8ff');
+  const skippedColor = getCssVar('--track', '#1d2430');
+  const restColor = getCssVar('--border-strong', '#323d4f');
+
+  cellsG.innerHTML = Array.from({ length: 28 }, (_, i) => {
+    const x = startX + i * cellW + 2;
+    const isTarget = i === idx;
+    const isSkipped = i < idx;
+    const fill = isTarget ? accent : isSkipped ? skippedColor : restColor;
+    const y = isTarget ? 64 : 74;
+    const h = isTarget ? 30 : 18;
+    return `<rect x="${x.toFixed(1)}" y="${y}" width="${(cellW - 4).toFixed(1)}" height="${h}" rx="2" fill="${fill}" />`;
+  }).join('');
+
+  const targetX = startX + idx * cellW + cellW / 2;
+  const tailX = 1095;
+  const midX = (targetX + tailX) / 2;
+  arc.setAttribute('d', `M ${tailX} 64 C ${tailX} 16, ${midX.toFixed(1)} 16, ${targetX.toFixed(1)} 62`);
+  dot.setAttribute('cx', targetX.toFixed(1));
+  dot.setAttribute('cy', '62');
+  label.textContent = `O(1) TAIL DIR JUMP → CHUNK ${String(idx).padStart(2, '0')} (${idx === 27 ? '441.75× measured' : 'proportional est.'})`;
+}
+
+function selectSeekChunk(idx) {
+  state.seekIdx = idx;
+  document.querySelectorAll('.seek-cell').forEach((c) => {
+    c.classList.toggle('active', Number(c.dataset.idx) === idx);
+  });
+
+  const scaling = state.bench?.scaling_100x;
+  if (!scaling) return;
+  const isMeasured = idx === 27;
+  const sevenzSec = isMeasured ? scaling.sevenz_val : (scaling.sevenz_val * (idx + 1)) / 28;
+  const speedup = isMeasured ? scaling.speedup : sevenzSec / scaling.zipr_val;
+  const scannedMiB = (((idx + 1) / 28) * (scaling.sizes.sevenz_bytes / (1024 * 1024))).toFixed(1);
+
+  document.getElementById('seekChunkVal').textContent = `pkg_${String(idx).padStart(2, '0')}/file_${String(idx * 100 + 99).padStart(4, '0')}.txt`;
+  document.getElementById('seekStatusNote').textContent = isMeasured
+    ? `Measured in CI Run #${state.bench.ci_run_id} (131,107 bytes verified)`
+    : `Estimated linearly from chunk 27 measurement (0..${idx} solid scan)`;
+  document.getElementById('seek7zVal').textContent = `${sevenzSec.toFixed(4)}s`;
+  document.getElementById('seek7zNote').textContent = `Decodes ~${scannedMiB} MiB of solid stream`;
+  document.getElementById('seekZiprVal').textContent = `${scaling.zipr_val.toFixed(4)}s`;
+  document.getElementById('seekSpeedupVal').textContent = `${speedup.toFixed(2)}×`;
+
+  renderSeekSvg(idx);
+}
+
+function initSeekMatrix() {
+  const grid = document.getElementById('seekGrid');
+  if (!grid) return;
+  grid.innerHTML = Array.from({ length: 28 }, (_, i) => {
+    const label = String(i).padStart(2, '0');
+    const cls = i === 27 ? 'seek-cell measured active' : 'seek-cell';
+    return `<button type="button" class="${cls}" data-idx="${i}" aria-label="Select chunk ${label}">${label}</button>`;
+  }).join('');
+
+  grid.querySelectorAll('.seek-cell').forEach((btn) => {
+    btn.addEventListener('click', () => selectSeekChunk(Number(btn.dataset.idx)));
+  });
+
+  selectSeekChunk(27);
+}
+
+/* Band 4: Proof Sheet Tabs */
+function renderSheet() {
+  const panel = document.getElementById('sheetPanel');
+  if (!panel || !state.bench) return;
+
+  if (state.sheet === 'bench') {
+    const rows = state.bench.benchmarks.map((r) => {
+      const { sevenzPct, ziprPct } = computeBarWidths(r.sevenz_val, r.zipr_val);
+      return `
+        <tr>
+          <td>
+            <strong>${escapeHtml(r.title)}</strong>
+            <span class="sub-detail">${escapeHtml(r.workload)} · vs ${escapeHtml(r.baseline)}</span>
+          </td>
+          <td class="num">${formatSeconds(r.sevenz_val)}</td>
+          <td class="num win">${formatSeconds(r.zipr_val)}</td>
+          <td>
+            <div class="mini-bars" aria-hidden="true">
+              <div class="mini-track"><div class="mini-fill-z" style="width:${ziprPct}%"></div></div>
+              <div class="mini-track"><div class="mini-fill-b" style="width:${sevenzPct}%"></div></div>
+            </div>
+          </td>
+          <td class="num win">${r.speedup.toFixed(2)}×</td>
+        </tr>`;
+    }).join('');
+
+    const gigRows = state.bench.sustained_1gb.workloads.map((w) => {
+      const { sevenzPct, ziprPct } = computeBarWidths(w.sevenz_val, w.zipr_val);
+      return `
+        <tr>
+          <td>
+            <strong>${escapeHtml(w.title)}</strong>
+            <span class="sub-detail">${escapeHtml(w.workload)} · ${w.zipr_mb_s} MiB/s vs ${w.sevenz_mb_s} MiB/s</span>
+          </td>
+          <td class="num">${formatSeconds(w.sevenz_val)}</td>
+          <td class="num win">${formatSeconds(w.zipr_val)}</td>
+          <td>
+            <div class="mini-bars" aria-hidden="true">
+              <div class="mini-track"><div class="mini-fill-z" style="width:${ziprPct}%"></div></div>
+              <div class="mini-track"><div class="mini-fill-b" style="width:${sevenzPct}%"></div></div>
+            </div>
+          </td>
+          <td class="num win">${w.speedup.toFixed(2)}×</td>
+        </tr>`;
+    }).join('');
+
+    panel.innerHTML = `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Workload</th>
+              <th class="num">Baseline</th>
+              <th class="num">zipR</th>
+              <th>Wall Time Ratio</th>
+              <th class="num">Speedup</th>
+            </tr>
+          </thead>
+          <tbody>${rows}${gigRows}</tbody>
+        </table>
+      </div>`;
+  } else if (state.sheet === 'bounds') {
+    const rows = state.bench.hardware_proofs.per_format_bounds.map((b) => `
+      <tr>
+        <td>
+          <strong>${escapeHtml(b.domain)}</strong>
+          <span class="sub-detail">${escapeHtml(b.limiting_constraint)}</span>
+        </td>
+        <td class="num">${b.t_min_s.toFixed(4)}s</td>
+        <td class="num">${b.zipr_s.toFixed(4)}s</td>
+        <td class="num win">${b.achieved_speedup.toFixed(2)}×</td>
+        <td class="num">${b.theoretical_max_speedup.toFixed(2)}×</td>
+        <td class="num">${b.efficiency_vs_floor_pct.toFixed(1)}%</td>
+      </tr>`).join('');
+
+    panel.innerHTML = `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Domain &amp; Limiting Constraint</th>
+              <th class="num">T_min Floor</th>
+              <th class="num">zipR Time</th>
+              <th class="num">Achieved</th>
+              <th class="num">S_max</th>
+              <th class="num">Eff. vs Floor</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  } else if (state.sheet === 'codecs') {
+    const maxDec = Math.max(...state.bench.codecs_16mb.map((c) => c.decompress_mb_s));
+    const rows = state.bench.codecs_16mb.map((c) => {
+      const pct = computeCodecBarWidth(c.decompress_mb_s, maxDec);
+      return `
+        <tr>
+          <td><strong>${escapeHtml(c.codec)}</strong></td>
+          <td class="num">${c.compress_mb_s.toFixed(1)} MB/s</td>
+          <td class="num win">${c.decompress_mb_s.toFixed(1)} MB/s</td>
+          <td>
+            <div class="mini-track" style="min-width:140px"><div class="mini-fill-z" style="width:${pct}%"></div></div>
+          </td>
+          <td class="num">${c.ratio_pct.toFixed(1)}%</td>
+          <td class="num">${escapeHtml(c.packed)}</td>
+        </tr>`;
+    }).join('');
+
+    panel.innerHTML = `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Codec (16 MiB)</th>
+              <th class="num">Compress</th>
+              <th class="num">Decompress</th>
+              <th>Decode Throughput</th>
+              <th class="num">Ratio</th>
+              <th class="num">Packed Size</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  } else if (state.sheet === 'syscalls') {
+    const z4 = state.bench.hardware_proofs.zip_400_syscalls;
+    const t3 = state.bench.hardware_proofs.tar_3000_syscalls;
+    const makeRows = (side) => side.top_syscalls.slice(0, 5).map((s) => `
+      <tr>
+        <td><code>${escapeHtml(s.syscall)}</code></td>
+        <td class="num">${s.calls.toLocaleString()}</td>
+        <td class="num">${s.pct_time.toFixed(1)}%</td>
+      </tr>`).join('');
+
+    panel.innerHTML = `
+      <div class="dual-grid">
+        <div class="dual-cell">
+          <div class="mono-meta">STRACE -F -C // 400 .ZIP EXTRACT</div>
+          <div class="dual-kpi">
+            <strong>8.46×</strong>
+            <span class="mono-meta">fewer syscalls (${z4.zipr.total_calls.toLocaleString()} vs ${z4.sevenz.total_calls.toLocaleString()})</span>
+          </div>
+          <table class="data-table compact">
+            <thead><tr><th>zipR syscall</th><th class="num">Calls</th><th class="num">Share</th></tr></thead>
+            <tbody>${makeRows(z4.zipr)}</tbody>
+          </table>
+        </div>
+        <div class="dual-cell">
+          <div class="mono-meta">STRACE -F -C // 3,000 .TAR EXTRACT</div>
+          <div class="dual-kpi">
+            <strong>4.70×</strong>
+            <span class="mono-meta">fewer syscalls (${t3.zipr.total_calls.toLocaleString()} vs ${t3.sevenz.total_calls.toLocaleString()})</span>
+          </div>
+          <table class="data-table compact">
+            <thead><tr><th>zipR syscall</th><th class="num">Calls</th><th class="num">Share</th></tr></thead>
+            <tbody>${makeRows(t3.zipr)}</tbody>
+          </table>
+        </div>
+      </div>`;
+  } else if (state.sheet === 'safety') {
+    const cards = state.bench.edge_case_checks.checks.map((c) => `
+      <div class="safety-cell">
+        <span class="safety-pass">[PASS]</span>
+        <div class="safety-name">${escapeHtml(c.name)}</div>
+        <div class="safety-detail">${escapeHtml(c.detail)}</div>
+      </div>`).join('');
+    panel.innerHTML = `<div class="safety-grid">${cards}</div>`;
+  }
+}
+
+function initSheets() {
+  document.querySelectorAll('.sheet-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      state.sheet = tab.dataset.sheet || 'bench';
+      document.querySelectorAll('.sheet-tab').forEach((t) => {
+        const active = t === tab;
+        t.classList.toggle('active', active);
+        t.setAttribute('aria-selected', String(active));
+      });
+      renderSheet();
+    });
+  });
+  renderSheet();
+}
+
+/* Band 5: Archive & Hex Inspector */
+function getActiveEntries() {
+  const fixture = ARCHIVE_FIXTURES[state.archiveKey];
+  if (state.archiveKey === 'zipr' && state.nestedMounted) {
+    const nested = fixture.entries.find((e) => e.isNested);
+    return nested?.children || [];
+  }
+  return fixture.entries;
+}
+
+function renderInspector() {
+  const fixture = ARCHIVE_FIXTURES[state.archiveKey];
+  const rawEntries = getActiveEntries();
+  const entries = filterWorkbenchEntries(rawEntries, state.inspQuery);
+  const bc = document.getElementById('inspBreadcrumb');
+  bc.textContent = state.nestedMounted && state.archiveKey === 'zipr'
+    ? `root / ${fixture.label} / inner/pkg_27.zipr  (click tab to exit)`
+    : `root / ${fixture.label}`;
+
+  if (state.inspIdx >= entries.length) state.inspIdx = 0;
+
+  const listEl = document.getElementById('inspList');
+  if (!entries.length) {
+    listEl.innerHTML = `<div class="insp-row"><span class="insp-row-meta">No entries match "${escapeHtml(state.inspQuery)}"</span></div>`;
+  } else {
+    listEl.innerHTML = entries.map((e, i) => `
+      <button type="button" class="insp-row ${i === state.inspIdx ? 'active' : ''}" data-idx="${i}">
+        <span class="insp-row-name">${escapeHtml(e.name)}${e.isNested ? ' ↳' : ''}</span>
+        <span class="insp-row-meta">${escapeHtml(e.codec)} · ${e.rawBytes.toLocaleString()} B · ratio ${formatRatioPct(e.rawBytes, e.packedBytes)}</span>
+      </button>`).join('');
+
+    listEl.querySelectorAll('.insp-row').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.idx);
+        const item = entries[idx];
+        if (item?.isNested && state.inspIdx === idx) {
+          state.nestedMounted = true;
+          state.inspIdx = 0;
+          renderInspector();
+          return;
+        }
+        state.inspIdx = idx;
+        renderInspector();
+      });
+      btn.addEventListener('dblclick', () => {
+        const idx = Number(btn.dataset.idx);
+        const item = entries[idx];
+        if (item?.isNested) {
+          state.nestedMounted = true;
+          state.inspIdx = 0;
+          renderInspector();
+        }
+      });
     });
   }
 
-  renderRows();
+  const sel = entries[state.inspIdx];
+  const nameEl = document.getElementById('inspSelectedName');
+  const codeEl = document.getElementById('inspCode');
+  if (!sel) {
+    nameEl.textContent = '—';
+    codeEl.textContent = 'No entry selected.';
+    return;
+  }
+
+  nameEl.textContent = sel.name;
+  if (state.inspMode === 'preview') {
+    codeEl.textContent = sel.preview;
+  } else if (state.inspMode === 'hex') {
+    codeEl.textContent = makeHexDump(sel.preview, sel.offset);
+  } else {
+    codeEl.textContent = [
+      `Entry:       ${sel.name}`,
+      `Archive:     ${fixture.label}`,
+      `Codec:       ${sel.codec}`,
+      `Offset:      ${sel.offset}`,
+      `Raw bytes:   ${sel.rawBytes.toLocaleString()}`,
+      `Packed:      ${sel.packedBytes.toLocaleString()} (${formatRatioPct(sel.rawBytes, sel.packedBytes)})`,
+      `Checksum:    ${sel.crc}`,
+      `Nested:      ${sel.isNested ? 'yes (double-click to mount)' : 'no'}`,
+    ].join('\n');
+  }
 }
 
+function initInspector() {
+  document.querySelectorAll('.insp-arc').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.archiveKey = btn.dataset.archive || 'zip';
+      state.nestedMounted = false;
+      state.inspIdx = 0;
+      document.querySelectorAll('.insp-arc').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      renderInspector();
+    });
+  });
+
+  document.querySelectorAll('.insp-mode').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.inspMode = btn.dataset.mode || 'preview';
+      document.querySelectorAll('.insp-mode').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      renderInspector();
+    });
+  });
+
+  document.getElementById('inspSearch')?.addEventListener('input', (e) => {
+    state.inspQuery = e.target.value;
+    state.inspIdx = 0;
+    renderInspector();
+  });
+
+  renderInspector();
+}
+
+/* Band 6: 59-Format Ledger */
+function renderFormats() {
+  const filtered = filterFormats(state.formats, state.fmtCat, state.fmtQuery);
+  document.getElementById('fmtCountLabel').textContent = `Showing ${filtered.length} of ${state.formats.length} formats`;
+
+  const grid = document.getElementById('fmtGrid');
+  if (!filtered.length) {
+    grid.innerHTML = `<div class="fmt-empty">No format matches "${escapeHtml(state.fmtQuery)}".</div>`;
+    return;
+  }
+
+  grid.innerHTML = filtered.map((f) => {
+    const flags = [
+      f.read ? 'R' : '·',
+      f.write ? 'W' : '·',
+      f.encryption ? 'E' : '·',
+      f.solid ? 'S' : '·',
+    ].join('');
+    const exts = (f.extensions || []).map((x) => `.${x}`).join(' ');
+    return `
+      <article class="fmt-card">
+        <div class="fmt-top">
+          <span class="fmt-name">${escapeHtml(f.name)}</span>
+          <span class="fmt-flags" title="Read / Write / Encrypt / Solid">${flags}</span>
+        </div>
+        <div class="fmt-exts">${escapeHtml(exts)}</div>
+        <div class="fmt-notes">${escapeHtml(f.notes || '')}</div>
+      </article>`;
+  }).join('');
+}
+
+function initFormats() {
+  const counts = countByCategory(state.formats);
+  const tabsEl = document.getElementById('fmtTabs');
+  const order = Object.keys(CATEGORY_LABELS);
+  tabsEl.innerHTML = order.map((cat) => {
+    const label = CATEGORY_LABELS[cat];
+    const count = counts[cat] || 0;
+    const active = cat === state.fmtCat;
+    return `<button type="button" class="fmt-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active}" data-cat="${cat}">${escapeHtml(label)} (${count})</button>`;
+  }).join('');
+
+  tabsEl.querySelectorAll('.fmt-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.fmtCat = btn.dataset.cat || 'ALL';
+      tabsEl.querySelectorAll('.fmt-tab').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      renderFormats();
+    });
+  });
+
+  document.getElementById('fmtSearch')?.addEventListener('input', (e) => {
+    state.fmtQuery = e.target.value;
+    renderFormats();
+  });
+
+  renderFormats();
+}
+
+/* Modal for real terminal recording */
+function initModal() {
+  const modal = document.getElementById('gifModal');
+  const openBtn = document.getElementById('openGifBtn');
+  const closeBtn = document.getElementById('closeGifBtn');
+  const close = () => { modal.hidden = true; };
+  openBtn?.addEventListener('click', () => { modal.hidden = false; });
+  closeBtn?.addEventListener('click', close);
+  modal?.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modal.hidden) close(); });
+}
+
+function initThemeToggle() {
+  const btn = document.getElementById('themeToggle');
+  const icon = document.getElementById('themeIcon');
+  const label = document.getElementById('themeLabel');
+  const sync = () => {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    if (icon) icon.textContent = isLight ? '☾' : '☀';
+    if (label) label.textContent = isLight ? 'Dark' : 'Light';
+  };
+  sync();
+  btn?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('zipr-theme', next); } catch {}
+    sync();
+    renderRace();
+    renderSeekSvg(state.seekIdx);
+  });
+}
+
+/* Boot */
 async function boot() {
-  setupCopyButtons();
-  initWorkbench();
-
-  const [benchRes, formatsRes] = await Promise.all([
-    fetch('./data/benchmarks.json'),
-    fetch('./data/formats.json'),
+  initThemeToggle();
+  bindCopyButtons();
+  initModal();
+  const [benchRes, fmtRes] = await Promise.all([
+    fetch('data/benchmarks.json'),
+    fetch('data/formats.json'),
   ]);
+  state.bench = await benchRes.json();
+  state.formats = await fmtRes.json();
 
-  if (benchRes.ok) {
-    initBenchmarks(await benchRes.json());
-  }
-  if (formatsRes.ok) {
-    initFormats(await formatsRes.json());
-  }
+  initRepl();
+  initRace();
+  initSeekMatrix();
+  initSheets();
+  initInspector();
+  initFormats();
 }
 
-boot();
+boot().catch((err) => {
+  console.error('Failed to load zipR site data:', err);
+});
