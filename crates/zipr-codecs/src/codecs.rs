@@ -63,6 +63,7 @@ pub fn decompress_raw_deflate_into(
         dec.reset(false);
         let mut in_off = 0usize;
         let mut last_status = Status::Ok;
+        let mut used_pad = false;
         loop {
             let prev_in = dec.total_in();
             let prev_out = out.len();
@@ -82,16 +83,22 @@ pub fn decompress_raw_deflate_into(
             if matches!(status, Status::Ok) && out.len() < cap && (consumed > 0 || produced > 0) {
                 continue;
             }
+            if matches!(status, Status::BufError) && !used_pad && out.len() < cap {
+                used_pad = true;
+                out.reserve(cap.saturating_sub(out.len()).saturating_add(64));
+                continue;
+            }
             break;
         }
         // Only fall back when output outgrew speculative prealloc; otherwise surface truncation.
         if out.len() < cap {
             let got = out.len();
+            let out_cap = out.capacity();
             out.clear();
             return Err(ZiprError::Codec {
                 codec: "Deflate(zlib-rs)".into(),
                 message: format!(
-                    "truncated or corrupt Deflate stream (status={last_status:?}, got={got}/{cap}, in={in_off}/{})",
+                    "truncated or corrupt Deflate stream (status={last_status:?}, got={got}/{cap}, cap={out_cap}, in={in_off}/{})",
                     input.len()
                 ),
             });

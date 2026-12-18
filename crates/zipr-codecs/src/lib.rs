@@ -144,6 +144,13 @@ mod tests {
         ];
         for s in &samples {
             compress_raw_deflate_into(s, &mut deflate_comp, &mut comp_buf).unwrap();
+            let mut ref_out = Vec::new();
+            std::io::Read::read_to_end(
+                &mut flate2::read::DeflateDecoder::new(&comp_buf[..]),
+                &mut ref_out,
+            )
+            .expect("DeflateDecoder ref");
+            assert_eq!(&ref_out, s, "compress_raw_deflate_into corrupted sample len={}", s.len());
             decompress_raw_deflate_into(&comp_buf, Some(s.len()), &mut deflate_dec, &mut dec_buf)
                 .unwrap();
             assert_eq!(&dec_buf, s, "deflate reuse mismatch");
