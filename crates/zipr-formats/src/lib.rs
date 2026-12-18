@@ -2587,18 +2587,66 @@ mod chaos_and_security_tests {
         let tmp = tempfile::tempdir().unwrap();
 
         // 1) Duplicate entry names in ZIP with Rename/Skip/Overwrite must not race or lose files
-        let mut zbuf = Cursor::new(Vec::new());
-        {
-            let mut zw = zip::ZipWriter::new(&mut zbuf);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            zw.start_file("dup.txt", opts).unwrap();
-            zw.write_all(b"first-copy").unwrap();
-            zw.start_file("dup.txt", opts).unwrap();
-            zw.write_all(b"second-copy").unwrap();
-            zw.finish().unwrap();
-        }
-        let dup_zip = zbuf.into_inner();
+        let dup_zip = {
+            let entries: [(&[u8], &[u8]); 2] = [
+                (b"dup.txt", b"first-copy"),
+                (b"dup.txt", b"second-copy"),
+            ];
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in entries {
+                let offset = out.len() as u32;
+                let crc = zipr_codecs::crc32_hash(data);
+                let sz = data.len() as u32;
+                let nlen = name.len() as u16;
+                // Local File Header
+                out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                out.extend_from_slice(&0u16.to_le_bytes()); // flags
+                out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+                out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+                out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+                out.extend_from_slice(name);
+                out.extend_from_slice(data);
+                // Central Directory Header
+                cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+                cd.extend_from_slice(&0u16.to_le_bytes()); // method: store
+                cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+                cd.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&nlen.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+                cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+                cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+                cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+                cd.extend_from_slice(&0u32.to_le_bytes()); // external attr
+                cd.extend_from_slice(&offset.to_le_bytes());
+                cd.extend_from_slice(name);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // EOCD
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
         let out_ren = tmp.path().join("dup_rename");
         let mut ren_opts = ExtractOptions::new(&out_ren);
         ren_opts.conflict = ConflictPolicy::Rename;
