@@ -1016,13 +1016,15 @@ def run_cross_tool_edge_cases(tmp: Path, zipr_bin: str) -> dict:
     subprocess.run([zipr_bin, "extract", "-o", str(out_zd), str(z_dup)], check=True, stdout=subprocess.DEVNULL)
     record("zip_duplicate_entries", (out_zd / "dup.txt").is_file(), "Duplicate ZIP entry names handled without race")
 
-    # 3) Corrupt CRC32 bitflip inside ZIP MUST fail non-zero
-    z_corrupt = bytearray(z_unicode.read_bytes())
-    # Flip a byte inside the first CRC32 field or payload near offset 14
+    # 3) Corrupt CRC32 bitflip inside ZIP Central Directory MUST fail non-zero
+    z_crc_src = ec_dir / "crc_src.zip"
+    with zipfile.ZipFile(z_crc_src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("note.txt", b"zipr integrity check payload 1234567890")
+    z_corrupt = bytearray(z_crc_src.read_bytes())
     z_corrupt_path = ec_dir / "corrupt_crc.zip"
-    idx = z_corrupt.find(b"PK\x03\x04")
-    if idx >= 0:
-        z_corrupt[idx + 14] ^= 0xFF
+    cd_idx = z_corrupt.find(b"PK\x01\x02")
+    assert cd_idx >= 0, "Central directory signature missing in fixture"
+    z_corrupt[cd_idx + 16] ^= 0xFF
     z_corrupt_path.write_bytes(z_corrupt)
     res_bad_crc = subprocess.run(
         [zipr_bin, "verify", str(z_corrupt_path)],
