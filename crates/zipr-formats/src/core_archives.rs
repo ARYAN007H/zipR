@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -609,7 +609,7 @@ impl ArchiveContainer for ZipContainer {
     }
 }
 
-fn read_into_vec_capped<R: Read>(
+fn read_into_vec_capped<R: Read + ?Sized>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,

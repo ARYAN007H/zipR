@@ -2638,7 +2638,7 @@ mod chaos_and_security_tests {
             6,
         )
         .unwrap();
-        let mut za = zip::ZipArchive::new(File::open(&src_ts).unwrap()).unwrap();
+        let mut za = zip::ZipArchive::new(std::fs::File::open(&src_ts).unwrap()).unwrap();
         let dt = za.by_index(0).unwrap().last_modified().unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2025, 6, 15));
 
