@@ -73,7 +73,7 @@ pub fn classify_preview(entry_name: &str, total_size: u64, bytes: &[u8], max_pre
         };
     }
 
-    let truncated = total_size as usize > bytes.len() || bytes.len() >= max_preview;
+    let truncated = total_size > bytes.len() as u64 && bytes.len() >= max_preview;
 
     if (ext == "md" || ext == "mdx" || ext == "markdown") && is_probably_utf8(bytes) {
         return PreviewKind::Markdown {
@@ -156,14 +156,28 @@ pub fn inspect_executable(bytes: &[u8]) -> Option<ExecutableSummary> {
                 })
             }
         };
-        let (entry, shnum) = if bits == 64 && bytes.len() >= 64 {
-            let e = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
-            let s = read_u16(60);
-            (Some(if little { e } else { e.swap_bytes() }), Some(s))
+        let (entry, shnum) = if bits == 64 {
+            if bytes.len() < 64 {
+                (None, None)
+            } else {
+                let raw_entry = bytes[24..32].try_into().ok()?;
+                let e = if little {
+                    u64::from_le_bytes(raw_entry)
+                } else {
+                    u64::from_be_bytes(raw_entry)
+                };
+                let s = read_u16(60);
+                (Some(e), Some(s))
+            }
         } else {
-            let e = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as u64;
+            let raw_entry = bytes[24..28].try_into().ok()?;
+            let e = if little {
+                u32::from_le_bytes(raw_entry) as u64
+            } else {
+                u32::from_be_bytes(raw_entry) as u64
+            };
             let s = read_u16(48);
-            (Some(if little { e } else { e.swap_bytes() }), Some(s))
+            (Some(e), Some(s))
         };
         return Some(ExecutableSummary {
             kind: "ELF".into(),
@@ -177,7 +191,10 @@ pub fn inspect_executable(bytes: &[u8]) -> Option<ExecutableSummary> {
 
     if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
         let pe_off = u32::from_le_bytes(bytes[60..64].try_into().ok()?) as usize;
-        if pe_off + 24 <= bytes.len() && &bytes[pe_off..pe_off + 4] == b"PE\0\0" {
+        if let Some(pe_hdr_end) = pe_off.checked_add(24)
+            && pe_hdr_end <= bytes.len()
+            && &bytes[pe_off..pe_off + 4] == b"PE\0\0"
+        {
             let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
             let sections = u16::from_le_bytes([bytes[pe_off + 6], bytes[pe_off + 7]]);
             let (arch, bits) = match machine {
@@ -187,8 +204,10 @@ pub fn inspect_executable(bytes: &[u8]) -> Option<ExecutableSummary> {
                 0x01c4 => ("ARMv7", 32),
                 _ => ("Unknown", 64),
             };
-            let entry = if pe_off + 44 <= bytes.len() {
-                Some(u32::from_le_bytes(bytes[pe_off + 40..pe_off + 44].try_into().ok()?) as u64)
+            let entry = if let Some(entry_end) = pe_off.checked_add(44)
+                && entry_end <= bytes.len()
+            {
+                Some(u32::from_le_bytes(bytes[pe_off + 40..entry_end].try_into().ok()?) as u64)
             } else {
                 None
             };
@@ -204,10 +223,26 @@ pub fn inspect_executable(bytes: &[u8]) -> Option<ExecutableSummary> {
     }
 
     if bytes.len() >= 32 {
-        let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-        if magic == 0xFEED_FACF || magic == 0xFEED_FACE {
-            let cputype = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-            let ncmds = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as u16;
+        let magic_le = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let magic_be = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
+        let (is_macho, bits, little) = match (magic_le, magic_be) {
+            (0xFEED_FACF, _) => (true, 64, true),
+            (0xFEED_FACE, _) => (true, 32, true),
+            (_, 0xFEED_FACF) => (true, 64, false),
+            (_, 0xFEED_FACE) => (true, 32, false),
+            _ => (false, 0, true),
+        };
+        if is_macho {
+            let rd32 = |off: usize| -> Option<u32> {
+                let raw = bytes[off..off + 4].try_into().ok()?;
+                Some(if little {
+                    u32::from_le_bytes(raw)
+                } else {
+                    u32::from_be_bytes(raw)
+                })
+            };
+            let cputype = rd32(4)?;
+            let ncmds = rd32(16)? as u16;
             let arch = match cputype {
                 0x0100_0007 => "x86_64",
                 0x0100_000C => "ARM64",
@@ -217,8 +252,8 @@ pub fn inspect_executable(bytes: &[u8]) -> Option<ExecutableSummary> {
             return Some(ExecutableSummary {
                 kind: "Mach-O".into(),
                 arch: arch.into(),
-                bits: if magic == 0xFEED_FACF { 64 } else { 32 },
-                endianness: "LE".into(),
+                bits,
+                endianness: if little { "LE" } else { "BE" }.into(),
                 entry_point: None,
                 section_count: Some(ncmds),
             });
@@ -232,7 +267,7 @@ fn is_probably_utf8(bytes: &[u8]) -> bool {
 }
 
 fn looks_like_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(4096).any(|&b| b == 0)
+    bytes.iter().take(64 * 1024).any(|&b| b == 0)
 }
 
 fn is_image_ext(ext: &str) -> bool {

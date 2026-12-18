@@ -5,23 +5,43 @@ pub fn decode_bcj_x86(data: &mut [u8], ip_start: u32) {
     if data.len() < 5 {
         return;
     }
+    const MASK_TO_ALLOWED_STATUS: [bool; 8] = [true, true, true, false, true, false, false, false];
+    const MASK_TO_BIT_NUMBER: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
     let mut prev_mask: u32 = 0;
     let mut i = 0usize;
     let limit = data.len() - 4;
     while i < limit {
         let b = data[i];
         if b == 0xE8 || b == 0xE9 {
-            let valid = (prev_mask & 0x7) == 0
-                || ((prev_mask & 0x7) == 1 && (data[i + 4] == 0x00 || data[i + 4] == 0xFF));
-            if valid {
-                let src = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
-                let dest = src.wrapping_sub(ip_start.wrapping_add(i as u32).wrapping_add(5));
+            let msb = data[i + 4];
+            if (msb == 0x00 || msb == 0xFF) && MASK_TO_ALLOWED_STATUS[(prev_mask & 0x7) as usize] {
+                let mut src = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], msb]);
+                let ip = ip_start.wrapping_add(i as u32).wrapping_add(5);
+                let mut dest: u32;
+                loop {
+                    dest = src.wrapping_sub(ip);
+                    if prev_mask == 0 {
+                        break;
+                    }
+                    let bit = MASK_TO_BIT_NUMBER[(prev_mask & 0x7) as usize];
+                    let check_byte = (dest >> (24 - (bit * 8))) as u8;
+                    if check_byte != 0x00 && check_byte != 0xFF {
+                        break;
+                    }
+                    src = dest ^ ((1u32 << (32 - (bit * 8))).wrapping_sub(1));
+                }
                 let out = dest.to_le_bytes();
                 data[i + 1..i + 5].copy_from_slice(&out);
                 prev_mask = 0;
                 i += 5;
                 continue;
             }
+            prev_mask = (prev_mask << 1) | 1;
+            if prev_mask > 0xFF {
+                prev_mask &= 0xFF;
+            }
+            i += 1;
+            continue;
         }
         prev_mask = (prev_mask << 1) | 1;
         if prev_mask > 0xFF {
@@ -114,21 +134,26 @@ pub fn decode_unix_compress_z(input: &[u8]) -> Result<Vec<u8>> {
     let mut n_bits = 9u32;
     let mut free_ent = if block_mode { 257usize } else { 256usize };
     let mut bit_pos = 0usize;
-    let total_bits = data.len() * 8;
+    let total_bits = data.len().checked_mul(8).ok_or_else(|| ZiprError::Codec {
+        codec: "LZW(.Z)".into(),
+        message: "input size overflow".into(),
+    })?;
 
     let read_code = |bit_pos: &mut usize, bits: u32| -> Option<usize> {
-        if *bit_pos + (bits as usize) > total_bits {
+        let end_bit = (*bit_pos).checked_add(bits as usize)?;
+        if end_bit > total_bits {
             return None;
         }
         let mut val = 0usize;
         for b in 0..bits {
-            let byte_idx = (*bit_pos + b as usize) >> 3;
-            let bit_idx = (*bit_pos + b as usize) & 7;
+            let pos = *bit_pos + b as usize;
+            let byte_idx = pos >> 3;
+            let bit_idx = pos & 7;
             if (data[byte_idx] >> bit_idx) & 1 != 0 {
                 val |= 1usize << b;
             }
         }
-        *bit_pos += bits as usize;
+        *bit_pos = end_bit;
         Some(val)
     };
 
@@ -200,6 +225,12 @@ pub fn decode_unix_compress_z(input: &[u8]) -> Result<Vec<u8>> {
         }
         fin_char = cur as u8;
         stack.push(fin_char);
+        if out.len().saturating_add(stack.len()) > crate::codecs::MAX_DECOMPRESS_LIMIT {
+            return Err(ZiprError::Codec {
+                codec: "LZW(.Z)".into(),
+                message: "decompressed output exceeds safety limit".into(),
+            });
+        }
         for &b in stack.iter().rev() {
             out.push(b);
         }
@@ -241,9 +272,17 @@ pub fn decode_ms_szdd(input: &[u8]) -> Result<Vec<u8>> {
         });
     }
     let expected_len = u32::from_le_bytes([input[10], input[11], input[12], input[13]]) as usize;
+    if expected_len > crate::codecs::MAX_DECOMPRESS_LIMIT {
+        return Err(ZiprError::Codec {
+            codec: "SZDD".into(),
+            message: format!("declared output size {expected_len} exceeds safety limit"),
+        });
+    }
     let mut ring = [b' '; 4096];
     let mut r = 4096 - 16;
-    let mut out = Vec::with_capacity(expected_len.min(64 * 1024 * 1024));
+    let mut out = Vec::with_capacity(
+        crate::codecs::bounded_prealloc(input.len(), Some(expected_len)),
+    );
     let mut pos = 14usize;
 
     while pos < input.len() && out.len() < expected_len {
@@ -280,5 +319,36 @@ pub fn decode_ms_szdd(input: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
+    if out.len() < expected_len {
+        return Err(ZiprError::CorruptHeader(format!(
+            "truncated SZDD stream: expected {expected_len} bytes, got {}",
+            out.len()
+        )));
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bcj_x86_skips_false_positive_e8_with_non_sign_extended_msb() {
+        let orig = [0xE8u8, 0x11, 0x22, 0x33, 0x44, 0x90, 0x90, 0x90];
+        let mut buf = orig;
+        decode_bcj_x86(&mut buf, 0);
+        assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn szdd_rejects_oversized_and_truncated_headers() {
+        let mut bad = b"SZDD\x88\xF0\x27\x33A\x00".to_vec();
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_ms_szdd(&bad).is_err());
+
+        let mut trunc = b"SZDD\x88\xF0\x27\x33A\x00".to_vec();
+        trunc.extend_from_slice(&10u32.to_le_bytes());
+        trunc.extend_from_slice(&[0xFF, b'a', b'b']);
+        assert!(decode_ms_szdd(&trunc).is_err());
+    }
 }

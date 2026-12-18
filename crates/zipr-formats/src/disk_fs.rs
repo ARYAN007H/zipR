@@ -235,7 +235,7 @@ fn walk_iso_dir(
             String::from_utf8_lossy(name_raw).into_owned()
         };
         if let Some((base, _ver)) = name.rsplit_once(';') {
-            name = base.to_string();
+            name = base.trim_end_matches('.').to_string();
         }
         let full_path = if prefix.is_empty() {
             name
@@ -281,6 +281,9 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let part_lba = u64::from_le_bytes(bytes[512 + 72..512 + 80].try_into().expect("8")) as usize;
     let num_parts = u32::from_le_bytes(bytes[512 + 80..512 + 84].try_into().expect("4")) as usize;
     let entry_size = u32::from_le_bytes(bytes[512 + 84..512 + 88].try_into().expect("4")) as usize;
+    if entry_size < 128 {
+        return Err(ZiprError::CorruptHeader("invalid GPT partition entry size".into()));
+    }
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
@@ -299,6 +302,9 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         }
         let first_lba = u64::from_le_bytes(rec[32..40].try_into().expect("8")) as usize;
         let last_lba = u64::from_le_bytes(rec[40..48].try_into().expect("8")) as usize;
+        if last_lba < first_lba {
+            continue;
+        }
         let u16s: Vec<u16> = rec[56..128]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -373,12 +379,18 @@ fn parse_apm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             &format!("{}.img", if name.is_empty() { format!("apm_{i}") } else { name }),
             false,
         );
-        e.size = (count * 512) as u64;
+        let Some(byte_off) = start.checked_mul(512) else {
+            continue;
+        };
+        let Some(byte_len) = count.checked_mul(512) else {
+            continue;
+        };
+        e.size = byte_len as u64;
         e.packed_size = e.size;
         entries.push(e);
         spans.push(DiskSpan::Raw {
-            offset: start * 512,
-            len: count * 512,
+            offset: byte_off,
+            len: byte_len,
         });
     }
     Ok((entries, spans))
@@ -424,8 +436,12 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
+    // FAT32 stores root directory in a cluster chain (`root_entries == 0`); do not scan past data_start.
+    if root_entries == 0 {
+        return Ok((entries, spans));
+    }
     let scan_end = root_entries
-        .clamp(64, 65_536)
+        .min(65_536)
         .saturating_mul(32)
         .saturating_add(root_dir_off)
         .min(bytes.len());
@@ -549,8 +565,10 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                 } else if apos + 56 <= apos + alen {
                     let run_off = u16::from_le_bytes([rec[apos + 32], rec[apos + 33]]) as usize;
                     if run_off <= alen {
-                        real_size =
-                            u64::from_le_bytes(rec[apos + 48..apos + 56].try_into().expect("8")) as usize;
+                        real_size = usize::try_from(u64::from_le_bytes(
+                            rec[apos + 48..apos + 56].try_into().expect("8"),
+                        ))
+                        .unwrap_or(0);
                         non_resident_runs =
                             decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size);
                     }
@@ -690,8 +708,14 @@ fn parse_dmg(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if &koly[0..4] != b"koly" {
         return Err(ZiprError::CorruptHeader("missing DMG koly trailer".into()));
     }
-    let xml_off = u64::from_be_bytes(koly[216..224].try_into().expect("8")) as usize;
-    let xml_len = u64::from_be_bytes(koly[224..232].try_into().expect("8")) as usize;
+    let Ok(xml_off) = usize::try_from(u64::from_be_bytes(koly[216..224].try_into().expect("8")))
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let Ok(xml_len) = usize::try_from(u64::from_be_bytes(koly[224..232].try_into().expect("8")))
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
     let mut entries = Vec::new();
     let mut spans = Vec::new();
     if xml_off.checked_add(xml_len).is_some_and(|end| end <= bytes.len()) && xml_len > 0 {
@@ -749,6 +773,9 @@ fn parse_vhd(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         return Err(ZiprError::CorruptHeader("VHD too small".into()));
     }
     let f = &bytes[bytes.len() - 512..];
+    if &f[0..8] != b"conectix" {
+        return Err(ZiprError::CorruptHeader("missing VHD conectix footer".into()));
+    }
     let cur_size = u64::from_be_bytes(f[48..56].try_into().expect("8"));
     let disk_type = u32::from_be_bytes(f[60..64].try_into().expect("4"));
     let mut e = VfsEntry::from_raw_path(0, "disk0.img", false);

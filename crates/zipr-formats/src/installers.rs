@@ -116,7 +116,9 @@ impl ArchiveContainer for InstallerContainer {
                 is_mini,
             } => {
                 if *is_mini {
-                    return Ok(bytes.iter().copied().take(*size).collect());
+                    return Err(ZiprError::UnsupportedFormat(
+                        "CFB mini-stream requires root mini-FAT extraction".into(),
+                    ));
                 }
                 let mut acc = Vec::with_capacity((*size).min(32 * 1024 * 1024));
                 for &sec in sectors {
@@ -254,7 +256,10 @@ fn parse_cab(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     let mut pos = 36usize;
     if (flags & 0x0004) != 0 && pos + 4 <= bytes.len() {
         let cb_cfheader = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        pos += 4 + cb_cfheader;
+        pos = pos
+            .checked_add(4)
+            .and_then(|v| v.checked_add(cb_cfheader))
+            .ok_or_else(|| ZiprError::CorruptHeader("CAB header offset overflow".into()))?;
     }
 
     #[derive(Clone)]
@@ -305,9 +310,11 @@ fn parse_cab(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         let _uoff = u32::from_le_bytes(bytes[fpos + 4..fpos + 8].try_into().expect("4"));
         let i_folder = u16::from_le_bytes([bytes[fpos + 8], bytes[fpos + 9]]) as usize;
         fpos += 16;
-        let nul = bytes[fpos..].iter().position(|&b| b == 0).unwrap_or(0);
+        let Some(nul) = bytes[fpos..].iter().position(|&b| b == 0) else {
+            break;
+        };
         let name = String::from_utf8_lossy(&bytes[fpos..fpos + nul]).into_owned();
-        fpos += nul + 1;
+        fpos = fpos.saturating_add(nul).saturating_add(1);
 
         let f_type = folders.get(i_folder).map(|f| f.comp_type).unwrap_or(0);
         let mut e = VfsEntry::from_raw_path(entries.len() as u64, &name, false);
@@ -341,7 +348,8 @@ fn parse_xar(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         return Err(ZiprError::CorruptHeader("missing xar! magic".into()));
     }
     let hdr_size = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    let toc_comp_len = u64::from_be_bytes(bytes[8..16].try_into().expect("8")) as usize;
+    let toc_comp_len = usize::try_from(u64::from_be_bytes(bytes[8..16].try_into().expect("8")))
+        .map_err(|_| ZiprError::CorruptHeader("XAR TOC length overflow".into()))?;
     let heap_start = hdr_size
         .checked_add(toc_comp_len)
         .ok_or_else(|| ZiprError::CorruptHeader("XAR TOC offset overflow".into()))?;
@@ -404,8 +412,10 @@ fn parse_wim(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     }
     let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("4"));
     let image_count = u32::from_le_bytes(bytes[44..48].try_into().expect("4"));
-    let xml_size = u64::from_le_bytes(bytes[72..80].try_into().expect("8")) as usize;
-    let xml_offset = u64::from_le_bytes(bytes[80..88].try_into().expect("8")) as usize;
+    let xml_size = usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().expect("8")))
+        .unwrap_or(0);
+    let xml_offset = usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().expect("8")))
+        .unwrap_or(0);
 
     let mut entries = Vec::new();
     let mut spans = Vec::new();
@@ -445,8 +455,8 @@ fn parse_chm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
 }
 
 fn parse_cfb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    if bytes.len() < 512 {
-        return Err(ZiprError::CorruptHeader("CFB/MSI file too small".into()));
+    if bytes.len() < 512 || &bytes[0..8] != b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+        return Err(ZiprError::CorruptHeader("missing CFB/MSI magic header".into()));
     }
     let sector_shift = u16::from_le_bytes([bytes[30], bytes[31]]) as u32;
     let sector_size = 1usize << sector_shift.clamp(9, 12);
@@ -527,6 +537,9 @@ fn parse_arj(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
             break;
         }
         let first_hdr_size = bytes[pos + 4] as usize;
+        if first_hdr_size < 20 || pos.checked_add(24).is_none_or(|e| e > bytes.len()) {
+            break;
+        }
         let method = bytes[pos + 9];
         let comp_size = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().expect("4")) as usize;
         let orig_size = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().expect("4")) as usize;
@@ -534,10 +547,9 @@ fn parse_arj(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         if name_start > hdr_end {
             break;
         }
-        let nul = bytes[name_start..hdr_end]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(0);
+        let Some(nul) = bytes[name_start..hdr_end].iter().position(|&b| b == 0) else {
+            break;
+        };
         let name = String::from_utf8_lossy(&bytes[name_start..name_start + nul]).into_owned();
         let data_start = hdr_end.saturating_add(6);
 
@@ -608,12 +620,38 @@ fn parse_ihex(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     let mut bin = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if !l.is_ascii() || !l.starts_with(':') || l.len() < 11 {
+        if !l.is_ascii()
+            || !l.starts_with(':')
+            || l.len() < 11
+            || !l[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
             continue;
         }
-        let count = usize::from_str_radix(&l[1..3], 16).unwrap_or(0);
-        let rec_type = u8::from_str_radix(&l[7..9], 16).unwrap_or(1);
-        if rec_type == 0 && l.len() >= 9 + count * 2 {
+        let Ok(count) = usize::from_str_radix(&l[1..3], 16) else {
+            continue;
+        };
+        let expected_len = 11 + count * 2;
+        if l.len() < expected_len {
+            continue;
+        }
+        // Verify Intel HEX two's-complement checksum across all bytes in record.
+        let mut sum: u8 = 0;
+        let mut valid = true;
+        for idx in (1..expected_len).step_by(2) {
+            if let Ok(b) = u8::from_str_radix(&l[idx..idx + 2], 16) {
+                sum = sum.wrapping_add(b);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || sum != 0 {
+            continue;
+        }
+        let Ok(rec_type) = u8::from_str_radix(&l[7..9], 16) else {
+            continue;
+        };
+        if rec_type == 0 {
             for i in 0..count {
                 if let Ok(b) = u8::from_str_radix(&l[9 + i * 2..11 + i * 2], 16) {
                     bin.push(b);
@@ -634,7 +672,12 @@ fn parse_swf(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     let body = match &bytes[0..3] {
         b"FWS" => bytes[8..].to_vec(),
         b"CWS" => decompress_zlib(&bytes[8..])?,
-        b"ZWS" => decompress_bytes(CodecId::Lzma, &bytes[12..], None)?,
+        b"ZWS" => {
+            if bytes.len() < 17 {
+                return Err(ZiprError::CorruptHeader("SWF ZWS LZMA header truncated".into()));
+            }
+            decompress_bytes(CodecId::Lzma, &bytes[12..], None)?
+        }
         _ => return Err(ZiprError::CorruptHeader("invalid SWF magic".into())),
     };
     let mut e = VfsEntry::from_raw_path(0, "swf_body.bin", false);
@@ -656,7 +699,12 @@ fn parse_flv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
             | ((bytes[pos + 2] as usize) << 8)
             | (bytes[pos + 3] as usize);
         let payload_start = pos + 11;
-        let payload_end = payload_start.saturating_add(data_size).min(bytes.len());
+        let Some(payload_end) = payload_start.checked_add(data_size) else {
+            break;
+        };
+        if payload_end > bytes.len() {
+            break;
+        }
         match tag_type {
             8 => audio.extend_from_slice(&bytes[payload_start..payload_end]),
             9 => video.extend_from_slice(&bytes[payload_start..payload_end]),
@@ -702,6 +750,12 @@ fn parse_mub(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         let cpu = u32::from_be_bytes(bytes[off..off + 4].try_into().expect("4"));
         let slice_off = u32::from_be_bytes(bytes[off + 8..off + 12].try_into().expect("4")) as usize;
         let slice_size = u32::from_be_bytes(bytes[off + 12..off + 16].try_into().expect("4")) as usize;
+        if slice_off
+            .checked_add(slice_size)
+            .is_none_or(|end| end > bytes.len())
+        {
+            continue;
+        }
         let arch = match cpu {
             0x0100_0007 => "x86_64",
             0x0100_000C => "arm64",

@@ -122,7 +122,9 @@ impl<'a> BitReader<'a> {
 
     #[inline(always)]
     pub fn bit_position(&self) -> usize {
-        (self.byte_pos * 8).saturating_sub(self.bit_count as usize)
+        self.byte_pos
+            .saturating_mul(8)
+            .saturating_sub(self.bit_count as usize)
     }
 }
 
@@ -159,17 +161,30 @@ impl HuffTable {
             }
         }
 
+        let total_syms: usize = counts.iter().skip(1).map(|&c| c as usize).sum();
+        if total_syms > 0 {
+            let mut left = 1i64 << 15;
+            for bits in 1..=15 {
+                left -= (counts[bits] as i64) << (15 - bits);
+                if left < 0 {
+                    return Err(ZiprError::Codec {
+                        codec: "RAR-Huffman".into(),
+                        message: "over-subscribed Huffman code lengths".into(),
+                    });
+                }
+            }
+        }
+
         let mut next_code = [0u32; 16];
         let mut code = 0u32;
         for bits in 1..=15 {
-            code = (code + counts[bits - 1]) << 1;
+            code = code.saturating_add(counts[bits - 1]) << 1;
             next_code[bits] = code;
         }
 
         let mut min_code = [0u32; 16];
         let mut max_code = [-1i64; 16];
         let mut val_ptr = [0usize; 16];
-        let total_syms: usize = counts.iter().skip(1).map(|&c| c as usize).sum();
         let mut symbols = vec![0u16; total_syms];
 
         let mut offset = 0usize;
@@ -181,7 +196,7 @@ impl HuffTable {
                 max_code[bits] = (c + counts[bits] - 1) as i64;
                 offset += counts[bits] as usize;
             }
-            c = (c + counts[bits]) << 1;
+            c = c.saturating_add(counts[bits]) << 1;
         }
 
         let mut cursors = val_ptr;
@@ -193,7 +208,7 @@ impl HuffTable {
                 symbols[idx] = sym as u16;
                 cursors[l] += 1;
                 sym_codes[sym] = (next_code[l], len);
-                next_code[l] += 1;
+                next_code[l] = next_code[l].saturating_add(1);
             }
         }
 
@@ -203,8 +218,15 @@ impl HuffTable {
                 let shift = QUICK_BITS - len;
                 let base = (scode as usize) << shift;
                 let fill = 1usize << shift;
+                let end = base.saturating_add(fill);
+                if end > QUICK_SIZE {
+                    return Err(ZiprError::Codec {
+                        codec: "RAR-Huffman".into(),
+                        message: "Huffman quick-table index overflow".into(),
+                    });
+                }
                 let packed = ((len as u32) << 16) | (sym as u32);
-                quick[base..base + fill].fill(packed);
+                quick[base..end].fill(packed);
             }
         }
 
@@ -274,5 +296,18 @@ impl HuffTable {
             codec: "RAR-Huffman".into(),
             message: "invalid Huffman code in RAR stream".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversubscribed_huffman_tree_without_panic() {
+        // Three symbols of length 1 cannot form a valid prefix code (sum = 3/2 > 1).
+        assert!(HuffTable::from_lengths(&[1, 1, 1]).is_err());
+        // Empty table remains allowed for unused RAR5 sub-tables.
+        assert!(HuffTable::from_lengths(&[0, 0, 0]).is_ok());
     }
 }

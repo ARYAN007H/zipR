@@ -111,28 +111,55 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
     if bytes.starts_with(b"\x7FELF") {
         return Ok(FormatId::Elf);
     }
-    if bytes.starts_with(b"FWS") || bytes.starts_with(b"CWS") || bytes.starts_with(b"ZWS") {
+    if (bytes.starts_with(b"FWS") || bytes.starts_with(b"CWS") || bytes.starts_with(b"ZWS"))
+        && bytes.len() >= 8
+        && (1..=50).contains(&bytes[3])
+    {
         return Ok(FormatId::Swf);
     }
     if bytes.starts_with(b"FLV\x01") {
         return Ok(FormatId::Flv);
     }
-    if bytes.len() >= 4 {
+    if bytes.len() >= 8 {
         let m = u32::from_be_bytes(bytes[0..4].try_into().expect("4"));
         if m == 0xCAFE_BABE {
-            return Ok(FormatId::Mub);
+            // Distinguish Mach-O Universal Binary (nfat_arch in 1..=20 and table fits)
+            // from Java bytecode `.class` files (major version >= 45).
+            let second = u32::from_be_bytes(bytes[4..8].try_into().expect("4")) as usize;
+            if (1..=20).contains(&second)
+                && 8usize
+                    .checked_add(second.saturating_mul(20))
+                    .is_some_and(|end| end <= bytes.len())
+            {
+                return Ok(FormatId::Mub);
+            }
         }
         let ml = u32::from_le_bytes(bytes[0..4].try_into().expect("4"));
-        if ml == 0xFEED_FACE || ml == 0xFEED_FACF {
+        if ml == 0xFEED_FACE || ml == 0xFEED_FACF || m == 0xFEED_FACE || m == 0xFEED_FACF {
             return Ok(FormatId::MachO);
         }
     }
     if bytes.len() >= 22 && &bytes[2..7] == b"-lh" {
         return Ok(FormatId::Lzh);
     }
-    // Check TAR ustar signature at offset 257
+    // Check TAR ustar signature at offset 257, or V7 TAR via header checksum + typeflag
     if bytes.len() >= 512 && &bytes[257..262] == b"ustar" {
         return Ok(FormatId::Tar);
+    }
+    if bytes.len() >= 1024
+        && matches!(bytes[156], b'0' | 0 | b'1' | b'2' | b'5')
+        && let Some(expected_chk) = crate::core_archives::parse_tar_octal(&bytes[148..156])
+    {
+        let mut sum: u32 = 8 * (b' ' as u32);
+        for &b in &bytes[0..148] {
+            sum += b as u32;
+        }
+        for &b in &bytes[156..512] {
+            sum += b as u32;
+        }
+        if sum as u64 == expected_chk {
+            return Ok(FormatId::Tar);
+        }
     }
     // Check DMG koly trailer at EOF - 512
     if bytes.len() >= 512 && &bytes[bytes.len() - 512..bytes.len() - 508] == b"koly" {
@@ -205,12 +232,39 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
         }
         return Ok(FormatId::Pe);
     }
-    // Check MBR signature 0x55AA if not FAT/NTFS/GPT
+    // Check MBR signature 0x55AA with valid partition bootable flags and at least one non-zero type
     if bytes.len() >= 512 && bytes[510] == 0x55 && bytes[511] == 0xAA {
-        return Ok(FormatId::Mbr);
+        let mut valid_flags = true;
+        let mut has_part = false;
+        for i in 0..4 {
+            let off = 446 + i * 16;
+            let status = bytes[off];
+            let ptype = bytes[off + 4];
+            if status != 0x00 && status != 0x80 {
+                valid_flags = false;
+                break;
+            }
+            if ptype != 0 {
+                has_part = true;
+            }
+        }
+        if valid_flags && has_part {
+            return Ok(FormatId::Mbr);
+        }
     }
-    // Check Intel HEX ASCII
-    if bytes.starts_with(b":") && bytes.iter().take(64).all(|&b| b.is_ascii()) {
+    // Check Intel HEX ASCII (:LLAAAATT...CC)
+    if bytes.starts_with(b":")
+        && let Some(line_end) = bytes
+            .iter()
+            .take(520)
+            .position(|&b| b == b'\n' || b == b'\r')
+            .or_else(|| (bytes.len() >= 11 && bytes.len() <= 520).then_some(bytes.len()))
+        && line_end >= 11
+        && bytes[1..line_end].iter().all(|b| b.is_ascii_hexdigit())
+        && let Ok(count_str) = std::str::from_utf8(&bytes[1..3])
+        && let Ok(count) = usize::from_str_radix(count_str, 16)
+        && line_end == 11 + count * 2
+    {
         return Ok(FormatId::Ihex);
     }
     // Check PEM / Base64

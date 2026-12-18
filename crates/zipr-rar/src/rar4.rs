@@ -81,7 +81,7 @@ impl Rar4Container {
             if htype == HEAD_ENDARC {
                 break;
             }
-            if htype == HEAD_FILE && pos + 32 <= pos + hsize {
+            if htype == HEAD_FILE && pos + 32 <= hdr_end {
                 let pack_lo =
                     u32::from_le_bytes(bytes[pos + 7..pos + 11].try_into().expect("4")) as u64;
                 let unp_lo =
@@ -94,7 +94,7 @@ impl Rar4Container {
                 let attr = u32::from_le_bytes(bytes[pos + 28..pos + 32].try_into().expect("4"));
 
                 let mut cursor = pos + 32;
-                let (pack_hi, unp_hi) = if (hflags & LHD_LARGE) != 0 && cursor + 8 <= pos + hsize {
+                let (pack_hi, unp_hi) = if (hflags & LHD_LARGE) != 0 && cursor + 8 <= hdr_end {
                     let ph = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().expect("4"))
                         as u64;
                     let uh =
@@ -106,10 +106,12 @@ impl Rar4Container {
                     (0, 0)
                 };
 
-                let pack_size = (pack_lo | pack_hi) as usize;
-                let unp_size = (unp_lo | unp_hi) as usize;
+                let pack_size = usize::try_from(pack_lo | pack_hi)
+                    .map_err(|_| ZiprError::CorruptHeader("RAR4 packed size overflow".into()))?;
+                let unp_size = usize::try_from(unp_lo | unp_hi)
+                    .map_err(|_| ZiprError::CorruptHeader("RAR4 unpacked size overflow".into()))?;
 
-                let name_end = (cursor + name_size).min(pos + hsize);
+                let name_end = cursor.saturating_add(name_size).min(hdr_end);
                 let name_raw = &bytes[cursor..name_end];
                 let decoded_name = if (hflags & LHD_UNICODE) != 0 {
                     decode_rar3_unicode_name(name_raw)
@@ -127,7 +129,7 @@ impl Rar4Container {
                 let _has_exttime = (hflags & LHD_EXTTIME) != 0;
                 let encrypted = (hflags & LHD_PASSWORD) != 0;
 
-                let data_offset = pos + hsize;
+                let data_offset = hdr_end;
                 let id = entries.len() as u64;
                 let mut entry = VfsEntry::from_raw_path(id, &decoded_name, is_dir);
                 entry.size = if is_dir { 0 } else { unp_size as u64 };

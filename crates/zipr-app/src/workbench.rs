@@ -22,9 +22,14 @@ impl ZiprWorkbench {
     pub fn new(initial_path: Option<PathBuf>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut model = WorkbenchModel::new();
         if let Some(p) = initial_path {
-            if let Ok(src) = ArchiveSource::open_file(&p) {
-                let _ = model.open_source(src);
-                model.status_banner = format!("Mounted {}", p.display());
+            match ArchiveSource::open_file(&p) {
+                Ok(src) => match model.open_source(src) {
+                    Ok(()) => model.status_banner = format!("Mounted {}", p.display()),
+                    Err(e) => {
+                        model.status_banner = format!("Failed to mount {}: {e}", p.display())
+                    }
+                },
+                Err(e) => model.status_banner = format!("Failed to open {}: {e}", p.display()),
             }
         }
         Self {

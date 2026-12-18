@@ -317,33 +317,18 @@ pub trait ArchiveContainer: Send + Sync {
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let completed_files = AtomicU64::new(0);
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
 
-        file_targets.par_iter().try_for_each(|(entry, target_ref)| -> Result<()> {
+        let extract_one = |entry: &VfsEntry, target_ref: &Path| -> Result<()> {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let target_owned: PathBuf;
-            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
-                match options.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    ConflictPolicy::Rename => {
-                        target_owned = unique_rename_path(target_ref);
-                        &target_owned
-                    }
-                    ConflictPolicy::Overwrite => target_ref.as_path(),
-                }
-            } else {
-                target_ref.as_path()
-            };
-
             let data = self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
             if options.verify_checksums {
                 if let Some(expected_crc) = entry.crc32 {
@@ -368,18 +353,15 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
-            if let Some(target_file) = open_or_replace_safe_file(target)? {
-                let mut f = target_file;
-                std::io::Write::write_all(&mut f, &data)?;
-            }
+            let Some(mut target_file) = open_target_for_policy(target_ref, options.conflict)? else {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            std::io::Write::write_all(&mut target_file, &data)?;
             #[cfg(unix)]
             if options.preserve_permissions {
                 if let Some(mode) = entry.permissions {
-                    use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = mode & 0o777;
-                    if safe_mode != 0 {
-                        let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
-                    }
+                    set_file_permissions_safe(&target_file, mode);
                 }
             }
 
@@ -400,8 +382,17 @@ pub trait ArchiveContainer: Send + Sync {
                 });
             }
             Ok(())
-        })?;
+        };
 
+        if has_duplicate_target_paths(&file_targets) {
+            for (entry, target_ref) in &file_targets {
+                extract_one(entry, target_ref)?;
+            }
+        } else {
+            file_targets
+                .par_iter()
+                .try_for_each(|(entry, target_ref)| extract_one(entry, target_ref))?;
+        }
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
@@ -414,6 +405,7 @@ pub trait ArchiveContainer: Send + Sync {
 
 /// Safely creates or truncates a destination file without following pre-existing symlinks.
 /// Fast path uses `create_new(true)` (a single `openat` syscall on clean destination folders).
+/// On Unix, replacement opens with `O_NOFOLLOW` to close the `symlink_metadata` -> `open` TOCTOU window.
 #[inline]
 pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
     match fs::OpenOptions::new()
@@ -427,14 +419,111 @@ pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
             if meta.file_type().is_symlink() || meta.is_dir() {
                 return Err(ZiprError::PathTraversal(target.to_path_buf()));
             }
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(target)?;
-            Ok(Some(f))
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(target) {
+                Ok(f) => Ok(Some(f)),
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                    Err(ZiprError::PathTraversal(target.to_path_buf()))
+                }
+                Err(err) => Err(ZiprError::Io(err)),
+            }
         }
         Err(e) => Err(ZiprError::Io(e)),
     }
+}
+
+/// Atomically opens a destination file according to `ConflictPolicy`, eliminating TOCTOU races
+/// for `Skip` and `Rename` via `create_new(true)` reservation.
+/// Returns `Ok(None)` when `ConflictPolicy::Skip` hits an existing path.
+#[inline]
+pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result<Option<File>> {
+    match conflict {
+        ConflictPolicy::Overwrite => open_or_replace_safe_file(target),
+        ConflictPolicy::Skip => match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+        {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(ZiprError::Io(e)),
+        },
+        ConflictPolicy::Rename => {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+            {
+                Ok(f) => return Ok(Some(f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(ZiprError::Io(e)),
+            }
+            let stem = target
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            let ext = target
+                .extension()
+                .map(|s| format!(".{}", s.to_string_lossy()))
+                .unwrap_or_default();
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            for idx in 1..100_000u32 {
+                let candidate = parent.join(format!("{stem} ({idx}){ext}"));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(f) => return Ok(Some(f)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(ZiprError::Io(e)),
+                }
+            }
+            Err(ZiprError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("exhausted rename candidates for {}", target.display()),
+            )))
+        }
+    }
+}
+
+/// Applies sanitized POSIX permission bits directly via the open file descriptor (`fchmod`)
+/// so a symlink swap cannot retarget `chmod`.
+#[cfg(unix)]
+#[inline]
+pub fn set_file_permissions_safe(file: &File, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let safe_mode = mode & 0o777;
+    if safe_mode != 0 {
+        let _ = file.set_permissions(fs::Permissions::from_mode(safe_mode));
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+pub fn set_file_permissions_safe(_file: &File, _mode: u32) {}
+
+/// Returns true if two or more extracted entries resolve to the same destination path.
+/// Callers serialize extraction in that case to prevent concurrent truncation/interleaving.
+#[inline]
+pub fn has_duplicate_target_paths(file_targets: &[(&VfsEntry, PathBuf)]) -> bool {
+    if file_targets.len() <= 1 {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(file_targets.len());
+    for (_, path) in file_targets {
+        if !seen.insert(path.as_path()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Safely writes a complete buffer to a destination file without following symlinks.
@@ -537,7 +626,13 @@ impl SolidBlockCache {
             return;
         }
         if let Ok(mut guard) = self.cache.lock() {
-            while (self.current_bytes.load(Ordering::Relaxed) as usize) + len > self.max_bytes {
+            if let Some(prev) = guard.pop(&(archive_key, block_id)) {
+                self.current_bytes
+                    .fetch_sub(prev.len() as u64, Ordering::Relaxed);
+            }
+            while (self.current_bytes.load(Ordering::Relaxed) as usize).saturating_add(len)
+                > self.max_bytes
+            {
                 if let Some((_, evicted)) = guard.pop_lru() {
                     self.current_bytes
                         .fetch_sub(evicted.len() as u64, Ordering::Relaxed);
@@ -640,7 +735,8 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
                 let is_win_drive = s.len() >= 2
                     && s.as_bytes()[0].is_ascii_alphabetic()
                     && s.as_bytes()[1] == b':';
-                if is_win_drive || is_windows_reserved_segment(&s) {
+                // Reject NTFS Alternate Data Streams / colons consistently with `is_clean_rel_vfs`.
+                if is_win_drive || s.contains(':') || is_windows_reserved_segment(&s) {
                     return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
                 }
                 clean.push(seg);

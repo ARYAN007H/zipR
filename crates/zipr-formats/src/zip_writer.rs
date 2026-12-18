@@ -1,11 +1,10 @@
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use flate2::{Compress, Compression as FlateLevel};
 use rayon::prelude::*;
 use zipr_codecs::{compress_raw_deflate_into, crc32_hash};
-use zipr_core::{Result, ZiprError};
+use zipr_core::{Result, ZiprError, open_or_replace_safe_file};
 use zipr_format::ZiprInputFile;
 
 const LOCAL_FILE_SIG: u32 = 0x0403_4B50;
@@ -26,6 +25,33 @@ struct PreparedZipEntry {
     raw_size: u64,
     packed_bytes: Vec<u8>,
     external_attr: u32,
+    dos_time: u16,
+    dos_date: u16,
+}
+
+/// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into DOS `(time, date)` fields,
+/// clamping pre-1980 or out-of-range timestamps to the valid DOS epoch (1980-01-01 00:00:00).
+fn unix_to_dos_datetime(unix_secs: Option<i64>) -> (u16, u16) {
+    let secs = unix_secs.unwrap_or(1_704_067_200).max(315_532_800); // default 2024-01-01, min 1980-01-01
+    let days = secs / 86_400;
+    let sod = secs % 86_400;
+    let hour = (sod / 3_600) as u16;
+    let minute = ((sod % 3_600) / 60) as u16;
+    let second = ((sod % 60) / 2) as u16;
+    // Howard Hinnant civil_from_days algorithm (exact UTC Gregorian date).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
+    let year = (y + i64::from(month <= 2)).clamp(1980, 2107) as u16;
+    let dos_time = (hour << 11) | (minute << 5) | second;
+    let dos_date = ((year - 1980) << 9) | (month << 5) | day;
+    (dos_time, dos_date)
 }
 
 /// Parallel PKZIP writer using Rayon + SIMD `zlib-rs` raw Deflate across all CPU cores.
@@ -49,6 +75,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                         path.push('/');
                     }
                     let ext_attr = ((item.permissions.unwrap_or(0o755) & 0o777) << 16) | 0x10;
+                    let (dos_time, dos_date) = unix_to_dos_datetime(item.modified_unix);
                     return Ok(PreparedZipEntry {
                         name_bytes: path.into_bytes(),
                         method: METHOD_STORE,
@@ -56,6 +83,8 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                         raw_size: 0,
                         packed_bytes: Vec::new(),
                         external_attr: ext_attr,
+                        dos_time,
+                        dos_date,
                     });
                 }
 
@@ -73,6 +102,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                     }
                 };
                 let ext_attr = (item.permissions.unwrap_or(0o644) & 0o777) << 16;
+                let (dos_time, dos_date) = unix_to_dos_datetime(item.modified_unix);
 
                 Ok(PreparedZipEntry {
                     name_bytes: path.into_bytes(),
@@ -81,12 +111,16 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                     raw_size,
                     packed_bytes,
                     external_attr: ext_attr,
+                    dos_time,
+                    dos_date,
                 })
             },
         )
         .collect::<Result<Vec<_>>>()?;
 
-    let file = File::create(dest)?;
+    let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
+        ZiprError::PathTraversal(dest.to_path_buf())
+    })?;
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
     let mut offset: u64 = 0;
 
@@ -95,10 +129,6 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         local_offset: u64,
     }
     let mut central = Vec::with_capacity(prepared.len());
-
-    // DOS timestamp 2024-01-01 00:00:00
-    let dos_time: u16 = 0;
-    let dos_date: u16 = (44 << 9) | (1 << 5) | 1;
 
     for entry in &prepared {
         if entry.name_bytes.len() > u16::MAX as usize {
@@ -135,8 +165,8 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
         hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
         hdr[8..10].copy_from_slice(&entry.method.to_le_bytes());
-        hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
-        hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
+        hdr[10..12].copy_from_slice(&entry.dos_time.to_le_bytes());
+        hdr[12..14].copy_from_slice(&entry.dos_date.to_le_bytes());
         hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
         hdr[18..22].copy_from_slice(&lfh_comp.to_le_bytes());
         hdr[22..26].copy_from_slice(&lfh_raw.to_le_bytes());
@@ -182,8 +212,8 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         cdh[6..8].copy_from_slice(&version_needed.to_le_bytes());
         cdh[8..10].copy_from_slice(&FLAG_UTF8.to_le_bytes());
         cdh[10..12].copy_from_slice(&e.method.to_le_bytes());
-        cdh[12..14].copy_from_slice(&dos_time.to_le_bytes());
-        cdh[14..16].copy_from_slice(&dos_date.to_le_bytes());
+        cdh[12..14].copy_from_slice(&e.dos_time.to_le_bytes());
+        cdh[14..16].copy_from_slice(&e.dos_date.to_le_bytes());
         cdh[16..20].copy_from_slice(&e.crc32.to_le_bytes());
         cdh[20..24]
             .copy_from_slice(&if need_comp { u32::MAX } else { packed_len as u32 }.to_le_bytes());

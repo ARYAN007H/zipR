@@ -67,8 +67,16 @@ pub fn decompress_raw_deflate_into(
                 codec: "Deflate(zlib-rs)".into(),
                 message: e.to_string(),
             })?;
-        if matches!(status, Status::StreamEnd) || out.len() == cap {
+        if matches!(status, Status::StreamEnd) {
             return Ok(());
+        }
+        // Only fall back when output outgrew speculative prealloc; otherwise surface truncation.
+        if out.len() < cap {
+            out.clear();
+            return Err(ZiprError::Codec {
+                codec: "Deflate(zlib-rs)".into(),
+                message: "truncated or corrupt Deflate stream (missing end-of-block)".into(),
+            });
         }
         out.clear();
     }
@@ -114,19 +122,25 @@ pub fn compress_raw_deflate_into(
     let mut in_off = 0usize;
     loop {
         let prev_in = comp.total_in();
+        let prev_out = out.len();
         let status = comp
             .compress_vec(&input[in_off..], out, FlushCompress::Finish)
             .map_err(|e| ZiprError::Codec {
                 codec: "Deflate(zlib-rs)".into(),
                 message: e.to_string(),
             })?;
-        let consumed = (comp.total_in() - prev_in) as usize;
-        in_off += consumed;
+        let consumed = comp.total_in().saturating_sub(prev_in) as usize;
+        in_off = in_off.saturating_add(consumed);
         if matches!(status, Status::StreamEnd) {
             break;
         }
         if out.capacity() == out.len() {
-            out.reserve((input.len() - in_off).max(1024));
+            out.reserve(input.len().saturating_sub(in_off).max(1024));
+        } else if consumed == 0 && out.len() == prev_out {
+            return Err(ZiprError::Codec {
+                codec: "Deflate(zlib-rs)".into(),
+                message: "Deflate compressor made no forward progress".into(),
+            });
         }
     }
     Ok(())
@@ -146,10 +160,11 @@ pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
 }
 
 /// Reusable Zstd compressor context wrapper so multi-core chunk encoding avoids
-/// allocating a new `ZSTD_CCtx` per chunk.
+/// allocating a new `ZSTD_CCtx` or re-zeroing destination buffers per chunk.
 pub struct ZstdBulkCompressor {
     inner: Option<zstd::bulk::Compressor<'static>>,
     level: u32,
+    scratch: Vec<u8>,
 }
 
 impl ZstdBulkCompressor {
@@ -158,14 +173,16 @@ impl ZstdBulkCompressor {
         Self {
             inner: zstd::bulk::Compressor::new(lvl).ok(),
             level,
+            scratch: Vec::new(),
         }
     }
 }
 
 /// Reusable Zstd decompressor context wrapper so parallel extraction avoids
-/// allocating a new `ZSTD_DCtx` per chunk.
+/// allocating a new `ZSTD_DCtx` or re-zeroing destination buffers per chunk.
 pub struct ZstdBulkDecompressor {
     inner: Option<zstd::bulk::Decompressor<'static>>,
+    scratch: Vec<u8>,
 }
 
 impl Default for ZstdBulkDecompressor {
@@ -178,6 +195,7 @@ impl ZstdBulkDecompressor {
     pub fn new() -> Self {
         Self {
             inner: zstd::bulk::Decompressor::new().ok(),
+            scratch: Vec::new(),
         }
     }
 }
@@ -190,11 +208,14 @@ pub fn compress_zstd_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let bound = input.len().saturating_add(input.len() >> 7).saturating_add(512);
-    out.resize(bound, 0);
+    if comp.scratch.len() < bound {
+        comp.scratch.resize(bound, 0);
+    }
     if let Some(c) = comp.inner.as_mut()
-        && let Ok(written) = c.compress_to_buffer(input, out.as_mut_slice())
+        && let Ok(written) = c.compress_to_buffer(input, &mut comp.scratch[..bound])
     {
-        out.truncate(written);
+        out.clear();
+        out.extend_from_slice(&comp.scratch[..written]);
         return Ok(());
     }
     let lvl = (comp.level as i32).clamp(1, 22);
@@ -221,11 +242,13 @@ pub fn decompress_zstd_into(
     if let Some(cap) = expected_size
         && cap <= prealloc
     {
-        out.resize(cap, 0);
+        if dec.scratch.len() < cap {
+            dec.scratch.resize(cap, 0);
+        }
         if let Some(d) = dec.inner.as_mut()
-            && let Ok(written) = d.decompress_to_buffer(input, out.as_mut_slice())
+            && let Ok(written) = d.decompress_to_buffer(input, &mut dec.scratch[..cap])
         {
-            out.truncate(written);
+            out.extend_from_slice(&dec.scratch[..written]);
             return Ok(());
         }
     }
@@ -418,7 +441,7 @@ pub fn decompress_bytes(
         }
         CodecId::Lzma2 => {
             let mut out = Vec::with_capacity(cap);
-            let dec = XzReader::new(input, false);
+            let dec = XzReader::new(input, true);
             read_to_end_bounded(dec, &mut out, "XZ/LZMA2", limit)?;
             Ok(out)
         }
@@ -468,7 +491,16 @@ fn parse_rfc1952_header(input: &[u8]) -> Option<usize> {
         pos += nul + 1;
     }
     if flg & 0x02 != 0 {
-        pos = pos.checked_add(2)?;
+        let crc_end = pos.checked_add(2)?;
+        if crc_end > input.len() {
+            return None;
+        }
+        let expected = u16::from_le_bytes([input[pos], input[pos + 1]]);
+        let actual = (crate::crypto::crc32_hash(&input[..pos]) & 0xFFFF) as u16;
+        if actual != expected {
+            return None;
+        }
+        pos = crc_end;
     }
     if pos + 8 > input.len() {
         return None;
@@ -599,5 +631,37 @@ mod security_tests {
         let mut big = Vec::new();
         let dec = DeflateDecoder::new(&packed_deflate[..]);
         assert!(read_to_end_bounded(dec, &mut big, "Deflate", 16).is_err());
+
+        // Truncated Deflate stream must NEVER be accepted as Ok
+        let truncated = &packed_deflate[..packed_deflate.len().saturating_sub(2)];
+        assert!(decompress_raw_deflate(truncated, Some(payload.len())).is_err());
+    }
+
+    #[test]
+    fn multistream_xz_decodes_all_concatenated_streams() {
+        let a = compress_bytes(CodecId::Lzma2, b"stream-one-", 1).unwrap();
+        let b = compress_bytes(CodecId::Lzma2, b"stream-two", 1).unwrap();
+        let mut combined = Vec::with_capacity(a.len() + b.len());
+        combined.extend_from_slice(&a);
+        combined.extend_from_slice(&b);
+        let decoded = decompress_bytes(CodecId::Lzma2, &combined, None).unwrap();
+        assert_eq!(decoded, b"stream-one-stream-two");
+    }
+
+    #[test]
+    fn gzip_fhcrc_validation_rejects_bad_header_crc_in_fast_path() {
+        let mut gz = compress_gzip(b"hello fhcrc", 6).unwrap();
+        // Set FHCRC bit and append wrong 2-byte CRC16 right after the 10-byte header
+        gz[3] |= 0x02;
+        gz.insert(10, 0xDE);
+        gz.insert(11, 0xAD);
+        assert!(parse_rfc1952_header(&gz).is_none());
+        // Fix CRC16 and verify fast path accepts it
+        let crc16 = (crate::crypto::crc32_hash(&gz[..10]) & 0xFFFF) as u16;
+        let bytes = crc16.to_le_bytes();
+        gz[10] = bytes[0];
+        gz[11] = bytes[1];
+        assert_eq!(parse_rfc1952_header(&gz), Some(12));
+        assert_eq!(decompress_gzip(&gz).unwrap(), b"hello fhcrc");
     }
 }

@@ -19,8 +19,8 @@ use zipr_codecs::{compress_bytes, compress_gzip, crc32_hash, decompress_raw_defl
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs, normalize_vfs_path,
-    open_or_replace_safe_file, read_to_end_capped, sanitize_extract_path, unique_rename_path,
-    verify_existing_dir_not_symlink, write_safe_file,
+    open_or_replace_safe_file, open_target_for_policy, read_to_end_capped, sanitize_extract_path,
+    set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
 };
 use zipr_format::{ZiprContainer, ZiprInputFile, ZiprPackOptions, ZiprPackStats, write_zipr_archive};
 use zipr_rar::open_rar;
@@ -316,18 +316,10 @@ impl ZiprRegistry {
                                 let res = (|| -> Result<()> {
                                     if let Some(mut f) = open_or_replace_safe_file(&item.target)? {
                                         f.write_all(&item.data)?;
-                                    }
-                                    #[cfg(unix)]
-                                    if preserve_perms
-                                        && let Some(mode) = item.mode
-                                    {
-                                        use std::os::unix::fs::PermissionsExt;
-                                        let safe_mode = mode & 0o777;
-                                        if safe_mode != 0 {
-                                            let _ = fs::set_permissions(
-                                                &item.target,
-                                                fs::Permissions::from_mode(safe_mode),
-                                            );
+                                        if preserve_perms
+                                            && let Some(mode) = item.mode
+                                        {
+                                            set_file_permissions_safe(&f, mode);
                                         }
                                     }
                                     let n = item.data.len() as u64;
@@ -676,7 +668,7 @@ impl ZiprRegistry {
                     let mut buf = pool_rx.try_recv().unwrap_or_default();
                     buf.clear();
                     if len > 0 {
-                        buf.reserve(len);
+                        buf.reserve(len.min(16 * 1024 * 1024));
                         (&mut reader)
                             .take(raw_size)
                             .read_to_end(&mut buf)
@@ -863,18 +855,10 @@ impl ZiprRegistry {
                         let res = (|| -> Result<()> {
                             if let Some(mut f) = open_or_replace_safe_file(&item.target)? {
                                 f.write_all(&item.data)?;
-                            }
-                            #[cfg(unix)]
-                            if preserve_perms
-                                && let Some(mode) = item.mode
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let safe_mode = mode & 0o777;
-                                if safe_mode != 0 {
-                                    let _ = fs::set_permissions(
-                                        &item.target,
-                                        fs::Permissions::from_mode(safe_mode),
-                                    );
+                                if preserve_perms
+                                    && let Some(mode) = item.mode
+                                {
+                                    set_file_permissions_safe(&f, mode);
                                 }
                             }
                             let n = item.data.len() as u64;
@@ -1310,23 +1294,20 @@ impl ZiprRegistry {
                         );
                     }
                     guard.reserve_files_and_bytes(1, data.len() as u64)?;
-                    if options.conflict == ConflictPolicy::Skip && target.exists() {
+                    if !write_fast_file_with_policy(target, data, options.conflict)? {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
-                    write_fast_file(target, data)?;
                     bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
                     files_extracted.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
 
                 guard.reserve_files_and_bytes(1, data.len() as u64)?;
-                if options.conflict == ConflictPolicy::Skip && target.exists() {
+                if !write_fast_file_with_policy(target, data, options.conflict)? {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-
-                write_fast_file(target, data)?;
                 let done_b =
                     bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
                 let done_f = files_extracted.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1673,23 +1654,10 @@ fn try_fast_unwrap_nested_zip(
         path_buf.push(nested_dest);
         path_buf.push(rel_path);
 
-        let renamed_target;
-        let write_target: &Path = if options.conflict != ConflictPolicy::Overwrite && path_buf.exists()
-        {
-            match options.conflict {
-                ConflictPolicy::Skip => {
-                    skipped += 1;
-                    continue;
-                }
-                ConflictPolicy::Rename => {
-                    renamed_target = unique_rename_path(path_buf);
-                    &renamed_target
-                }
-                ConflictPolicy::Overwrite => path_buf.as_path(),
-            }
-        } else {
-            path_buf.as_path()
-        };
+        if options.conflict == ConflictPolicy::Skip && path_buf.exists() {
+            skipped += 1;
+            continue;
+        }
 
         let payload: &[u8] = if rec.method == 0 {
             if options.verify_checksums {
@@ -1718,14 +1686,13 @@ fn try_fast_unwrap_nested_zip(
             scratch.as_slice()
         };
 
-        if let Some(mut f) = open_or_replace_safe_file(write_target)? {
-            f.write_all(payload)?;
-        }
-
-        #[cfg(unix)]
+        let Some(mut f) = open_target_for_policy(path_buf, options.conflict)? else {
+            skipped += 1;
+            continue;
+        };
+        f.write_all(payload)?;
         if options.preserve_permissions && rec.mode != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(write_target, fs::Permissions::from_mode(rec.mode));
+            set_file_permissions_safe(&f, rec.mode);
         }
 
         files_extracted += 1;
@@ -1741,15 +1708,31 @@ fn try_fast_unwrap_nested_zip(
 }
 
 #[inline]
-fn write_fast_file(path: &Path, data: &[u8]) -> Result<()> {
-    match write_safe_file(path, data) {
-        Ok(()) => Ok(()),
+fn write_fast_file_with_policy(
+    path: &Path,
+    data: &[u8],
+    conflict: ConflictPolicy,
+) -> Result<bool> {
+    if conflict == ConflictPolicy::Skip && path.exists() {
+        return Ok(false);
+    }
+    match open_target_for_policy(path, conflict) {
+        Ok(Some(mut f)) => {
+            f.write_all(data)?;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
         Err(ZiprError::Io(e)) if e.kind() == ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
                 verify_existing_dir_not_symlink(parent)?;
             }
-            write_safe_file(path, data)
+            if let Some(mut f) = open_target_for_policy(path, conflict)? {
+                f.write_all(data)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         Err(e) => Err(e),
     }
@@ -1827,10 +1810,24 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         })
         .collect();
 
-    // Read all files in parallel across Rayon cores before compression.
+    // Read all files and metadata in parallel across Rayon cores before compression.
     let collected: Vec<ZiprInputFile> = walk_items
         .into_par_iter()
         .map(|item| -> Result<ZiprInputFile> {
+            let meta = fs::metadata(&item.path)?;
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let permissions = None;
+
             let data = if item.is_dir {
                 Vec::new()
             } else {
@@ -1839,8 +1836,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
             Ok(ZiprInputFile {
                 vfs_path: item.vfs_path,
                 is_dir: item.is_dir,
-                modified_unix: None,
-                permissions: None,
+                modified_unix,
+                permissions,
                 data,
             })
         })
@@ -1909,7 +1906,12 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                     if !item.is_dir {
                         let mut hdr = tar::Header::new_gnu();
                         hdr.set_size(item.data.len() as u64);
-                        hdr.set_mode(0o644);
+                        hdr.set_mode(item.permissions.unwrap_or(0o644));
+                        if let Some(mtime) = item.modified_unix
+                            && mtime >= 0
+                        {
+                            hdr.set_mtime(mtime as u64);
+                        }
                         hdr.set_cksum();
                         builder.append_data(&mut hdr, &item.vfs_path, Cursor::new(&item.data))?;
                     }
@@ -1922,7 +1924,11 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 PackFormat::TarGz => compress_gzip(&tar_buf, 6)?,
                 _ => unreachable!(),
             };
-            fs::write(dest, &out_bytes)?;
+            if let Some(mut f) = open_or_replace_safe_file(dest)? {
+                f.write_all(&out_bytes)?;
+            } else {
+                return Err(ZiprError::PathTraversal(dest.to_path_buf()));
+            }
             Ok(PackSummary {
                 files: file_count,
                 raw_bytes,
@@ -2573,5 +2579,145 @@ mod chaos_and_security_tests {
             fs::read(ok_out.join("folder with spaces/résumé 🚀/data.txt")).unwrap(),
             b"utf8-ok"
         );
+    }
+
+    #[test]
+    fn regression_conflict_policies_duplicate_names_and_format_tightening() {
+        let reg = ZiprRegistry::default();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1) Duplicate entry names in ZIP with Rename/Skip/Overwrite must not race or lose files
+        let mut zbuf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zbuf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("dup.txt", opts).unwrap();
+            zw.write_all(b"first-copy").unwrap();
+            zw.start_file("dup.txt", opts).unwrap();
+            zw.write_all(b"second-copy").unwrap();
+            zw.finish().unwrap();
+        }
+        let dup_zip = zbuf.into_inner();
+        let out_ren = tmp.path().join("dup_rename");
+        let mut ren_opts = ExtractOptions::new(&out_ren);
+        ren_opts.conflict = ConflictPolicy::Rename;
+        let sum = reg
+            .open_source(ArchiveSource::from_bytes("dup.zip", dup_zip.clone()), None)
+            .unwrap()
+            .extract_to(&ren_opts, None)
+            .unwrap();
+        assert_eq!(sum.files_extracted, 2);
+        assert_eq!(fs::read(out_ren.join("dup.txt")).unwrap(), b"first-copy");
+        assert_eq!(fs::read(out_ren.join("dup (1).txt")).unwrap(), b"second-copy");
+
+        let out_skip = tmp.path().join("dup_skip");
+        fs::create_dir_all(&out_skip).unwrap();
+        fs::write(out_skip.join("dup.txt"), b"keep-me").unwrap();
+        let mut skip_opts = ExtractOptions::new(&out_skip);
+        skip_opts.conflict = ConflictPolicy::Skip;
+        let sum_skip = reg
+            .open_source(ArchiveSource::from_bytes("dup.zip", dup_zip), None)
+            .unwrap()
+            .extract_to(&skip_opts, None)
+            .unwrap();
+        assert_eq!(sum_skip.skipped, 2);
+        assert_eq!(fs::read(out_skip.join("dup.txt")).unwrap(), b"keep-me");
+
+        // 2) ZIP parallel writer preserves non-default timestamp (2025-06-15 12:00:00 UTC)
+        let src_ts = tmp.path().join("ts.zip");
+        zip_writer::write_zip_parallel(
+            &src_ts,
+            &[ZiprInputFile {
+                vfs_path: "stamp.txt".into(),
+                is_dir: false,
+                modified_unix: Some(1_749_988_800),
+                permissions: Some(0o640),
+                data: b"timestamped".to_vec(),
+            }],
+            6,
+        )
+        .unwrap();
+        let mut za = zip::ZipArchive::new(File::open(&src_ts).unwrap()).unwrap();
+        let dt = za.by_index(0).unwrap().last_modified().unwrap();
+        assert_eq!((dt.year(), dt.month(), dt.day()), (2025, 6, 15));
+
+        // 3) Tightened magic detection rejects Java .class as MUB, short SWF, bogus MBR, bad IHEX
+        let java_class = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D, 0, 0, 0, 0];
+        assert!(detect_format(&java_class, None).is_err());
+
+        let short_swf = b"FWS\x00\x01\x02\x03\x04";
+        assert!(detect_format(short_swf, None).is_err());
+
+        let mut bogus_mbr = vec![0u8; 512];
+        bogus_mbr[510] = 0x55;
+        bogus_mbr[511] = 0xAA;
+        bogus_mbr[446] = 0x77; // invalid boot flag
+        bogus_mbr[450] = 0x83;
+        assert!(detect_format(&bogus_mbr, None).is_err());
+
+        let not_ihex = b":hello world not hex\n";
+        assert!(detect_format(not_ihex, None).is_err());
+
+        let valid_ihex = b":020000040000FA\n:00000001FF\n";
+        assert_eq!(detect_format(valid_ihex, None).unwrap(), FormatId::Ihex);
+
+        // 4) IHEX checksum verifier ignores corrupted records
+        let bad_ihex = b":02000000AABB00\n:00000001FF\n";
+        let ihex_c = reg
+            .open_source(ArchiveSource::from_bytes("fw.hex", bad_ihex.to_vec()), None)
+            .unwrap();
+        assert_eq!(ihex_c.read_entry_bytes(0, None, None).unwrap(), b"");
+
+        // 5) V7 TAR (no ustar magic) detected cleanly via checksum
+        let mut v7_tar = vec![0u8; 1024];
+        v7_tar[0..6].copy_from_slice(b"v7.txt");
+        v7_tar[100..107].copy_from_slice(b"000644 ");
+        v7_tar[124..135].copy_from_slice(b"00000000000");
+        v7_tar[136..147].copy_from_slice(b"00000000000");
+        v7_tar[156] = b'0';
+        let mut chk: u32 = 8 * (b' ' as u32);
+        for &b in &v7_tar[0..148] {
+            chk += b as u32;
+        }
+        for &b in &v7_tar[156..512] {
+            chk += b as u32;
+        }
+        let chk_str = format!("{chk:06o}\0 ");
+        v7_tar[148..156].copy_from_slice(chk_str.as_bytes());
+        assert_eq!(detect_format(&v7_tar, None).unwrap(), FormatId::Tar);
+
+        // 6) CFB magic check & VHD conectix check reject forged headers
+        assert!(installers::InstallerContainer::open(
+            FormatId::MsiCom,
+            ArchiveSource::from_bytes("fake.msi", vec![0u8; 512])
+        )
+        .is_err());
+        assert!(disk_fs::DiskImageContainer::open(
+            FormatId::Vhd,
+            ArchiveSource::from_bytes("fake.vhd", vec![0u8; 512])
+        )
+        .is_err());
+
+        // 7) FAT32 root_entries == 0 returns empty without scanning past data_start
+        let mut fat32 = vec![0u8; 2048];
+        fat32[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat32[13] = 1;
+        fat32[14..16].copy_from_slice(&1u16.to_le_bytes());
+        fat32[16] = 1;
+        fat32[17..19].copy_from_slice(&0u16.to_le_bytes()); // FAT32
+        fat32[36..40].copy_from_slice(&1u32.to_le_bytes());
+        fat32[82..87].copy_from_slice(b"FAT32");
+        fat32[510] = 0x55;
+        fat32[511] = 0xAA;
+        let fat_c = disk_fs::DiskImageContainer::open(
+            FormatId::Fat,
+            ArchiveSource::from_bytes("fs.fat", fat32),
+        )
+        .unwrap();
+        assert!(fat_c.entries().is_empty());
+
+        // 8) NTFS ADS colon rejected in sanitize_extract_path
+        assert!(sanitize_extract_path(tmp.path(), "report.txt:hidden_stream").is_err());
     }
 }

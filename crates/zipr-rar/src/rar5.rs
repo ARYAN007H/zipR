@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -7,14 +6,16 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use zipr_codecs::{
-    blake2sp_hash, crc32_hash, decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta,
-    decrypt_aes256_cbc_nopad, derive_rar5_keys,
+    blake2sp_hash, crc32_hash, ct_eq, decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86,
+    decode_delta, decrypt_aes256_cbc_nopad, derive_rar5_keys,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, open_or_replace_safe_file,
-    prepare_extract_targets, unique_rename_path,
+    ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
+    ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
+    open_target_for_policy, prepare_extract_targets,
 };
+#[cfg(unix)]
+use zipr_core::set_file_permissions_safe;
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
 
@@ -28,6 +29,8 @@ const HDR_END: u64 = 5;
 
 const HFL_EXTRA: u64 = 0x0001;
 const HFL_DATA: u64 = 0x0002;
+const HFL_SPLITBEFORE: u64 = 0x0004;
+const HFL_SPLITAFTER: u64 = 0x0008;
 
 const FHEXTRA_CRYPT: u64 = 0x01;
 const FHEXTRA_HASH: u64 = 0x02;
@@ -49,6 +52,7 @@ struct Rar5FileMeta {
     method: u8,
     dict_bits: u32,
     is_solid: bool,
+    is_split: bool,
     crc32: Option<u32>,
     blake2sp: Option<[u8; 32]>,
     crypt: Option<Rar5CryptMeta>,
@@ -86,7 +90,8 @@ impl Rar5Container {
             let expected_crc = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
             pos += 4;
             let hdr_size_start = pos;
-            let hdr_size = read_vint(bytes, &mut pos)? as usize;
+            let hdr_size = usize::try_from(read_vint(bytes, &mut pos)?)
+                .map_err(|_| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
             let hdr_body_start = pos;
             let hdr_end = hdr_body_start
                 .checked_add(hdr_size)
@@ -106,12 +111,14 @@ impl Rar5Container {
             let htype = read_vint(bytes, &mut pos)?;
             let hflags = read_vint(bytes, &mut pos)?;
             let extra_size = if (hflags & HFL_EXTRA) != 0 {
-                read_vint(bytes, &mut pos)? as usize
+                usize::try_from(read_vint(bytes, &mut pos)?)
+                    .map_err(|_| ZiprError::CorruptHeader("RAR5 extra size overflow".into()))?
             } else {
                 0
             };
             let data_size = if (hflags & HFL_DATA) != 0 {
-                read_vint(bytes, &mut pos)? as usize
+                usize::try_from(read_vint(bytes, &mut pos)?)
+                    .map_err(|_| ZiprError::CorruptHeader("RAR5 data size overflow".into()))?
             } else {
                 0
             };
@@ -165,12 +172,16 @@ impl Rar5Container {
                     };
                     let comp_info = read_vint(bytes, &mut pos)?;
                     let _host_os = read_vint(bytes, &mut pos)?;
-                    let name_len = read_vint(bytes, &mut pos)? as usize;
-                    if pos + name_len > hdr_end {
+                    let name_len = usize::try_from(read_vint(bytes, &mut pos)?)
+                        .map_err(|_| ZiprError::CorruptHeader("RAR5 filename length overflow".into()))?;
+                    let name_end = pos
+                        .checked_add(name_len)
+                        .ok_or_else(|| ZiprError::CorruptHeader("RAR5 filename overflow".into()))?;
+                    if name_end > hdr_end {
                         return Err(ZiprError::CorruptHeader("RAR5 filename truncated".into()));
                     }
-                    let raw_name = String::from_utf8_lossy(&bytes[pos..pos + name_len]).into_owned();
-                    pos += name_len;
+                    let raw_name = String::from_utf8_lossy(&bytes[pos..name_end]).into_owned();
+                    pos = name_end;
 
                     // Parse RAR5 extra area blocks (encryption, BLAKE2sp hash, high-precision time)
                     let extra_start = hdr_end.saturating_sub(extra_size);
@@ -228,12 +239,22 @@ impl Rar5Container {
                             }
                             FHEXTRA_HTIME => {
                                 let tflags = read_vint(bytes, &mut epos).unwrap_or(0);
-                                if (tflags & 0x02) != 0 && (tflags & 0x01) != 0 && epos + 8 <= rec_end
-                                {
-                                    let win_ft = u64::from_le_bytes(
-                                        bytes[epos..epos + 8].try_into().expect("8"),
-                                    );
-                                    htime = Some((win_ft / 10_000_000) as i64 - 11_644_473_600);
+                                let is_unix = (tflags & 0x01) != 0;
+                                if (tflags & 0x02) != 0 {
+                                    if is_unix && epos + 4 <= rec_end {
+                                        let ts = u32::from_le_bytes(
+                                            bytes[epos..epos + 4].try_into().expect("4"),
+                                        );
+                                        htime = Some(ts as i64);
+                                    } else if !is_unix && epos + 8 <= rec_end {
+                                        let win_ft = u64::from_le_bytes(
+                                            bytes[epos..epos + 8].try_into().expect("8"),
+                                        );
+                                        let secs = win_ft / 10_000_000;
+                                        if let Ok(secs_i64) = i64::try_from(secs) {
+                                            htime = secs_i64.checked_sub(11_644_473_600);
+                                        }
+                                    }
                                 }
                             }
                             _ => {}
@@ -268,6 +289,7 @@ impl Rar5Container {
                     entry.data_len = data_size as u64;
 
                     entries.push(entry);
+                    let is_split = (hflags & (HFL_SPLITBEFORE | HFL_SPLITAFTER)) != 0;
                     metas.push(Rar5FileMeta {
                         unpacked_size,
                         packed_offset: hdr_end,
@@ -275,6 +297,7 @@ impl Rar5Container {
                         method,
                         dict_bits,
                         is_solid,
+                        is_split,
                         crc32: data_crc,
                         blake2sp: file_blake2sp,
                         crypt: file_crypt,
@@ -294,7 +317,9 @@ impl Rar5Container {
             }
         }
 
-        let _ = &header_crypt;
+        if header_crypt.is_some() && entries.is_empty() {
+            return Err(ZiprError::PasswordRequired);
+        }
         Ok(Self {
             source,
             entries,
@@ -303,17 +328,12 @@ impl Rar5Container {
         })
     }
 
-    fn decode_single_entry(&self, idx: usize, password: Option<&str>) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.decode_single_entry_into(idx, password, true, &mut out)?;
-        Ok(out)
-    }
-
-    fn decode_single_entry_into(
+    fn decode_entry_with_state(
         &self,
         idx: usize,
         password: Option<&str>,
         verify_checksums: bool,
+        solid_state: Option<&mut Rar5SolidState>,
         output: &mut Vec<u8>,
     ) -> Result<()> {
         output.clear();
@@ -324,6 +344,12 @@ impl Rar5Container {
         let entry = &self.entries[idx];
         if entry.is_dir {
             return Ok(());
+        }
+        if meta.is_split {
+            return Err(ZiprError::UnsupportedFormat(format!(
+                "multi-volume split RAR5 entry '{}' requires all volumes",
+                entry.path
+            )));
         }
         let bytes = self.source.as_bytes();
         let end = meta
@@ -337,19 +363,18 @@ impl Rar5Container {
 
         let decrypted_buf;
         let payload = if let Some(crypt) = &meta.crypt {
+            if crypt.kdf_count > 24 {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "RAR5 KDF iteration count {} exceeds spec maximum 24",
+                    crypt.kdf_count
+                )));
+            }
             let pw = password.ok_or(ZiprError::PasswordRequired)?;
-            let (dk_key, _, dk_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
-            if let Some(expected_chk) = crypt.check_value {
-                let mut valid = true;
-                for i in 0..8 {
-                    if dk_check[i] != expected_chk[i] {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    return Err(ZiprError::InvalidPassword);
-                }
+            let (dk_key, _, psw_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
+            if let Some(expected_chk) = crypt.check_value
+                && !ct_eq(&psw_check[..8], &expected_chk[..8])
+            {
+                return Err(ZiprError::InvalidPassword);
             }
             decrypted_buf = decrypt_aes256_cbc_nopad(&dk_key, &crypt.iv, raw_slice)?;
             &decrypted_buf[..]
@@ -363,16 +388,29 @@ impl Rar5Container {
                 message: "RAR5 entry unpacked size exceeds 2 GiB safety limit".into(),
             });
         }
+        let unpacked_len = usize::try_from(meta.unpacked_size)
+            .map_err(|_| ZiprError::CorruptHeader("RAR5 unpacked size overflow".into()))?;
+        let max_shift = usize::BITS.saturating_sub(2);
+        let dict_size = 1usize << meta.dict_bits.min(max_shift);
+
         if meta.method == 0 {
-            let len = (meta.unpacked_size as usize).min(payload.len());
+            let len = unpacked_len.min(payload.len());
             output.extend_from_slice(&payload[..len]);
+            if let Some(st) = solid_state {
+                st.window.extend_from_slice(output);
+                st.trim_to_dict(dict_size);
+            }
+        } else if let Some(st) = solid_state {
+            st.dict_size = dict_size;
+            let base = st.window.len();
+            decode_rar5_lzss_with_state(payload, unpacked_len, st, meta.is_solid)?;
+            let end_pos = base.saturating_add(unpacked_len).min(st.window.len());
+            output.extend_from_slice(&st.window[base..end_pos]);
+            st.trim_to_dict(dict_size);
         } else {
-            decode_rar5_lzss_into(
-                payload,
-                meta.unpacked_size as usize,
-                1usize << meta.dict_bits,
-                output,
-            )?;
+            let mut local_state = Rar5SolidState::new(dict_size);
+            decode_rar5_lzss_with_state(payload, unpacked_len, &mut local_state, false)?;
+            output.extend_from_slice(&local_state.window[..unpacked_len.min(local_state.window.len())]);
         }
 
         if verify_checksums {
@@ -397,8 +435,25 @@ impl Rar5Container {
                 }
             }
         }
-        output.truncate(meta.unpacked_size as usize);
+        output.truncate(unpacked_len);
         Ok(())
+    }
+
+    fn decode_single_entry(&self, idx: usize, password: Option<&str>) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decode_entry_with_state(idx, password, true, None, &mut out)?;
+        Ok(out)
+    }
+
+    fn solid_chain_anchor(&self, idx: usize) -> usize {
+        let mut start = idx;
+        while start > 0 && self.metas[start].is_solid {
+            start -= 1;
+            while start > 0 && self.entries[start].is_dir {
+                start -= 1;
+            }
+        }
+        start
     }
 }
 
@@ -439,24 +494,18 @@ impl ArchiveContainer for Rar5Container {
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
 
-        // If solid, walk back to start of solid chain and decode sequentially into shared window.
+        // If solid, walk back to non-solid anchor and decode sequentially with persistent dictionary.
         let mut decoded = if meta.is_solid {
-            let mut chain_start = idx;
-            while chain_start > 0 && self.metas[chain_start].is_solid {
-                chain_start -= 1;
-            }
-            if chain_start == idx {
-                self.decode_single_entry(idx, password)?
-            } else {
-                // Decode chain entries sequentially; non-solid anchor starts the chain
-                let mut last = Vec::new();
-                for cur in chain_start..=idx {
-                    if !self.entries[cur].is_dir {
-                        last = self.decode_single_entry(cur, password)?;
-                    }
+            let chain_start = self.solid_chain_anchor(idx);
+            let anchor_dict = 1usize << self.metas[chain_start].dict_bits.min(usize::BITS.saturating_sub(2));
+            let mut state = Rar5SolidState::new(anchor_dict);
+            let mut last = Vec::new();
+            for cur in chain_start..=idx {
+                if !self.entries[cur].is_dir {
+                    self.decode_entry_with_state(cur, password, true, Some(&mut state), &mut last)?;
                 }
-                last
             }
+            last
         } else {
             self.decode_single_entry(idx, password)?
         };
@@ -476,142 +525,197 @@ impl ArchiveContainer for Rar5Container {
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let completed_files = AtomicU64::new(0);
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
 
-        // Partition non-solid entries (parallel) vs solid chains (each chain decoded once in O(N)).
-        let mut non_solid = Vec::new();
-        let mut solid_chains: Vec<Vec<(&VfsEntry, &std::path::PathBuf)>> = Vec::new();
-        let mut cur_chain: Vec<(&VfsEntry, &std::path::PathBuf)> = Vec::new();
+        // Map selected entry id -> target path for solid chain reconstruction.
+        let mut target_map: std::collections::HashMap<usize, Vec<&Path>> =
+            std::collections::HashMap::with_capacity(file_targets.len());
+        for (entry, path) in &file_targets {
+            target_map
+                .entry(entry.id as usize)
+                .or_default()
+                .push(path.as_path());
+        }
 
-        for (entry, target_ref) in &file_targets {
-            let idx = entry.id as usize;
-            if self.metas[idx].is_solid {
-                cur_chain.push((*entry, target_ref));
-            } else {
-                if !cur_chain.is_empty() {
-                    solid_chains.push(std::mem::take(&mut cur_chain));
+        // Partition non-solid standalone entries vs solid chains (anchor + trailing solid entries).
+        let mut solid_chain_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut in_solid_chain = vec![false; self.metas.len()];
+        let mut i = 0usize;
+        while i < self.metas.len() {
+            if self.entries[i].is_dir {
+                i += 1;
+                continue;
+            }
+            // Look ahead past dirs to see if the next file is solid.
+            let mut next_file = i + 1;
+            while next_file < self.metas.len() && self.entries[next_file].is_dir {
+                next_file += 1;
+            }
+            if next_file < self.metas.len() && self.metas[next_file].is_solid {
+                let chain_start = i;
+                let mut chain_end = next_file;
+                let mut probe = next_file + 1;
+                while probe < self.metas.len() {
+                    if self.entries[probe].is_dir {
+                        probe += 1;
+                        continue;
+                    }
+                    if self.metas[probe].is_solid {
+                        chain_end = probe;
+                        probe += 1;
+                    } else {
+                        break;
+                    }
                 }
-                non_solid.push((*entry, target_ref));
+                let any_selected = (chain_start..=chain_end).any(|k| target_map.contains_key(&k));
+                if any_selected {
+                    solid_chain_ranges.push((chain_start, chain_end));
+                }
+                for flag in &mut in_solid_chain[chain_start..=chain_end] {
+                    *flag = true;
+                }
+                i = chain_end + 1;
+            } else {
+                i += 1;
             }
         }
-        if !cur_chain.is_empty() {
-            solid_chains.push(cur_chain);
-        }
 
-        let write_entry =
-            |entry: &VfsEntry, target_ref: &Path, scratch: &mut Vec<u8>| -> Result<()> {
+        let non_solid: Vec<(&VfsEntry, &Path)> = file_targets
+            .iter()
+            .filter(|(e, _)| !in_solid_chain[e.id as usize])
+            .map(|(e, p)| (*e, p.as_path()))
+            .collect();
+
+        let write_buf = |entry: &VfsEntry, target_ref: &Path, data: &[u8]| -> Result<()> {
+            let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? else {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            f.write_all(data)?;
+            #[cfg(unix)]
+            if options.preserve_permissions
+                && let Some(mode) = entry.permissions
+            {
+                set_file_permissions_safe(&f, mode);
+            }
+            let len = data.len() as u64;
+            let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
+            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+            files_extracted.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = progress
+                && (done_f.is_multiple_of(64) || done_f == total_files)
+            {
+                let _ = tx.try_send(ProgressUpdate {
+                    completed_files: done_f,
+                    total_files,
+                    processed_bytes: done_b,
+                    total_bytes,
+                    current_entry: entry.path.clone(),
+                });
+            }
+            Ok(())
+        };
+
+        let write_non_solid = |entry: &VfsEntry, target_ref: &Path, scratch: &mut Vec<u8>| -> Result<()> {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            if let Some(slice) = self.try_borrow_store_slice(entry.id) {
+                if options.verify_checksums {
+                    let meta = &self.metas[entry.id as usize];
+                    if let Some(expected_b2) = meta.blake2sp
+                        && blake2sp_hash(slice) != expected_b2
+                    {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: "blake2sp".into(),
+                            actual: "mismatch".into(),
+                        });
+                    }
+                    if let Some(expected_crc) = meta.crc32 {
+                        let actual = crc32_hash(slice);
+                        if actual != expected_crc {
+                            return Err(ZiprError::ChecksumMismatch {
+                                entry: entry.path.clone(),
+                                expected: format!("{expected_crc:08x}"),
+                                actual: format!("{actual:08x}"),
+                            });
+                        }
+                    }
+                }
+                return write_buf(entry, target_ref, slice);
+            }
+            self.decode_entry_with_state(
+                entry.id as usize,
+                options.password.as_deref(),
+                options.verify_checksums,
+                None,
+                scratch,
+            )?;
+            write_buf(entry, target_ref, scratch)
+        };
+
+        let run_solid_chain = |(chain_start, chain_end): &(usize, usize)| -> Result<()> {
+            let anchor_dict =
+                1usize << self.metas[*chain_start].dict_bits.min(usize::BITS.saturating_sub(2));
+            let mut state = Rar5SolidState::new(anchor_dict);
+            let mut scratch = Vec::<u8>::with_capacity(1024 * 1024);
+            for cur in *chain_start..=*chain_end {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     return Err(ZiprError::Cancelled);
                 }
-                let target_owned;
-                let target: &Path =
-                    if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
-                        match options.conflict {
-                            ConflictPolicy::Skip => {
-                                skipped.fetch_add(1, Ordering::Relaxed);
-                                return Ok(());
-                            }
-                            ConflictPolicy::Rename => {
-                                target_owned = unique_rename_path(target_ref);
-                                &target_owned
-                            }
-                            ConflictPolicy::Overwrite => target_ref,
-                        }
-                    } else {
-                        target_ref
-                    };
-
-                let len: u64 = if let Some(slice) = self.try_borrow_store_slice(entry.id) {
-                    if options.verify_checksums {
-                        let meta = &self.metas[entry.id as usize];
-                        if let Some(expected_b2) = meta.blake2sp {
-                            if blake2sp_hash(slice) != expected_b2 {
-                                return Err(ZiprError::ChecksumMismatch {
-                                    entry: entry.path.clone(),
-                                    expected: "blake2sp".into(),
-                                    actual: "mismatch".into(),
-                                });
-                            }
-                        }
-                        if let Some(expected_crc) = meta.crc32 {
-                            let actual = crc32_hash(slice);
-                            if actual != expected_crc {
-                                return Err(ZiprError::ChecksumMismatch {
-                                    entry: entry.path.clone(),
-                                    expected: format!("{expected_crc:08x}"),
-                                    actual: format!("{actual:08x}"),
-                                });
-                            }
-                        }
-                    }
-                    if let Some(mut f) = open_or_replace_safe_file(target)? {
-                        f.write_all(slice)?;
-                    }
-                    slice.len() as u64
-                } else {
-                    self.decode_single_entry_into(
-                        entry.id as usize,
-                        options.password.as_deref(),
-                        options.verify_checksums,
-                        scratch,
-                    )?;
-                    if let Some(mut f) = open_or_replace_safe_file(target)? {
-                        f.write_all(scratch)?;
-                    }
-                    scratch.len() as u64
-                };
-
-                #[cfg(unix)]
-                if options.preserve_permissions {
-                    if let Some(mode) = entry.permissions {
-                        use std::os::unix::fs::PermissionsExt;
-                        let safe_mode = mode & 0o777;
-                        if safe_mode != 0 {
-                            let _ =
-                                fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
-                        }
+                if self.entries[cur].is_dir {
+                    continue;
+                }
+                let targets = target_map.get(&cur);
+                let should_verify = options.verify_checksums && targets.is_some();
+                self.decode_entry_with_state(
+                    cur,
+                    options.password.as_deref(),
+                    should_verify,
+                    Some(&mut state),
+                    &mut scratch,
+                )?;
+                if let Some(paths) = targets {
+                    for &t in paths {
+                        write_buf(&self.entries[cur], t, &scratch)?;
                     }
                 }
+            }
+            Ok(())
+        };
 
-                let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
-                let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
-                files_extracted.fetch_add(1, Ordering::Relaxed);
-
-                if let Some(tx) = progress
-                    && (done_f.is_multiple_of(64) || done_f == total_files)
-                {
-                    let _ = tx.try_send(ProgressUpdate {
-                        completed_files: done_f,
-                        total_files,
-                        processed_bytes: done_b,
-                        total_bytes,
-                        current_entry: entry.path.clone(),
-                    });
-                }
-                Ok(())
-            };
-
+        let dup_targets = has_duplicate_target_paths(&file_targets);
         let (res_non_solid, res_solid) = rayon::join(
             || -> Result<()> {
-                non_solid.par_iter().try_for_each_init(
-                    || Vec::<u8>::with_capacity(1024 * 1024),
-                    |scratch, (e, t)| write_entry(e, t, scratch),
-                )
+                if dup_targets {
+                    let mut scratch = Vec::<u8>::with_capacity(1024 * 1024);
+                    for &(e, t) in &non_solid {
+                        write_non_solid(e, t, &mut scratch)?;
+                    }
+                    Ok(())
+                } else {
+                    non_solid.par_iter().try_for_each_init(
+                        || Vec::<u8>::with_capacity(1024 * 1024),
+                        |scratch, (e, t)| write_non_solid(e, t, scratch),
+                    )
+                }
             },
             || -> Result<()> {
-                solid_chains.par_iter().try_for_each_init(
-                    || Vec::<u8>::with_capacity(1024 * 1024),
-                    |scratch, chain| -> Result<()> {
-                        for &(e, t) in chain {
-                            write_entry(e, t, scratch)?;
-                        }
-                        Ok(())
-                    },
-                )
+                if dup_targets {
+                    for range in &solid_chain_ranges {
+                        run_solid_chain(range)?;
+                    }
+                    Ok(())
+                } else {
+                    solid_chain_ranges.par_iter().try_for_each(run_solid_chain)
+                }
             },
         );
         res_non_solid?;
@@ -627,36 +731,78 @@ impl ArchiveContainer for Rar5Container {
     }
 }
 
+/// Persistent sliding-window & Huffman state for RAR5 solid archive chains.
+struct Rar5SolidState {
+    window: Vec<u8>,
+    dist_hist: [usize; 4],
+    last_len: usize,
+    block_tables: Option<Rar5Tables>,
+    dict_size: usize,
+}
+
+impl Rar5SolidState {
+    fn new(dict_size: usize) -> Self {
+        Self {
+            window: Vec::new(),
+            dist_hist: [0usize; 4],
+            last_len: 0,
+            block_tables: None,
+            dict_size,
+        }
+    }
+
+    fn trim_to_dict(&mut self, dict_size: usize) {
+        let cap = dict_size.max(4096);
+        if self.window.len() > cap.saturating_mul(2) {
+            let drop = self.window.len() - cap;
+            self.window.drain(0..drop);
+        }
+    }
+}
+
 /// Clean-room RAR5 Huffman + LZSS block decoder written strictly from the published RAR5 specification.
 #[cfg(test)]
 fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decode_rar5_lzss_into(input, expected_size, dict_size, &mut out)?;
-    Ok(out)
+    let mut state = Rar5SolidState::new(dict_size);
+    decode_rar5_lzss_with_state(input, expected_size, &mut state, false)?;
+    Ok(state.window)
 }
 
-fn decode_rar5_lzss_into(
+fn decode_rar5_lzss_with_state(
     input: &[u8],
     expected_size: usize,
-    dict_size: usize,
-    out: &mut Vec<u8>,
+    state: &mut Rar5SolidState,
+    preserve_state: bool,
 ) -> Result<()> {
-    out.clear();
     if expected_size == 0 {
         return Ok(());
     }
-    let reserve_cap = expected_size.min(input.len().saturating_mul(256).max(4096)).min(64 * 1024 * 1024);
-    if out.capacity() < reserve_cap {
-        out.reserve(reserve_cap - out.capacity());
+    if !preserve_state {
+        state.dist_hist = [0usize; 4];
+        state.last_len = 0;
+        state.block_tables = None;
     }
+    let start_out = state.window.len();
+    let max_out_len = start_out
+        .checked_add(expected_size)
+        .ok_or_else(|| ZiprError::Codec {
+            codec: "RAR5".into(),
+            message: "RAR5 output size overflow".into(),
+        })?;
+    let reserve_cap = expected_size
+        .min(input.len().saturating_mul(256).max(4096))
+        .min(64 * 1024 * 1024);
+    state.window.reserve(reserve_cap);
+
+    let out = &mut state.window;
+    let dict_size = state.dict_size;
+    let dist_hist = &mut state.dist_hist;
+    let last_len = &mut state.last_len;
     let mut br = BitReader::new(input);
-    let mut dist_hist = [0usize; 4];
-    let mut last_len = 0usize;
     let mut filters: Vec<Rar5FilterOp> = Vec::new();
+    let input_total_bits = input.len().saturating_mul(8);
 
-    let mut block_tables: Option<Rar5Tables> = None;
-
-    'block_loop: while out.len() < expected_size {
+    'block_loop: while out.len() < max_out_len {
         br.align_byte();
         let flags = br.read_bits(8)? as u8;
         let bit_size = ((flags & 0x07) + 1) as usize;
@@ -677,6 +823,11 @@ fn decode_rar5_lzss_into(
             calc_check ^= b;
             block_size |= (b as usize) << (i * 8);
         }
+        if block_size == 0 {
+            return Err(ZiprError::CorruptHeader(
+                "RAR5 block header reports zero block_size".into(),
+            ));
+        }
         if calc_check != saved_checksum {
             return Err(ZiprError::ChecksumMismatch {
                 entry: "<rar5-block>".into(),
@@ -687,17 +838,19 @@ fn decode_rar5_lzss_into(
 
         let block_start_bit = br.bit_position();
         let block_total_bits = block_size.saturating_sub(1).saturating_mul(8).saturating_add(bit_size);
-        let block_end_bit = block_start_bit.saturating_add(block_total_bits);
+        let block_end_bit = block_start_bit
+            .saturating_add(block_total_bits)
+            .min(input_total_bits);
 
         if table_present {
-            block_tables = Some(read_rar5_tables(&mut br)?);
+            state.block_tables = Some(read_rar5_tables(&mut br)?);
         }
-        let tables = block_tables.as_ref().ok_or_else(|| ZiprError::Codec {
+        let tables = state.block_tables.as_ref().ok_or_else(|| ZiprError::Codec {
             codec: "RAR5".into(),
             message: "RAR5 block missing Huffman tables".into(),
         })?;
 
-        while out.len() < expected_size && br.bit_position() < block_end_bit {
+        while out.len() < max_out_len && br.bit_position() < block_end_bit {
             let sym = tables.main.decode(&mut br)? as usize;
             if sym < 256 {
                 out.push(sym as u8);
@@ -719,7 +872,7 @@ fn decode_rar5_lzss_into(
                 });
             } else if sym == 257 {
                 // Repeat previous match distance & length
-                copy_match(out, dist_hist[0], last_len, dict_size, expected_size)?;
+                copy_match(out, dist_hist[0], *last_len, dict_size, max_out_len)?;
             } else if sym < 262 {
                 let d_idx = sym - 258;
                 let dist = dist_hist[d_idx];
@@ -742,8 +895,8 @@ fn decode_rar5_lzss_into(
                     }
                 }
                 let len = decode_rar5_length(&tables.len, &mut br)?;
-                last_len = len;
-                copy_match(out, dist, len, dict_size, expected_size)?;
+                *last_len = len;
+                copy_match(out, dist, len, dict_size, max_out_len)?;
             } else {
                 let mut len = slot_to_length(sym - 262, &mut br)?;
                 let dist_slot = tables.dist.decode(&mut br)? as usize;
@@ -780,8 +933,8 @@ fn decode_rar5_lzss_into(
                 dist_hist[2] = dist_hist[1];
                 dist_hist[1] = dist_hist[0];
                 dist_hist[0] = dist;
-                last_len = len;
-                copy_match(out, dist, len, dict_size, expected_size)?;
+                *last_len = len;
+                copy_match(out, dist, len, dict_size, max_out_len)?;
             }
         }
 
@@ -793,12 +946,13 @@ fn decode_rar5_lzss_into(
     for f in filters {
         let end = f.start_out_pos.saturating_add(f.block_len).min(out.len());
         if f.start_out_pos < end {
+            let ip_base = f.start_out_pos.saturating_sub(start_out) as u32;
             let slice = &mut out[f.start_out_pos..end];
             match f.filter_type {
                 0 => decode_delta(slice, f.channels),
-                1 | 2 => decode_bcj_x86(slice, 0),
-                3 => decode_bcj_arm(slice, 0),
-                4 => decode_bcj_arm64(slice, 0),
+                1 | 2 => decode_bcj_x86(slice, ip_base),
+                3 => decode_bcj_arm(slice, ip_base),
+                4 => decode_bcj_arm64(slice, ip_base),
                 _ => {}
             }
         }
@@ -1060,5 +1214,51 @@ mod tests {
         ] {
             assert!(Rar5Container::open(ArchiveSource::from_bytes("bad.rar", junk)).is_err());
         }
+    }
+
+    #[test]
+    fn rar5_solid_state_preserves_window_across_files() {
+        // First file emits "ABAB", second solid file copies 4 bytes from dist=4 using repeat-dist.
+        let mut bw1 = BitWriter::new();
+        for s in 0..20usize {
+            let l = if matches!(s, 0 | 1 | 18 | 19) { 2 } else { 0 };
+            bw1.write_bits(l, 4);
+        }
+        // Main table: 'A'(65)=len1, 'B'(66)=len1; rest 0
+        bw1.write_bits(3, 2);
+        bw1.write_bits(65 - 11, 7);
+        bw1.write_bits(1, 2);
+        bw1.write_bits(1, 2);
+        bw1.write_bits(3, 2);
+        bw1.write_bits(127, 7);
+        bw1.write_bits(3, 2);
+        bw1.write_bits(127, 7);
+        bw1.write_bits(3, 2);
+        bw1.write_bits(87 - 11, 7);
+        bw1.write_bits(0, 1); // 'A'
+        bw1.write_bits(1, 1); // 'B'
+        bw1.write_bits(0, 1); // 'A'
+        bw1.write_bits(1, 1); // 'B'
+        let (p1, bs1) = bw1.finish();
+        let f1: u8 = 0x80 | 0x40 | ((bs1 as u8 - 1) & 7);
+        let c1 = 0x5Au8 ^ f1 ^ (p1.len() as u8);
+        let mut b1 = vec![f1, c1, p1.len() as u8];
+        b1.extend_from_slice(&p1);
+
+        let mut st = Rar5SolidState::new(1 << 17);
+        decode_rar5_lzss_with_state(&b1, 4, &mut st, false).unwrap();
+        assert_eq!(st.window, b"ABAB");
+
+        // Second solid block reuses table (table_present=0) and emits "BA"
+        let mut bw2 = BitWriter::new();
+        bw2.write_bits(1, 1); // 'B'
+        bw2.write_bits(0, 1); // 'A'
+        let (p2, bs2) = bw2.finish();
+        let f2: u8 = 0x40 | ((bs2 as u8 - 1) & 7);
+        let c2 = 0x5Au8 ^ f2 ^ (p2.len() as u8);
+        let mut b2 = vec![f2, c2, p2.len() as u8];
+        b2.extend_from_slice(&p2);
+        decode_rar5_lzss_with_state(&b2, 2, &mut st, true).unwrap();
+        assert_eq!(st.window, b"ABABBA");
     }
 }

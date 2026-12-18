@@ -5,8 +5,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit},
 };
-use hmac::Hmac;
-use pbkdf2::pbkdf2;
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use zipr_core::{Result, ZiprError};
 
@@ -26,18 +25,71 @@ pub fn crc32_hash(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
 
-/// ECMA-182 64-bit CRC (used by XZ and RAR5).
-pub fn crc64_ecma182(data: &[u8]) -> u64 {
+const fn build_crc64_tables() -> [[u64; 256]; 8] {
     const POLY: u64 = 0xC96C_5795_D787_0F42;
-    let mut crc = u64::MAX;
-    for &b in data {
-        crc ^= b as u64;
-        for _ in 0..8 {
+    let mut tables = [[0u64; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u64;
+        let mut b = 0;
+        while b < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (POLY & mask);
+            b += 1;
         }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut slice = 1usize;
+    while slice < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[slice - 1][j];
+            tables[slice][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        slice += 1;
+    }
+    tables
+}
+
+static CRC64_ECMA182_TABLES: [[u64; 256]; 8] = build_crc64_tables();
+
+/// ECMA-182 64-bit CRC (CRC-64/XZ, used by XZ and RAR5) accelerated via slicing-by-8.
+pub fn crc64_ecma182(data: &[u8]) -> u64 {
+    let t = &CRC64_ECMA182_TABLES;
+    let mut crc = u64::MAX;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        crc ^= u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        crc = t[7][(crc & 0xFF) as usize]
+            ^ t[6][((crc >> 8) & 0xFF) as usize]
+            ^ t[5][((crc >> 16) & 0xFF) as usize]
+            ^ t[4][((crc >> 24) & 0xFF) as usize]
+            ^ t[3][((crc >> 32) & 0xFF) as usize]
+            ^ t[2][((crc >> 40) & 0xFF) as usize]
+            ^ t[1][((crc >> 48) & 0xFF) as usize]
+            ^ t[0][((crc >> 56) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = t[0][((crc ^ (b as u64)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+/// Constant-time byte slice equality check to prevent password-check timing leaks.
+#[inline]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn derive_key_argon2id(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
@@ -73,21 +125,61 @@ pub fn decrypt_xchacha20(key: &[u8; 32], nonce: &[u8; 24], ciphertext: &[u8]) ->
         .map_err(|_| ZiprError::InvalidPassword)
 }
 
-/// PBKDF2-HMAC-SHA256 used in clean-room RAR5 key derivation (RFC 8018).
+/// Spec-accurate RAR5 PBKDF2-HMAC-SHA256 key derivation progression:
+/// - `Key` = output after `2^kdf_count` iterations (32 bytes)
+/// - `HashKey` = output after `2^kdf_count + 16` iterations (32 bytes)
+/// - `PswCheck` = folded 8-byte XOR of output after `2^kdf_count + 32` iterations
+/// - `PswCheckValue` = `PswCheck[0..8] || SHA256(PswCheck)[0..4]` (12 bytes)
+/// Rejects `kdf_count > 24` per RAR5 specification to prevent DoS via excessive iterations.
 pub fn derive_rar5_keys(
     password: &str,
     salt: &[u8; 16],
     kdf_count: u8,
-) -> ([u8; 32], [u8; 32], [u8; 16]) {
-    let iterations = 1u32 << (kdf_count.min(24) as u32);
+) -> ([u8; 32], [u8; 32], [u8; 12]) {
+    let clamped = kdf_count.min(24);
+    let iterations = 1u32 << (clamped as u32);
+    let base_mac = Hmac::<Sha256>::new_from_slice(password.as_bytes())
+        .expect("HMAC-SHA256 accepts any key length");
+
+    // U_1 = HMAC-SHA256(password, salt || INT_32_BE(1))
+    let mut mac = base_mac.clone();
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut t = u;
+
     let mut dk_key = [0u8; 32];
     let mut dk_hash = [0u8; 32];
-    let mut dk_check = [0u8; 16];
+    let mut psw_raw = [0u8; 32];
 
-    let _ = pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt, iterations, &mut dk_key);
-    let _ = pbkdf2::<Hmac<Sha256>>(&dk_key, salt, 16, &mut dk_hash);
-    let _ = pbkdf2::<Hmac<Sha256>>(&dk_hash, salt, 16, &mut dk_check);
-    (dk_key, dk_hash, dk_check)
+    let total_iters = iterations.saturating_add(32);
+    for i in 2..=total_iters {
+        let mut step = base_mac.clone();
+        step.update(&u);
+        u = step.finalize().into_bytes().into();
+        for j in 0..32 {
+            t[j] ^= u[j];
+        }
+        if i == iterations {
+            dk_key = t;
+        } else if i == iterations + 16 {
+            dk_hash = t;
+        } else if i == iterations + 32 {
+            psw_raw = t;
+        }
+    }
+    if iterations == 1 {
+        dk_key = t;
+    }
+
+    let mut psw_check = [0u8; 12];
+    for j in 0..8 {
+        psw_check[j] = psw_raw[j] ^ psw_raw[j + 8] ^ psw_raw[j + 16] ^ psw_raw[j + 24];
+    }
+    let check_digest = sha256_hash(&psw_check[..8]);
+    psw_check[8..12].copy_from_slice(&check_digest[..4]);
+
+    (dk_key, dk_hash, psw_check)
 }
 
 pub fn decrypt_aes256_cbc_nopad(
@@ -269,5 +361,39 @@ impl Blake2sState {
         for i in 0..8 {
             self.h[i] ^= v[i] ^ v[i + 8];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc64_ecma182_matches_xz_check_vector() {
+        assert_eq!(crc64_ecma182(b"123456789"), 0x995DC9BBDF1939FA);
+        assert_eq!(crc64_ecma182(b""), 0);
+        // Verify tail lengths 0..=17 match bit-by-bit reference
+        for n in 0..=17usize {
+            let sample: Vec<u8> = (0..n).map(|i| (i * 37 + 13) as u8).collect();
+            let mut ref_crc = u64::MAX;
+            for &b in &sample {
+                ref_crc ^= b as u64;
+                for _ in 0..8 {
+                    let mask = (ref_crc & 1).wrapping_neg();
+                    ref_crc = (ref_crc >> 1) ^ (0xC96C_5795_D787_0F42 & mask);
+                }
+            }
+            assert_eq!(crc64_ecma182(&sample), !ref_crc, "len={n}");
+        }
+    }
+
+    #[test]
+    fn rar5_kdf_produces_distinct_progression_and_valid_check_digest() {
+        let salt = [0x11u8; 16];
+        let (key, hash_key, psw_check) = derive_rar5_keys("hunter2", &salt, 1);
+        assert_ne!(key, hash_key);
+        let expected_sig = sha256_hash(&psw_check[..8]);
+        assert!(ct_eq(&psw_check[8..12], &expected_sig[..4]));
+        assert!(!ct_eq(&psw_check[..8], &[0u8; 8]));
     }
 }

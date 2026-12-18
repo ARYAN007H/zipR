@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{Cursor, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +17,8 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
-    open_or_replace_safe_file, prepare_extract_targets, read_to_end_capped, unique_rename_path,
-    write_archive_slice_to_file, write_safe_file,
+    has_duplicate_target_paths, open_target_for_policy, prepare_extract_targets,
+    read_to_end_capped, set_file_permissions_safe, write_archive_slice_to_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +47,9 @@ impl ZipEntryMeta {
             return Ok(self.lfh_or_data_offset);
         }
         let off = self.lfh_or_data_offset;
-        if off + 30 > bytes.len() || &bytes[off..off + 4] != b"PK\x03\x04" {
+        if off.checked_add(30).is_none_or(|e| e > bytes.len())
+            || &bytes[off..off + 4] != b"PK\x03\x04"
+        {
             return Err(ZiprError::CorruptHeader(
                 "invalid PKZIP local file header".into(),
             ));
@@ -234,7 +235,18 @@ impl ZipContainer {
                 _ => CodecId::Unknown,
             };
             let data_start_opt = file.data_start();
-            let data_start = data_start_opt.unwrap_or(0) as usize;
+            let data_start = match data_start_opt {
+                Some(off) => usize::try_from(off).map_err(|_| {
+                    ZiprError::CorruptHeader("ZIP data offset exceeds platform usize".into())
+                })?,
+                None => 0,
+            };
+            let compressed_size = usize::try_from(file.compressed_size()).map_err(|_| {
+                ZiprError::CorruptHeader("ZIP compressed size exceeds platform usize".into())
+            })?;
+            let uncompressed_size = usize::try_from(entry.size).map_err(|_| {
+                ZiprError::CorruptHeader("ZIP uncompressed size exceeds platform usize".into())
+            })?;
             entry.data_offset = data_start as u64;
             entry.data_len = file.compressed_size();
 
@@ -253,8 +265,8 @@ impl ZipContainer {
             metas.push(ZipEntryMeta {
                 lfh_or_data_offset: data_start,
                 resolve_lfh: false,
-                compressed_size: file.compressed_size() as usize,
-                uncompressed_size: entry.size as usize,
+                compressed_size,
+                uncompressed_size,
                 method: fast_method,
                 encrypted: file.encrypted(),
             });
@@ -315,7 +327,9 @@ impl ArchiveContainer for ZipContainer {
         // Fast O(1) lock-free path for unencrypted standard ZIP methods
         if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
             let data_start = meta.data_start(bytes)?;
-            let end = data_start.saturating_add(meta.compressed_size);
+            let end = data_start
+                .checked_add(meta.compressed_size)
+                .ok_or_else(|| ZiprError::CorruptHeader("ZIP entry offset overflow".into()))?;
             if end > bytes.len() {
                 return Err(ZiprError::CorruptHeader(
                     "ZIP entry compressed slice out of bounds".into(),
@@ -371,165 +385,189 @@ impl ArchiveContainer for ZipContainer {
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let completed_files = AtomicU64::new(0);
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
         let bytes = self.source.as_bytes();
+        let has_dups = has_duplicate_target_paths(&file_targets);
 
-        file_targets.par_iter().try_for_each_init(
-            || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024)),
-            |(dec, scratch), (entry, target_ref)| -> Result<()> {
+        let extract_one =
+            |(dec, scratch): &mut (Decompress, Vec<u8>),
+             (entry, target_ref): &(&VfsEntry, PathBuf)|
+             -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     return Err(ZiprError::Cancelled);
                 }
-                let target_owned: PathBuf;
-                let target: &std::path::Path =
-                    if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
-                        match options.conflict {
-                            ConflictPolicy::Skip => {
-                                skipped.fetch_add(1, Ordering::Relaxed);
-                                return Ok(());
-                            }
-                            ConflictPolicy::Rename => {
-                                target_owned = unique_rename_path(target_ref);
-                                &target_owned
-                            }
-                            ConflictPolicy::Overwrite => target_ref.as_path(),
-                        }
-                    } else {
-                        target_ref.as_path()
-                    };
 
                 let idx = entry.id as usize;
-                let meta = &self.metas[idx];
+                let meta = self
+                    .metas
+                    .get(idx)
+                    .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
 
-                let written_len: u64 = if !meta.encrypted
-                    && !matches!(meta.method, FastZipMethod::Fallback)
-                {
-                    let data_start = meta.data_start(bytes)?;
-                    let end = data_start.saturating_add(meta.compressed_size);
-                    if end > bytes.len() {
-                        return Err(ZiprError::CorruptHeader(
-                            "ZIP entry compressed slice out of bounds".into(),
-                        ));
-                    }
-                    let raw = &bytes[data_start..end];
-                    match meta.method {
-                        FastZipMethod::Store => {
-                            if options.verify_checksums
-                                && let Some(expected_crc) = entry.crc32
-                            {
-                                let actual_crc = crc32_hash(raw);
-                                if actual_crc != expected_crc {
-                                    return Err(ZiprError::ChecksumMismatch {
-                                        entry: entry.path.clone(),
-                                        expected: format!("{expected_crc:08x}"),
-                                        actual: format!("{actual_crc:08x}"),
-                                    });
-                                }
-                            }
-                            if let Some(mut f) = open_or_replace_safe_file(target)? {
-                                f.write_all(raw)?;
-                            }
-                            raw.len() as u64
-                        }
-                        FastZipMethod::Deflate => {
-                            decompress_raw_deflate_into(
-                                raw,
-                                Some(meta.uncompressed_size),
-                                dec,
-                                scratch,
-                            )?;
-                            if options.verify_checksums
-                                && let Some(expected_crc) = entry.crc32
-                            {
-                                let actual_crc = crc32_hash(scratch);
-                                if actual_crc != expected_crc {
-                                    return Err(ZiprError::ChecksumMismatch {
-                                        entry: entry.path.clone(),
-                                        expected: format!("{expected_crc:08x}"),
-                                        actual: format!("{actual_crc:08x}"),
-                                    });
-                                }
-                            }
-                            if let Some(mut f) = open_or_replace_safe_file(target)? {
-                                f.write_all(scratch)?;
-                            }
-                            scratch.len() as u64
-                        }
-                        FastZipMethod::Zstd => {
-                            let decoded =
-                                decompress_bytes(CodecId::Zstd, raw, Some(meta.uncompressed_size))?;
-                            if options.verify_checksums
-                                && let Some(expected_crc) = entry.crc32
-                            {
-                                let actual_crc = crc32_hash(&decoded);
-                                if actual_crc != expected_crc {
-                                    return Err(ZiprError::ChecksumMismatch {
-                                        entry: entry.path.clone(),
-                                        expected: format!("{expected_crc:08x}"),
-                                        actual: format!("{actual_crc:08x}"),
-                                    });
-                                }
-                            }
-                            write_safe_file(target, &decoded)?;
-                            decoded.len() as u64
-                        }
-                        FastZipMethod::Bzip2 => {
-                            let decoded = decompress_bytes(
-                                CodecId::Bzip2,
-                                raw,
-                                Some(meta.uncompressed_size),
-                            )?;
-                            if options.verify_checksums
-                                && let Some(expected_crc) = entry.crc32
-                            {
-                                let actual_crc = crc32_hash(&decoded);
-                                if actual_crc != expected_crc {
-                                    return Err(ZiprError::ChecksumMismatch {
-                                        entry: entry.path.clone(),
-                                        expected: format!("{expected_crc:08x}"),
-                                        actual: format!("{actual_crc:08x}"),
-                                    });
-                                }
-                            }
-                            write_safe_file(target, &decoded)?;
-                            decoded.len() as u64
-                        }
-                        FastZipMethod::Fallback => unreachable!(),
-                    }
-                } else {
-                    let data =
-                        self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
-                    if options.verify_checksums
-                        && let Some(expected_crc) = entry.crc32
-                    {
-                        let actual_crc = crc32_hash(&data);
-                        if actual_crc != expected_crc {
-                            return Err(ZiprError::ChecksumMismatch {
-                                entry: entry.path.clone(),
-                                expected: format!("{expected_crc:08x}"),
-                                actual: format!("{actual_crc:08x}"),
-                            });
-                        }
-                    }
-                    write_safe_file(target, &data)?;
-                    data.len() as u64
-                };
-
-                #[cfg(unix)]
-                if options.preserve_permissions {
-                    if let Some(mode) = entry.permissions {
-                        use std::os::unix::fs::PermissionsExt;
-                        let safe_mode = mode & 0o777;
-                        if safe_mode != 0 {
-                            let _ =
-                                fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
-                        }
-                    }
+                if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
                 }
+
+                let written_len: u64 =
+                    if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
+                        let data_start = meta.data_start(bytes)?;
+                        let end = data_start.checked_add(meta.compressed_size).ok_or_else(|| {
+                            ZiprError::CorruptHeader("ZIP entry offset overflow".into())
+                        })?;
+                        if end > bytes.len() {
+                            return Err(ZiprError::CorruptHeader(
+                                "ZIP entry compressed slice out of bounds".into(),
+                            ));
+                        }
+                        let raw = &bytes[data_start..end];
+                        let payload_len = match meta.method {
+                            FastZipMethod::Store => {
+                                if options.verify_checksums {
+                                    if raw.len() != meta.uncompressed_size {
+                                        return Err(ZiprError::CorruptHeader(format!(
+                                            "ZIP size mismatch for '{}': expected {}, got {}",
+                                            entry.path,
+                                            meta.uncompressed_size,
+                                            raw.len()
+                                        )));
+                                    }
+                                    if let Some(expected_crc) = entry.crc32 {
+                                        let actual_crc = crc32_hash(raw);
+                                        if actual_crc != expected_crc {
+                                            return Err(ZiprError::ChecksumMismatch {
+                                                entry: entry.path.clone(),
+                                                expected: format!("{expected_crc:08x}"),
+                                                actual: format!("{actual_crc:08x}"),
+                                            });
+                                        }
+                                    }
+                                }
+                                let Some(mut f) =
+                                    open_target_for_policy(target_ref, options.conflict)?
+                                else {
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(());
+                                };
+                                f.write_all(raw)?;
+                                if options.preserve_permissions
+                                    && let Some(mode) = entry.permissions
+                                {
+                                    set_file_permissions_safe(&f, mode);
+                                }
+                                raw.len() as u64
+                            }
+                            FastZipMethod::Deflate => {
+                                decompress_raw_deflate_into(
+                                    raw,
+                                    Some(meta.uncompressed_size),
+                                    dec,
+                                    scratch,
+                                )?;
+                                if options.verify_checksums
+                                    && let Some(expected_crc) = entry.crc32
+                                {
+                                    let actual_crc = crc32_hash(scratch);
+                                    if actual_crc != expected_crc {
+                                        return Err(ZiprError::ChecksumMismatch {
+                                            entry: entry.path.clone(),
+                                            expected: format!("{expected_crc:08x}"),
+                                            actual: format!("{actual_crc:08x}"),
+                                        });
+                                    }
+                                }
+                                let Some(mut f) =
+                                    open_target_for_policy(target_ref, options.conflict)?
+                                else {
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(());
+                                };
+                                f.write_all(scratch)?;
+                                if options.preserve_permissions
+                                    && let Some(mode) = entry.permissions
+                                {
+                                    set_file_permissions_safe(&f, mode);
+                                }
+                                scratch.len() as u64
+                            }
+                            FastZipMethod::Zstd | FastZipMethod::Bzip2 => {
+                                let codec = if matches!(meta.method, FastZipMethod::Zstd) {
+                                    CodecId::Zstd
+                                } else {
+                                    CodecId::Bzip2
+                                };
+                                let decoded =
+                                    decompress_bytes(codec, raw, Some(meta.uncompressed_size))?;
+                                if options.verify_checksums {
+                                    if decoded.len() != meta.uncompressed_size {
+                                        return Err(ZiprError::CorruptHeader(format!(
+                                            "ZIP size mismatch for '{}': expected {}, got {}",
+                                            entry.path,
+                                            meta.uncompressed_size,
+                                            decoded.len()
+                                        )));
+                                    }
+                                    if let Some(expected_crc) = entry.crc32 {
+                                        let actual_crc = crc32_hash(&decoded);
+                                        if actual_crc != expected_crc {
+                                            return Err(ZiprError::ChecksumMismatch {
+                                                entry: entry.path.clone(),
+                                                expected: format!("{expected_crc:08x}"),
+                                                actual: format!("{actual_crc:08x}"),
+                                            });
+                                        }
+                                    }
+                                }
+                                let Some(mut f) =
+                                    open_target_for_policy(target_ref, options.conflict)?
+                                else {
+                                    skipped.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(());
+                                };
+                                f.write_all(&decoded)?;
+                                if options.preserve_permissions
+                                    && let Some(mode) = entry.permissions
+                                {
+                                    set_file_permissions_safe(&f, mode);
+                                }
+                                decoded.len() as u64
+                            }
+                            FastZipMethod::Fallback => unreachable!(),
+                        };
+                        payload_len
+                    } else {
+                        let data =
+                            self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
+                        if options.verify_checksums
+                            && let Some(expected_crc) = entry.crc32
+                        {
+                            let actual_crc = crc32_hash(&data);
+                            if actual_crc != expected_crc {
+                                return Err(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: format!("{expected_crc:08x}"),
+                                    actual: format!("{actual_crc:08x}"),
+                                });
+                            }
+                        }
+                        let Some(mut f) = open_target_for_policy(target_ref, options.conflict)?
+                        else {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        };
+                        f.write_all(&data)?;
+                        if options.preserve_permissions
+                            && let Some(mode) = entry.permissions
+                        {
+                            set_file_permissions_safe(&f, mode);
+                        }
+                        data.len() as u64
+                    };
 
                 let done_b = processed_bytes.fetch_add(written_len, Ordering::Relaxed) + written_len;
                 let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
@@ -547,8 +585,19 @@ impl ArchiveContainer for ZipContainer {
                     });
                 }
                 Ok(())
-            },
-        )?;
+            };
+
+        if has_dups {
+            let mut state = (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024));
+            for item in &file_targets {
+                extract_one(&mut state, item)?;
+            }
+        } else {
+            file_targets.par_iter().try_for_each_init(
+                || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024)),
+                |state, item| extract_one(state, item),
+            )?;
+        }
 
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
@@ -560,9 +609,27 @@ impl ArchiveContainer for ZipContainer {
     }
 }
 
-/// 7-Zip (.7z) container backed by `sevenz-rust2` + LRU `SolidBlockCache` for instant random preview.
+fn read_into_vec_capped<R: Read>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    out.clear();
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(out)?;
+    if out.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed stream exceeds 2 GiB safety limit",
+        ));
+    }
+    Ok(())
+}
+
+/// 7-Zip (.7z) container backed by `sevenz-rust2` + cached parsed metadata + LRU `SolidBlockCache`.
 pub struct SevenZContainer {
     source: ArchiveSource,
+    archive: Arc<SevenZArchive>,
     entries: Vec<VfsEntry>,
     entry_block_index: Vec<Option<usize>>,
     entry_names: Vec<String>,
@@ -584,17 +651,10 @@ impl SevenZContainer {
         let mut entry_block_index = Vec::with_capacity(archive.files.len());
         let mut entry_names = Vec::with_capacity(archive.files.len());
 
-        // Map file_index -> solid block_index via archive.stream_map
-        let mut file_to_block = vec![None; archive.files.len()];
-        for (block_idx, folder) in archive.blocks.iter().enumerate() {
-            let _ = folder;
-            for (fi, mapped) in file_to_block.iter_mut().enumerate() {
-                if archive.stream_map.file_block_index.get(fi).copied().flatten() == Some(block_idx)
-                {
-                    *mapped = Some(block_idx);
-                }
-            }
-        }
+        // Single O(N) pass mapping file_index -> solid block_index via archive.stream_map.
+        let file_to_block: Vec<Option<usize>> = (0..archive.files.len())
+            .map(|fi| archive.stream_map.file_block_index.get(fi).copied().flatten())
+            .collect();
 
         for (i, f) in archive.files.iter().enumerate() {
             let mut e = VfsEntry::from_raw_path(i as u64, &f.name, f.is_directory);
@@ -611,6 +671,7 @@ impl SevenZContainer {
         let key = crc32fast::hash(bytes.get(..1024).unwrap_or(bytes)) as u64;
         Ok(Self {
             source,
+            archive: Arc::new(archive),
             entries,
             entry_block_index,
             entry_names,
@@ -629,10 +690,7 @@ impl SevenZContainer {
             .map(SevenZPassword::from)
             .unwrap_or_else(SevenZPassword::empty);
         let mut cursor = Cursor::new(bytes);
-        let archive = SevenZArchive::read(&mut cursor, &pw)
-            .map_err(|e| ZiprError::CorruptHeader(format!("7z reopen error: {e}")))?;
-        let mut cursor2 = Cursor::new(bytes);
-        let dec = BlockDecoder::new(1, block_idx, &archive, &pw, &mut cursor2);
+        let dec = BlockDecoder::new(1, block_idx, &self.archive, &pw, &mut cursor);
         let out: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
         dec.for_each_entries(&mut |entry, reader| {
             let buf = read_to_end_capped(reader, None)?;
@@ -744,22 +802,27 @@ impl ArchiveContainer for SevenZContainer {
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let completed_files = AtomicU64::new(0);
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
 
-        let mut target_by_name: HashMap<&str, (&VfsEntry, PathBuf)> =
-            HashMap::with_capacity(file_targets.len());
-        let mut needed_blocks_set: HashSet<usize> = HashSet::new();
+        let mut blocks_map: HashMap<usize, HashMap<&str, VecDeque<(&VfsEntry, PathBuf)>>> =
+            HashMap::new();
         let mut empty_targets: Vec<(&VfsEntry, PathBuf)> = Vec::new();
 
         for (entry, target) in file_targets {
             let idx = entry.id as usize;
             if let Some(bidx) = self.entry_block_index[idx] {
-                needed_blocks_set.insert(bidx);
-                target_by_name.insert(self.entry_names[idx].as_str(), (entry, target));
+                blocks_map
+                    .entry(bidx)
+                    .or_default()
+                    .entry(self.entry_names[idx].as_str())
+                    .or_default()
+                    .push_back((entry, target));
             } else {
                 empty_targets.push((entry, target));
             }
@@ -770,106 +833,120 @@ impl ArchiveContainer for SevenZContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let mut target = target_ref;
-            if options.conflict != ConflictPolicy::Overwrite && target.exists() {
-                match options.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    ConflictPolicy::Rename => target = unique_rename_path(&target),
-                    ConflictPolicy::Overwrite => {}
+            if let Some(f) = open_target_for_policy(&target_ref, options.conflict)? {
+                if options.preserve_permissions
+                    && let Some(mode) = entry.permissions
+                {
+                    set_file_permissions_safe(&f, mode);
                 }
+                files_extracted.fetch_add(1, Ordering::Relaxed);
+            } else {
+                skipped.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = entry;
-            let _ = open_or_replace_safe_file(&target)?;
             completed_files.fetch_add(1, Ordering::Relaxed);
-            files_extracted.fetch_add(1, Ordering::Relaxed);
         }
 
-        let needed_blocks: Vec<usize> = needed_blocks_set.into_iter().collect();
+        let block_jobs: Vec<(usize, HashMap<&str, VecDeque<(&VfsEntry, PathBuf)>>)> =
+            blocks_map.into_iter().collect();
         let bytes = self.source.as_bytes();
         let pw = options
             .password
             .as_deref()
             .map(SevenZPassword::from)
             .unwrap_or_else(SevenZPassword::empty);
-        let block_threads: u32 = if needed_blocks.len() <= 1 {
+        let block_threads: u32 = if block_jobs.len() <= 1 {
             std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4)
         } else {
             1
         };
+        const MAX_7Z_ENTRY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-        needed_blocks.par_iter().try_for_each(|&block_idx| -> Result<()> {
-            if options.cancel_flag.load(Ordering::Relaxed) {
-                return Err(ZiprError::Cancelled);
-            }
-            let mut c1 = Cursor::new(bytes);
-            let archive = SevenZArchive::read(&mut c1, &pw)
-                .map_err(|e| ZiprError::CorruptHeader(format!("7z reopen error: {e}")))?;
-            let mut c2 = Cursor::new(bytes);
-            let dec = BlockDecoder::new(block_threads, block_idx, &archive, &pw, &mut c2);
-            let mut scratch = Vec::<u8>::with_capacity(64 * 1024);
-
-            dec.for_each_entries(&mut |ae, reader| {
+        block_jobs
+            .into_par_iter()
+            .try_for_each(|(block_idx, mut target_by_name)| -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
-                    return Ok(false);
+                    return Err(ZiprError::Cancelled);
                 }
-                if ae.is_directory {
-                    return Ok(true);
-                }
-                let Some(&(vfs_entry, ref target_ref)) = target_by_name.get(ae.name.as_str())
-                else {
-                    return Ok(true);
-                };
+                let mut cursor = Cursor::new(bytes);
+                let dec = BlockDecoder::new(block_threads, block_idx, &self.archive, &pw, &mut cursor);
+                let mut scratch = Vec::<u8>::with_capacity(64 * 1024);
 
-                let mut target = target_ref.clone();
-                if options.conflict != ConflictPolicy::Overwrite && target.exists() {
-                    match options.conflict {
-                        ConflictPolicy::Skip => {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            return Ok(true);
-                        }
-                        ConflictPolicy::Rename => {
-                            target = unique_rename_path(&target);
-                        }
-                        ConflictPolicy::Overwrite => {}
+                dec.for_each_entries(&mut |ae, reader| {
+                    if options.cancel_flag.load(Ordering::Relaxed) {
+                        return Ok(false);
                     }
-                }
+                    if ae.is_directory {
+                        return Ok(true);
+                    }
+                    let Some(queue) = target_by_name.get_mut(ae.name.as_str()) else {
+                        return Ok(true);
+                    };
+                    let Some((vfs_entry, target_ref)) = queue.pop_front() else {
+                        return Ok(true);
+                    };
 
-                scratch = read_to_end_capped(reader, None)?;
-                if let Some(mut f) = open_or_replace_safe_file(&target)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-                {
-                    f.write_all(&scratch)?;
-                }
+                    if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(true);
+                    }
 
-                let len = scratch.len() as u64;
-                let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
-                let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
-                files_extracted.fetch_add(1, Ordering::Relaxed);
+                    read_into_vec_capped(reader, &mut scratch, MAX_7Z_ENTRY_BYTES)?;
+                    if options.verify_checksums && ae.has_crc {
+                        let actual_crc = crc32_hash(&scratch);
+                        let expected_crc = ae.crc as u32;
+                        if actual_crc != expected_crc {
+                            return Err(sevenz_rust2::Error::Other(
+                                ZiprError::ChecksumMismatch {
+                                    entry: vfs_entry.path.clone(),
+                                    expected: format!("{expected_crc:08x}"),
+                                    actual: format!("{actual_crc:08x}"),
+                                }
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                    }
 
-                if let Some(tx) = progress
-                    && (done_f.is_multiple_of(64) || done_f == total_files)
-                {
-                    let _ = tx.try_send(ProgressUpdate {
-                        completed_files: done_f,
-                        total_files,
-                        processed_bytes: done_b,
-                        total_bytes,
-                        current_entry: vfs_entry.path.clone(),
-                    });
-                }
-                Ok(true)
-            })
-            .map_err(|e| ZiprError::Codec {
-                codec: "7z".into(),
-                message: e.to_string(),
+                    if let Some(mut f) = open_target_for_policy(&target_ref, options.conflict)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?
+                    {
+                        f.write_all(&scratch)?;
+                        if options.preserve_permissions
+                            && let Some(mode) = vfs_entry.permissions
+                        {
+                            set_file_permissions_safe(&f, mode);
+                        }
+                    } else {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok(true);
+                    }
+
+                    let len = scratch.len() as u64;
+                    let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
+                    let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+                    files_extracted.fetch_add(1, Ordering::Relaxed);
+
+                    if let Some(tx) = progress
+                        && (done_f.is_multiple_of(64) || done_f == total_files)
+                    {
+                        let _ = tx.try_send(ProgressUpdate {
+                            completed_files: done_f,
+                            total_files,
+                            processed_bytes: done_b,
+                            total_bytes,
+                            current_entry: vfs_entry.path.clone(),
+                        });
+                    }
+                    Ok(true)
+                })
+                .map_err(|e| ZiprError::Codec {
+                    codec: "7z".into(),
+                    message: e.to_string(),
+                })?;
+                Ok(())
             })?;
-            Ok(())
-        })?;
 
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
@@ -1120,7 +1197,12 @@ impl TarContainer {
                 .unwrap_or_else(|_| format!("entry_{i}"));
             let is_dir = entry.header().entry_type().is_dir();
             let size = if is_dir { 0 } else { entry.size() };
-            let offset = entry.raw_file_position() as usize;
+            let offset = usize::try_from(entry.raw_file_position()).map_err(|_| {
+                ZiprError::CorruptHeader("TAR entry offset exceeds platform usize".into())
+            })?;
+            let size_usize = usize::try_from(size).map_err(|_| {
+                ZiprError::CorruptHeader("TAR entry size exceeds platform usize".into())
+            })?;
 
             let mut vfs = VfsEntry::from_raw_path(i as u64, &path, is_dir);
             vfs.size = size;
@@ -1138,7 +1220,7 @@ impl TarContainer {
             entries.push(vfs);
             spans.push(TarSpan {
                 offset,
-                size: size as usize,
+                size: size_usize,
             });
         }
 
@@ -1210,8 +1292,11 @@ impl ArchiveContainer for TarContainer {
         let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let avg_size = total_bytes / total_files.max(1);
+        let has_dups = has_duplicate_target_paths(&file_targets);
         #[cfg(not(target_os = "linux"))]
         self.source.advise_sequential();
         #[cfg(target_os = "linux")]
@@ -1229,42 +1314,26 @@ impl ArchiveContainer for TarContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let target_owned: PathBuf;
-            let target: &Path = if options.conflict != ConflictPolicy::Overwrite && target_ref.exists() {
-                match options.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    ConflictPolicy::Rename => {
-                        target_owned = unique_rename_path(target_ref);
-                        &target_owned
-                    }
-                    ConflictPolicy::Overwrite => target_ref,
-                }
-            } else {
-                target_ref
-            };
 
-            let span = &self.spans[entry.id as usize];
+            let span = self
+                .spans
+                .get(entry.id as usize)
+                .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
             if span.offset > bytes.len() {
                 return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
             }
             let end = span.offset.saturating_add(span.size).min(bytes.len());
             let slice = &bytes[span.offset..end];
-            if let Some(mut f) = open_or_replace_safe_file(target)? {
+            if let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? {
                 write_archive_slice_to_file(&self.source, span.offset, slice, &mut f)?;
-            }
-
-            #[cfg(unix)]
-            if options.preserve_permissions
-                && let Some(mode) = entry.permissions
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let safe_mode = mode & 0o777;
-                if safe_mode != 0 {
-                    let _ = fs::set_permissions(target, fs::Permissions::from_mode(safe_mode));
+                if options.preserve_permissions
+                    && let Some(mode) = entry.permissions
+                {
+                    set_file_permissions_safe(&f, mode);
                 }
+            } else {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
 
             let done_b =
@@ -1288,7 +1357,8 @@ impl ArchiveContainer for TarContainer {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
-        let use_parallel = file_targets.len() > 1
+        let use_parallel = !has_dups
+            && file_targets.len() > 1
             && total_bytes >= 8 * 1024 * 1024
             && avg_size >= 256 * 1024;
 
@@ -1363,8 +1433,9 @@ impl SingleStreamContainer {
             entries: vec![entry],
             decoded: Mutex::new(None),
         };
-        // Eagerly decode size for streams <= 64 MiB so UI & VFS display true uncompressed size
-        if packed_size <= 64 * 1024 * 1024
+        // Eagerly decode size for small streams (<= 8 MiB compressed) so UI & VFS display true
+        // uncompressed size without stalling or expanding bombs on large archives during `open()`.
+        if packed_size <= 8 * 1024 * 1024
             && let Ok(bytes) = container.decode_all()
             && let Some(first) = container.entries.first().cloned()
         {
@@ -1500,7 +1571,9 @@ fn decode_pem_or_base64(raw: &[u8]) -> Result<Vec<u8>> {
     for (i, &c) in TABLE.iter().enumerate() {
         rev[c as usize] = i as u8;
     }
-    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    const MAX_DECODE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    let est = ((b64.len() as u64).saturating_mul(3) / 4).min(64 * 1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(est);
     let mut buf = 0u32;
     let mut bits = 0u8;
     for b in b64.bytes() {
@@ -1515,6 +1588,11 @@ fn decode_pem_or_base64(raw: &[u8]) -> Result<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
+            if out.len() >= MAX_DECODE_BYTES {
+                return Err(ZiprError::CorruptHeader(
+                    "base64 decoded payload exceeds safety limit".into(),
+                ));
+            }
             out.push((buf >> bits) as u8);
         }
     }

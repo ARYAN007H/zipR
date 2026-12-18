@@ -16,10 +16,12 @@ use zipr_codecs::{
     encrypt_xchacha20,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, open_or_replace_safe_file,
-    prepare_extract_targets, unique_rename_path, write_safe_file,
+    ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
+    ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
+    open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
 };
+#[cfg(unix)]
+use zipr_core::set_file_permissions_safe;
 
 pub const ZIPR_HEADER_MAGIC: &[u8; 6] = b"ZIPR\x01\x00";
 pub const ZIPR_FOOTER_MAGIC: &[u8; 6] = b"RPIZ\x01\x00";
@@ -128,12 +130,16 @@ fn codec_from_u8(b: u8) -> CodecId {
     }
 }
 
-fn encode_binary_dir(dir: &ZiprDirectory) -> Vec<u8> {
-    let est = 16 + dir.chunks.len() * 72 + dir.entries.len() * 96;
+fn encode_binary_dir(dir: &ZiprDirectory) -> Result<Vec<u8>> {
+    let chunk_cnt = u32::try_from(dir.chunks.len())
+        .map_err(|_| ZiprError::CorruptHeader("zipR chunk count exceeds u32::MAX".into()))?;
+    let entry_cnt = u32::try_from(dir.entries.len())
+        .map_err(|_| ZiprError::CorruptHeader("zipR entry count exceeds u32::MAX".into()))?;
+    let est = 16 + dir.chunks.len().saturating_mul(72) + dir.entries.len().saturating_mul(96);
     let mut buf = Vec::with_capacity(est);
     buf.extend_from_slice(b"ZDIR");
-    buf.extend_from_slice(&(dir.chunks.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(dir.entries.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&chunk_cnt.to_le_bytes());
+    buf.extend_from_slice(&entry_cnt.to_le_bytes());
 
     for c in &dir.chunks {
         buf.extend_from_slice(&c.blake3);
@@ -148,7 +154,9 @@ fn encode_binary_dir(dir: &ZiprDirectory) -> Vec<u8> {
     for e in &dir.entries {
         buf.extend_from_slice(&e.id.to_le_bytes());
         let path_bytes = e.path.as_bytes();
-        buf.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        let path_len = u32::try_from(path_bytes.len())
+            .map_err(|_| ZiprError::CorruptHeader("zipR path length exceeds u32::MAX".into()))?;
+        buf.extend_from_slice(&path_len.to_le_bytes());
         buf.extend_from_slice(path_bytes);
         buf.push(u8::from(e.is_dir));
         buf.extend_from_slice(&e.size.to_le_bytes());
@@ -167,12 +175,14 @@ fn encode_binary_dir(dir: &ZiprDirectory) -> Vec<u8> {
             None => buf.push(0),
         }
         buf.extend_from_slice(&e.file_blake3);
-        buf.extend_from_slice(&(e.chunk_indices.len() as u32).to_le_bytes());
+        let cidx_len = u32::try_from(e.chunk_indices.len())
+            .map_err(|_| ZiprError::CorruptHeader("zipR entry chunk count exceeds u32::MAX".into()))?;
+        buf.extend_from_slice(&cidx_len.to_le_bytes());
         for &idx in &e.chunk_indices {
             buf.extend_from_slice(&idx.to_le_bytes());
         }
     }
-    buf
+    Ok(buf)
 }
 
 fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
@@ -284,7 +294,72 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
         });
     }
 
+    if !cur.0.is_empty() {
+        return Err(ZiprError::CorruptHeader(
+            "unexpected trailing bytes in zipR binary directory".into(),
+        ));
+    }
+
     Ok(ZiprDirectory { chunks, entries })
+}
+
+fn validate_directory(dir: &ZiprDirectory, data_end: u64) -> Result<()> {
+    for (idx, c) in dir.chunks.iter().enumerate() {
+        if c.codec == CodecId::Unknown {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{idx} uses unknown codec"
+            )));
+        }
+        if c.offset < HEADER_SIZE as u64 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{idx} offset overlaps header"
+            )));
+        }
+        if c.offset
+            .checked_add(c.packed_len as u64)
+            .is_none_or(|end| end > data_end)
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{idx} extends past data region"
+            )));
+        }
+    }
+    for (idx, e) in dir.entries.iter().enumerate() {
+        if e.id != idx as u64 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry id {} does not match sequential index {idx}",
+                e.id
+            )));
+        }
+        for &cidx in &e.chunk_indices {
+            if (cidx as usize) >= dir.chunks.len() {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR entry #{idx} references out-of-bounds chunk {cidx}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn generate_random_salt() -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = File::open("/dev/urandom")
+            && f.read_exact(&mut salt).is_ok()
+        {
+            return salt;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish();
+    salt[0..8].copy_from_slice(&s1.to_le_bytes());
+    salt[8..16].copy_from_slice(&s2.to_le_bytes());
+    salt
 }
 
 /// Write a `.zipr` container in parallel with chunk deduplication, BLAKE3 Merkle chunk hashes,
@@ -295,7 +370,8 @@ pub fn write_zipr_archive(
     opts: &ZiprPackOptions,
 ) -> Result<ZiprPackStats> {
     let (bytes, stats) = encode_zipr_bytes_with_stats(inputs, opts)?;
-    let f = File::create(dest)?;
+    let f = open_or_replace_safe_file(dest)?
+        .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
     let mut writer = BufWriter::with_capacity(1024 * 1024, f);
     writer.write_all(&bytes)?;
     writer.flush()?;
@@ -314,13 +390,7 @@ pub fn encode_zipr_bytes_with_stats(
     let chunk_size = opts.chunk_size.max(4096);
     let mut salt = [0u8; 16];
     let key_opt = if let Some(pw) = &opts.password {
-        let mut seed_input = Vec::from(pw.as_bytes());
-        seed_input.extend_from_slice(&(inputs.len() as u64).to_le_bytes());
-        if let Some(first) = inputs.first() {
-            seed_input.extend_from_slice(first.vfs_path.as_bytes());
-        }
-        let digest = blake3_hash(&seed_input);
-        salt.copy_from_slice(&digest[..16]);
+        salt = generate_random_salt();
         Some(derive_key_argon2id(pw, &salt)?)
     } else {
         None
@@ -425,12 +495,16 @@ pub fn encode_zipr_bytes_with_stats(
                     (payload, false)
                 };
 
+                let packed_len = u32::try_from(final_bytes.len())
+                    .map_err(|_| ZiprError::CorruptHeader("zipR chunk packed_len overflow".into()))?;
+                let raw_len = u32::try_from(slice.len())
+                    .map_err(|_| ZiprError::CorruptHeader("zipR chunk raw_len overflow".into()))?;
                 Ok((
                     ZiprChunkDesc {
                         blake3: *hash,
                         offset: 0,
-                        packed_len: final_bytes.len() as u32,
-                        raw_len: slice.len() as u32,
+                        packed_len,
+                        raw_len,
                         codec: chosen_codec,
                         encrypted,
                         nonce,
@@ -487,7 +561,7 @@ pub fn encode_zipr_bytes_with_stats(
         chunks: chunk_descs,
         entries,
     };
-    let dir_bin = encode_binary_dir(&dir);
+    let dir_bin = encode_binary_dir(&dir)?;
     let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, 3)?;
     let dir_blake3 = blake3_hash(&packed_dir);
 
@@ -542,13 +616,18 @@ impl ZiprContainer {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&bytes[8..24]);
 
-        let dir_offset = u64::from_le_bytes(footer[8..16].try_into().expect("8 bytes")) as usize;
-        let dir_len = u64::from_le_bytes(footer[16..24].try_into().expect("8 bytes")) as usize;
+        let dir_offset_u64 = u64::from_le_bytes(footer[8..16].try_into().expect("8 bytes"));
+        let dir_len_u64 = u64::from_le_bytes(footer[16..24].try_into().expect("8 bytes"));
+        let dir_offset = usize::try_from(dir_offset_u64)
+            .map_err(|_| ZiprError::CorruptHeader("zipR directory offset overflow".into()))?;
+        let dir_len = usize::try_from(dir_len_u64)
+            .map_err(|_| ZiprError::CorruptHeader("zipR directory length overflow".into()))?;
         let expected_hash: [u8; 32] = footer[32..64].try_into().expect("32 bytes");
 
-        if dir_offset
-            .checked_add(dir_len)
-            .is_none_or(|end| end > footer_start)
+        if dir_offset < HEADER_SIZE
+            || dir_offset
+                .checked_add(dir_len)
+                .is_none_or(|end| end > footer_start)
         {
             return Err(ZiprError::CorruptHeader(
                 "zipR directory offset out of bounds".into(),
@@ -572,6 +651,7 @@ impl ZiprContainer {
                 ZiprError::CorruptHeader(format!("invalid zipR central directory JSON: {e}"))
             })?
         };
+        validate_directory(&dir, dir_offset_u64)?;
 
         let entries = dir
             .entries
@@ -591,7 +671,7 @@ impl ZiprContainer {
                 let mut first_codec = CodecId::Store;
                 for (i, &cidx) in meta.chunk_indices.iter().enumerate() {
                     if let Some(ch) = dir.chunks.get(cidx as usize) {
-                        packed_sum += ch.packed_len as u64;
+                        packed_sum = packed_sum.saturating_add(ch.packed_len as u64);
                         any_enc |= ch.encrypted;
                         if i == 0 {
                             first_codec = ch.codec;
@@ -646,7 +726,8 @@ impl ZiprContainer {
             .ok_or_else(|| ZiprError::CorruptHeader(format!("missing zipR chunk {chunk_idx}")))?;
 
         let bytes = self.source.as_bytes();
-        let start = desc.offset as usize;
+        let start = usize::try_from(desc.offset)
+            .map_err(|_| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
         let end = start
             .checked_add(desc.packed_len as usize)
             .ok_or_else(|| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
@@ -753,7 +834,9 @@ impl ArchiveContainer for ZiprContainer {
             None
         };
 
-        let limit = max_bytes.unwrap_or(meta.size as usize).min(meta.size as usize);
+        let meta_size = usize::try_from(meta.size)
+            .map_err(|_| ZiprError::CorruptHeader("zipR entry size exceeds address space".into()))?;
+        let limit = max_bytes.unwrap_or(meta_size).min(meta_size);
         let mut out = Vec::with_capacity(limit.min(64 * 1024 * 1024));
         for &cidx in &meta.chunk_indices {
             if out.len() >= limit {
@@ -838,60 +921,122 @@ impl ArchiveContainer for ZiprContainer {
         }
 
         let total_files = file_targets.len() as u64;
-        let total_bytes: u64 = file_targets.iter().map(|(e, _)| e.size).sum();
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let completed_files = AtomicU64::new(0);
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
 
-        file_targets.par_iter().try_for_each(|(entry, target_ref)| -> Result<()> {
+        let write_one = |entry: &VfsEntry, target_ref: &Path| -> Result<()> {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let mut target = target_ref.clone();
-            if options.conflict != ConflictPolicy::Overwrite && target.exists() {
-                match options.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
+            let meta = self
+                .dir
+                .entries
+                .get(entry.id as usize)
+                .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
+
+            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+
+            // Validate assembled file size & BLAKE3 digest when verification is enabled.
+            if options.verify_checksums {
+                let mut total_avail = 0u64;
+                for &cidx in &meta.chunk_indices {
+                    let chunk = chunk_slots
+                        .get(cidx as usize)
+                        .and_then(|s| s.as_ref())
+                        .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
+                    total_avail = total_avail.saturating_add(chunk.len() as u64);
+                }
+                if total_avail < meta.size {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "zipR entry '{}' truncated: expected {} bytes, got {}",
+                        entry.path, meta.size, total_avail
+                    )));
+                }
+                if meta.chunk_indices.len() > 1 {
+                    let mut hasher = blake3::Hasher::new();
+                    let mut rem = meta.size;
+                    for &cidx in &meta.chunk_indices {
+                        if rem == 0 {
+                            break;
+                        }
+                        let chunk = chunk_slots[cidx as usize]
+                            .as_ref()
+                            .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
+                        let take = rem.min(chunk.len() as u64) as usize;
+                        hasher.update(&chunk[..take]);
+                        rem -= take as u64;
                     }
-                    ConflictPolicy::Rename => {
-                        target = unique_rename_path(&target);
+                    let actual_b3 = *hasher.finalize().as_bytes();
+                    if actual_b3 != meta.file_blake3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: "blake3".into(),
+                            actual: "mismatch".into(),
+                        });
                     }
-                    ConflictPolicy::Overwrite => {}
+                } else if meta.chunk_indices.len() == 1 {
+                    let cidx = meta.chunk_indices[0] as usize;
+                    let chunk = chunk_slots[cidx]
+                        .as_ref()
+                        .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
+                    if meta.size == chunk.len() as u64 {
+                        // Transitive proof: `decode_chunk_with` already verified `blake3(chunk) == desc.blake3`.
+                        if self.dir.chunks[cidx].blake3 != meta.file_blake3 {
+                            return Err(ZiprError::ChecksumMismatch {
+                                entry: entry.path.clone(),
+                                expected: "blake3".into(),
+                                actual: "mismatch".into(),
+                            });
+                        }
+                    } else {
+                        let take = meta.size.min(chunk.len() as u64) as usize;
+                        if *blake3::hash(&chunk[..take]).as_bytes() != meta.file_blake3 {
+                            return Err(ZiprError::ChecksumMismatch {
+                                entry: entry.path.clone(),
+                                expected: "blake3".into(),
+                                actual: "mismatch".into(),
+                            });
+                        }
+                    }
                 }
             }
 
-            let meta = &self.dir.entries[entry.id as usize];
-            if meta.chunk_indices.is_empty() {
-                let _ = open_or_replace_safe_file(&target)?;
-            } else if meta.chunk_indices.len() == 1 {
-                let cidx = meta.chunk_indices[0] as usize;
-                let chunk = chunk_slots[cidx]
-                    .as_ref()
-                    .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
-                write_safe_file(&target, chunk)?;
-            } else if let Some(mut f) = open_or_replace_safe_file(&target)? {
-                for &cidx in &meta.chunk_indices {
-                    let chunk = chunk_slots[cidx as usize]
-                        .as_ref()
-                        .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
-                    f.write_all(chunk)?;
+            let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? else {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            let mut rem = meta.size;
+            let mut written_total = 0u64;
+            for &cidx in &meta.chunk_indices {
+                if rem == 0 {
+                    break;
                 }
+                let chunk = chunk_slots
+                    .get(cidx as usize)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
+                let take = rem.min(chunk.len() as u64) as usize;
+                f.write_all(&chunk[..take])?;
+                rem -= take as u64;
+                written_total += take as u64;
             }
 
             #[cfg(unix)]
             if options.preserve_permissions {
                 if let Some(mode) = entry.permissions {
-                    use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = mode & 0o777;
-                    if safe_mode != 0 {
-                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
-                    }
+                    set_file_permissions_safe(&f, mode);
                 }
             }
 
-            let done_b = processed_bytes.fetch_add(meta.size, Ordering::Relaxed) + meta.size;
+            let done_b = processed_bytes.fetch_add(written_total, Ordering::Relaxed) + written_total;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
             files_extracted.fetch_add(1, Ordering::Relaxed);
 
@@ -907,7 +1052,17 @@ impl ArchiveContainer for ZiprContainer {
                 });
             }
             Ok(())
-        })?;
+        };
+
+        if has_duplicate_target_paths(&file_targets) {
+            for (entry, target_ref) in &file_targets {
+                write_one(entry, target_ref)?;
+            }
+        } else {
+            file_targets
+                .par_iter()
+                .try_for_each(|(entry, target_ref)| write_one(entry, target_ref))?;
+        }
 
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),

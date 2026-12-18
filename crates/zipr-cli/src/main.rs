@@ -112,7 +112,12 @@ fn sanitize_terminal_text(s: &str, preserve_newlines: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let is_bidi = ('\u{202A}'..='\u{202E}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c);
-        if is_bidi || c == '\x7F' || (c < '\x20' && (!preserve_newlines || (c != '\n' && c != '\t'))) {
+        let is_c1 = ('\u{0080}'..='\u{009F}').contains(&c);
+        if is_bidi
+            || is_c1
+            || c == '\x7F'
+            || (c < '\x20' && (!preserve_newlines || (c != '\n' && c != '\t')))
+        {
             if c == '\x1b' {
                 out.push_str("\\x1b");
             } else {
@@ -363,19 +368,21 @@ mod tests {
 
     #[test]
     fn neutralizes_ansi_bidi_and_c0_sequences() {
-        let malicious = "\x1b[31mRED\x1b]0;pwned\x07\u{202E}exe.txt\nline2\tcol";
+        let malicious = "\x1b[31mRED\x1b]0;pwned\x07\u{202E}\u{009B}exe.txt\nline2\tcol";
         let single_line = sanitize_terminal_text(malicious, false);
         assert!(!single_line.contains('\x1b'));
         assert!(!single_line.contains('\x07'));
         assert!(!single_line.contains('\u{202E}'));
+        assert!(!single_line.contains('\u{009B}'));
         assert!(!single_line.contains('\n'));
-        assert_eq!(single_line, "\\x1b[31mRED\\x1b]0;pwned??exe.txt?line2?col");
+        assert_eq!(single_line, "\\x1b[31mRED\\x1b]0;pwned???exe.txt?line2?col");
 
-        let multi_line = sanitize_terminal_text("ok\n\t\x1b[2Jclear", true);
+        let multi_line = sanitize_terminal_text("ok\n\t\x1b[2Jclear\u{009D}", true);
         assert!(multi_line.contains('\n'));
         assert!(multi_line.contains('\t'));
         assert!(!multi_line.contains('\x1b'));
-        assert!(multi_line.contains("\\x1b[2Jclear"));
+        assert!(!multi_line.contains('\u{009D}'));
+        assert!(multi_line.contains("\\x1b[2Jclear?"));
     }
 }
 
