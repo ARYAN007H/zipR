@@ -347,7 +347,7 @@ fn generate_random_salt() -> [u8; 16] {
     #[cfg(unix)]
     {
         use std::io::Read;
-        if let Ok(mut f) = File::open("/dev/urandom")
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
             && f.read_exact(&mut salt).is_ok()
         {
             return salt;

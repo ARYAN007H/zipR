@@ -70,6 +70,7 @@ pub struct Rar5Container {
     source: ArchiveSource,
     entries: Vec<VfsEntry>,
     metas: Vec<Rar5FileMeta>,
+    #[allow(dead_code)]
     header_crypt: Option<Rar5CryptMeta>,
 }
 
