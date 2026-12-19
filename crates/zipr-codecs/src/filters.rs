@@ -72,10 +72,9 @@ pub fn decode_bcj_arm(data: &mut [u8], ip_start: u32) {
     let mut i = 0usize;
     while i + 4 <= data.len() {
         if data[i + 3] == 0xEB {
-            let val = ((data[i] as u32)
-                | ((data[i + 1] as u32) << 8)
-                | ((data[i + 2] as u32) << 16))
-                << 2;
+            let val =
+                ((data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16))
+                    << 2;
             let dest = val.wrapping_sub(ip_start.wrapping_add(i as u32).wrapping_add(8));
             let shifted = dest >> 2;
             data[i] = (shifted & 0xFF) as u8;
@@ -98,6 +97,89 @@ pub fn decode_delta(data: &mut [u8], distance: usize) {
         let val = byte.wrapping_add(state[slot]);
         *byte = val;
         state[slot] = val;
+    }
+}
+
+/// Reverse RAR5 channel-planar byte-delta filter (`FILTER_DELTA`, type 0).
+///
+/// Per the RAR5 specification (`unrar/unpack50.cpp`), input bytes are grouped by channel
+/// (all samples for channel 0, then channel 1, etc.) and each sample is decoded with
+/// negative cumulative subtraction: `prev = prev.wrapping_sub(src[src_pos]); dst[dest_pos] = prev`.
+pub fn decode_rar5_delta(data: &mut [u8], channels: usize) {
+    let ch = channels.clamp(1, 32);
+    let len = data.len();
+    if len == 0 {
+        return;
+    }
+    let src = data.to_vec();
+    let mut src_pos = 0usize;
+    for cur_ch in 0..ch {
+        let mut prev = 0u8;
+        let mut dest_pos = cur_ch;
+        while dest_pos < len {
+            prev = prev.wrapping_sub(src[src_pos]);
+            data[dest_pos] = prev;
+            src_pos += 1;
+            dest_pos += ch;
+        }
+    }
+}
+
+/// Reverse RAR5 x86 E8 (`FILTER_E8`, type 1, `handle_e9 = false`) and
+/// E8E9 (`FILTER_E8E9`, type 2, `handle_e9 = true`) call/jump address filters.
+///
+/// Uses RAR5's 16 MiB (`0x0100_0000`) wraparound transform (`unrar/unpack50.cpp`).
+pub fn decode_rar5_e8(data: &mut [u8], file_offset: u64, handle_e9: bool) {
+    const FILE_SIZE: u32 = 0x0100_0000;
+    if data.len() <= 4 {
+        return;
+    }
+    let cmp_byte2: u8 = if handle_e9 { 0xE9 } else { 0xE8 };
+    let limit = data.len() - 4;
+    let mut cur_pos = 0usize;
+    while cur_pos < limit {
+        let cur_byte = data[cur_pos];
+        cur_pos += 1;
+        if cur_byte == 0xE8 || cur_byte == cmp_byte2 {
+            let offset = (file_offset.wrapping_add(cur_pos as u64) as u32) & (FILE_SIZE - 1);
+            let addr = u32::from_le_bytes([
+                data[cur_pos],
+                data[cur_pos + 1],
+                data[cur_pos + 2],
+                data[cur_pos + 3],
+            ]);
+            if (addr & 0x8000_0000) != 0 {
+                if (addr.wrapping_add(offset) & 0x8000_0000) == 0 {
+                    let fixed = addr.wrapping_add(FILE_SIZE).to_le_bytes();
+                    data[cur_pos..cur_pos + 4].copy_from_slice(&fixed);
+                }
+            } else if (addr.wrapping_sub(FILE_SIZE) & 0x8000_0000) != 0 {
+                let fixed = addr.wrapping_sub(offset).to_le_bytes();
+                data[cur_pos..cur_pos + 4].copy_from_slice(&fixed);
+            }
+            cur_pos += 4;
+        }
+    }
+}
+
+/// Reverse RAR5 32-bit ARM BL instruction filter (`FILTER_ARM`, type 3).
+///
+/// Per `unrar/unpack50.cpp`, subtracts `(file_offset + cur_pos) / 4` directly from the
+/// 24-bit little-endian branch immediate on `0xEB` instructions (no +8 PC bias).
+pub fn decode_rar5_arm(data: &mut [u8], file_offset: u64) {
+    let mut cur_pos = 0usize;
+    while cur_pos + 4 <= data.len() {
+        if data[cur_pos + 3] == 0xEB {
+            let orig = (data[cur_pos] as u32)
+                | ((data[cur_pos + 1] as u32) << 8)
+                | ((data[cur_pos + 2] as u32) << 16);
+            let delta = (file_offset.wrapping_add(cur_pos as u64) >> 2) as u32;
+            let fixed = orig.wrapping_sub(delta);
+            data[cur_pos] = (fixed & 0xFF) as u8;
+            data[cur_pos + 1] = ((fixed >> 8) & 0xFF) as u8;
+            data[cur_pos + 2] = ((fixed >> 16) & 0xFF) as u8;
+        }
+        cur_pos += 4;
     }
 }
 
@@ -280,9 +362,10 @@ pub fn decode_ms_szdd(input: &[u8]) -> Result<Vec<u8>> {
     }
     let mut ring = [b' '; 4096];
     let mut r = 4096 - 16;
-    let mut out = Vec::with_capacity(
-        crate::codecs::bounded_prealloc(input.len(), Some(expected_len)),
-    );
+    let mut out = Vec::with_capacity(crate::codecs::bounded_prealloc(
+        input.len(),
+        Some(expected_len),
+    ));
     let mut pos = 14usize;
 
     while pos < input.len() && out.len() < expected_len {

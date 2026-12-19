@@ -6,16 +6,16 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use zipr_codecs::{
-    blake2sp_hash, crc32_hash, ct_eq, decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86,
-    decode_delta, decrypt_aes256_cbc_nopad, derive_rar5_keys,
+    blake2sp_hash, crc32_hash, ct_eq, decode_rar5_arm, decode_rar5_delta, decode_rar5_e8,
+    decrypt_aes256_cbc_nopad, derive_rar5_keys, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32,
 };
+#[cfg(unix)]
+use zipr_core::set_file_permissions_safe;
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
     ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
     open_target_for_policy, prepare_extract_targets,
 };
-#[cfg(unix)]
-use zipr_core::set_file_permissions_safe;
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
 
@@ -29,12 +29,20 @@ const HDR_END: u64 = 5;
 
 const HFL_EXTRA: u64 = 0x0001;
 const HFL_DATA: u64 = 0x0002;
-const HFL_SPLITBEFORE: u64 = 0x0004;
-const HFL_SPLITAFTER: u64 = 0x0008;
+#[allow(dead_code)]
+const HFL_SKIPIFUNKNOWN: u64 = 0x0004;
+const HFL_SPLITBEFORE: u64 = 0x0008;
+const HFL_SPLITAFTER: u64 = 0x0010;
 
-const FHEXTRA_CRYPT: u64 = 0x01;
-const FHEXTRA_HASH: u64 = 0x02;
-const FHEXTRA_HTIME: u64 = 0x03;
+const FHEXTRA_CRYPT: u64 = 0x0001;
+const FHEXTRA_HASH: u64 = 0x0002;
+const FHEXTRA_HTIME: u64 = 0x0003;
+const FHEXTRA_CRYPT_PSWCHECK: u64 = 0x0001;
+const FHEXTRA_CRYPT_HASHMAC: u64 = 0x0002;
+const CHFL_CRYPT_PSWCHECK: u64 = 0x0001;
+const MAX_RAR5_HEADER_SIZE: usize = 2 * 1024 * 1024;
+const MAX_RAR5_FILTER_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const MAX_RAR5_FILTERS: usize = 8192;
 
 #[derive(Debug, Clone)]
 struct Rar5CryptMeta {
@@ -42,6 +50,7 @@ struct Rar5CryptMeta {
     salt: [u8; 16],
     iv: [u8; 16],
     check_value: Option<[u8; 12]>,
+    use_hash_mac: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +69,7 @@ struct Rar5FileMeta {
 
 #[derive(Debug, Clone)]
 struct Rar5FilterOp {
-    start_out_pos: usize,
+    file_offset: usize,
     block_len: usize,
     filter_type: u8,
     channels: usize,
@@ -76,6 +85,10 @@ pub struct Rar5Container {
 
 impl Rar5Container {
     pub fn open(source: ArchiveSource) -> Result<Self> {
+        Self::open_with_password(source, None)
+    }
+
+    pub fn open_with_password(source: ArchiveSource, password: Option<&str>) -> Result<Self> {
         let bytes = source.as_bytes();
         if bytes.len() < 16 || &bytes[0..8] != RAR5_MAGIC {
             return Err(ZiprError::CorruptHeader("missing RAR5 magic".into()));
@@ -85,40 +98,94 @@ impl Rar5Container {
         let mut entries = Vec::new();
         let mut metas = Vec::new();
         let mut header_crypt = None;
+        let mut header_key: Option<[u8; 32]> = None;
         let mut solid_group = 0u32;
 
-        while pos + 7 <= bytes.len() {
-            let expected_crc = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
-            pos += 4;
-            let hdr_size_start = pos;
-            let hdr_size = usize::try_from(read_vint(bytes, &mut pos)?)
-                .map_err(|_| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
-            let hdr_body_start = pos;
-            let hdr_end = hdr_body_start
-                .checked_add(hdr_size)
-                .ok_or_else(|| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
-            if hdr_end > bytes.len() {
-                return Err(ZiprError::CorruptHeader("RAR5 header truncated".into()));
-            }
-            let actual_crc = crc32_hash(&bytes[hdr_size_start..hdr_end]);
-            if actual_crc != expected_crc {
-                return Err(ZiprError::ChecksumMismatch {
-                    entry: "<rar5-header>".into(),
-                    expected: format!("{expected_crc:08x}"),
-                    actual: format!("{actual_crc:08x}"),
-                });
-            }
+        while pos < bytes.len() {
+            let mut decrypted_header = None;
+            let (mut hdr_cursor, hdr_end, data_offset) = if let Some(hkey) = header_key {
+                if pos.checked_add(32).is_none_or(|end| end > bytes.len()) {
+                    return Err(ZiprError::CorruptHeader(
+                        "RAR5 encrypted header truncated".into(),
+                    ));
+                }
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&bytes[pos..pos + 16]);
+                let ct_start = pos + 16;
+                let first_block =
+                    decrypt_aes256_cbc_nopad(&hkey, &iv, &bytes[ct_start..ct_start + 16])?;
+                let expected_crc = u32::from_le_bytes(first_block[0..4].try_into().expect("4"));
+                let mut size_cursor = 4usize;
+                let hdr_size = usize::try_from(
+                    read_vint(&first_block, &mut size_cursor)
+                        .map_err(|_| ZiprError::InvalidPassword)?,
+                )
+                .map_err(|_| ZiprError::InvalidPassword)?;
+                let hdr_body_start = size_cursor;
+                let plain_end = hdr_body_start
+                    .checked_add(hdr_size)
+                    .filter(|&end| end <= MAX_RAR5_HEADER_SIZE)
+                    .ok_or(ZiprError::InvalidPassword)?;
+                let enc_hdr_len = plain_end
+                    .checked_next_multiple_of(16)
+                    .ok_or(ZiprError::InvalidPassword)?;
+                let ct_end = ct_start
+                    .checked_add(enc_hdr_len)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or(ZiprError::InvalidPassword)?;
+                let plain = if enc_hdr_len == 16 {
+                    first_block
+                } else {
+                    decrypt_aes256_cbc_nopad(&hkey, &iv, &bytes[ct_start..ct_end])?
+                };
+                if crc32_hash(&plain[4..plain_end]) != expected_crc {
+                    return Err(ZiprError::InvalidPassword);
+                }
+                decrypted_header = Some(plain);
+                (hdr_body_start, plain_end, ct_end)
+            } else {
+                if pos.checked_add(7).is_none_or(|end| end > bytes.len()) {
+                    break;
+                }
+                let expected_crc = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
+                pos += 4;
+                let hdr_size_start = pos;
+                let hdr_size = usize::try_from(read_vint(bytes, &mut pos)?)
+                    .map_err(|_| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
+                let hdr_body_start = pos;
+                let hdr_end = hdr_body_start
+                    .checked_add(hdr_size)
+                    .ok_or_else(|| ZiprError::CorruptHeader("RAR5 header size overflow".into()))?;
+                if hdr_end > bytes.len() {
+                    return Err(ZiprError::CorruptHeader("RAR5 header truncated".into()));
+                }
+                if hdr_end.saturating_sub(hdr_size_start) > MAX_RAR5_HEADER_SIZE {
+                    return Err(ZiprError::CorruptHeader(
+                        "RAR5 header exceeds 2 MiB safety limit".into(),
+                    ));
+                }
+                let actual_crc = crc32_hash(&bytes[hdr_size_start..hdr_end]);
+                if actual_crc != expected_crc {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: "<rar5-header>".into(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: format!("{actual_crc:08x}"),
+                    });
+                }
+                (hdr_body_start, hdr_end, hdr_end)
+            };
+            let header_bytes = &decrypted_header.as_deref().unwrap_or(bytes)[..hdr_end];
 
-            let htype = read_vint(bytes, &mut pos)?;
-            let hflags = read_vint(bytes, &mut pos)?;
+            let htype = read_vint(header_bytes, &mut hdr_cursor)?;
+            let hflags = read_vint(header_bytes, &mut hdr_cursor)?;
             let extra_size = if (hflags & HFL_EXTRA) != 0 {
-                usize::try_from(read_vint(bytes, &mut pos)?)
+                usize::try_from(read_vint(header_bytes, &mut hdr_cursor)?)
                     .map_err(|_| ZiprError::CorruptHeader("RAR5 extra size overflow".into()))?
             } else {
                 0
             };
             let data_size = if (hflags & HFL_DATA) != 0 {
-                usize::try_from(read_vint(bytes, &mut pos)?)
+                usize::try_from(read_vint(header_bytes, &mut hdr_cursor)?)
                     .map_err(|_| ZiprError::CorruptHeader("RAR5 data size overflow".into()))?
             } else {
                 0
@@ -126,72 +193,102 @@ impl Rar5Container {
 
             match htype {
                 HDR_CRYPT => {
-                    let _ver = read_vint(bytes, &mut pos)?;
-                    let cflags = read_vint(bytes, &mut pos)?;
-                    let kdf = *bytes
-                        .get(pos)
+                    let _ver = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let cflags = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let kdf = *header_bytes
+                        .get(hdr_cursor)
                         .ok_or_else(|| ZiprError::CorruptHeader("RAR5 crypt header EOF".into()))?;
-                    pos += 1;
-                    if pos + 16 > hdr_end {
+                    hdr_cursor += 1;
+                    if hdr_cursor.checked_add(16).is_none_or(|end| end > hdr_end) {
                         return Err(ZiprError::CorruptHeader("RAR5 crypt salt EOF".into()));
                     }
                     let mut salt = [0u8; 16];
-                    salt.copy_from_slice(&bytes[pos..pos + 16]);
-                    pos += 16;
-                    let check_value = if (cflags & 0x01) != 0 && pos + 12 <= hdr_end {
+                    salt.copy_from_slice(&header_bytes[hdr_cursor..hdr_cursor + 16]);
+                    hdr_cursor += 16;
+                    let check_value = if (cflags & CHFL_CRYPT_PSWCHECK) != 0 {
+                        if hdr_cursor.checked_add(12).is_none_or(|end| end > hdr_end) {
+                            return Err(ZiprError::CorruptHeader(
+                                "RAR5 crypt password check truncated".into(),
+                            ));
+                        }
                         let mut chk = [0u8; 12];
-                        chk.copy_from_slice(&bytes[pos..pos + 12]);
+                        chk.copy_from_slice(&header_bytes[hdr_cursor..hdr_cursor + 12]);
                         Some(chk)
                     } else {
                         None
                     };
+                    if kdf > 24 {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "RAR5 KDF iteration count {kdf} exceeds spec maximum 24"
+                        )));
+                    }
+                    let pw = password.ok_or(ZiprError::PasswordRequired)?;
+                    let (dk_key, _, psw_check) = derive_rar5_keys(pw, &salt, kdf);
+                    if let Some(expected_chk) = check_value
+                        && !ct_eq(&psw_check, &expected_chk)
+                    {
+                        return Err(ZiprError::InvalidPassword);
+                    }
+                    header_key = Some(dk_key);
                     header_crypt = Some(Rar5CryptMeta {
                         kdf_count: kdf,
                         salt,
                         iv: [0u8; 16],
                         check_value,
+                        use_hash_mac: false,
                     });
                 }
                 HDR_MAIN | HDR_SERVICE => {}
                 HDR_FILE => {
-                    let fflags = read_vint(bytes, &mut pos)?;
-                    let unpacked_size = read_vint(bytes, &mut pos)?;
-                    let attrs = read_vint(bytes, &mut pos)?;
-                    let mtime_unix = if (fflags & 0x02) != 0 && pos + 4 <= hdr_end {
-                        let m = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
-                        pos += 4;
+                    let fflags = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let unpacked_size = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let attrs = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let mtime_unix = if (fflags & 0x02) != 0 && hdr_cursor + 4 <= hdr_end {
+                        let m = u32::from_le_bytes(
+                            header_bytes[hdr_cursor..hdr_cursor + 4]
+                                .try_into()
+                                .expect("4"),
+                        );
+                        hdr_cursor += 4;
                         Some(m as i64)
                     } else {
                         None
                     };
-                    let data_crc = if (fflags & 0x04) != 0 && pos + 4 <= hdr_end {
-                        let c = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4"));
-                        pos += 4;
+                    let data_crc = if (fflags & 0x04) != 0 && hdr_cursor + 4 <= hdr_end {
+                        let c = u32::from_le_bytes(
+                            header_bytes[hdr_cursor..hdr_cursor + 4]
+                                .try_into()
+                                .expect("4"),
+                        );
+                        hdr_cursor += 4;
                         Some(c)
                     } else {
                         None
                     };
-                    let comp_info = read_vint(bytes, &mut pos)?;
-                    let _host_os = read_vint(bytes, &mut pos)?;
-                    let name_len = usize::try_from(read_vint(bytes, &mut pos)?)
-                        .map_err(|_| ZiprError::CorruptHeader("RAR5 filename length overflow".into()))?;
-                    let name_end = pos
+                    let comp_info = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let _host_os = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let name_len = usize::try_from(read_vint(header_bytes, &mut hdr_cursor)?)
+                        .map_err(|_| {
+                            ZiprError::CorruptHeader("RAR5 filename length overflow".into())
+                        })?;
+                    let name_end = hdr_cursor
                         .checked_add(name_len)
                         .ok_or_else(|| ZiprError::CorruptHeader("RAR5 filename overflow".into()))?;
                     if name_end > hdr_end {
                         return Err(ZiprError::CorruptHeader("RAR5 filename truncated".into()));
                     }
-                    let raw_name = String::from_utf8_lossy(&bytes[pos..name_end]).into_owned();
-                    pos = name_end;
+                    let raw_name =
+                        String::from_utf8_lossy(&header_bytes[hdr_cursor..name_end]).into_owned();
+                    hdr_cursor = name_end;
 
                     // Parse RAR5 extra area blocks (encryption, BLAKE2sp hash, high-precision time)
                     let extra_start = hdr_end.saturating_sub(extra_size);
-                    let mut epos = pos.max(extra_start);
+                    let mut epos = hdr_cursor.max(extra_start);
                     let mut file_crypt = None;
                     let mut file_blake2sp = None;
                     let mut htime = mtime_unix;
                     while epos < hdr_end {
-                        let rec_size = match read_vint(bytes, &mut epos) {
+                        let rec_size = match read_vint(header_bytes, &mut epos) {
                             Ok(v) => v as usize,
                             Err(_) => break,
                         };
@@ -199,57 +296,64 @@ impl Rar5Container {
                         if epos >= rec_end {
                             break;
                         }
-                        let rec_type = read_vint(bytes, &mut epos).unwrap_or(0);
+                        let rec_type = read_vint(header_bytes, &mut epos).unwrap_or(0);
                         match rec_type {
                             FHEXTRA_CRYPT => {
-                                let _ver = read_vint(bytes, &mut epos).unwrap_or(0);
-                                let cflags = read_vint(bytes, &mut epos).unwrap_or(0);
+                                let _ver = read_vint(header_bytes, &mut epos).unwrap_or(0);
+                                let cflags = read_vint(header_bytes, &mut epos).unwrap_or(0);
                                 if epos < rec_end {
-                                    let kdf = bytes[epos];
+                                    let kdf = header_bytes[epos];
                                     epos += 1;
                                     if epos + 32 <= rec_end {
                                         let mut salt = [0u8; 16];
                                         let mut iv = [0u8; 16];
-                                        salt.copy_from_slice(&bytes[epos..epos + 16]);
-                                        iv.copy_from_slice(&bytes[epos + 16..epos + 32]);
+                                        salt.copy_from_slice(&header_bytes[epos..epos + 16]);
+                                        iv.copy_from_slice(&header_bytes[epos + 16..epos + 32]);
                                         epos += 32;
-                                        let check_value =
-                                            if (cflags & 0x01) != 0 && epos + 12 <= rec_end {
-                                                let mut chk = [0u8; 12];
-                                                chk.copy_from_slice(&bytes[epos..epos + 12]);
-                                                Some(chk)
-                                            } else {
-                                                None
-                                            };
+                                        let check_value = if (cflags & FHEXTRA_CRYPT_PSWCHECK) != 0
+                                        {
+                                            if epos + 12 > rec_end {
+                                                return Err(ZiprError::CorruptHeader(
+                                                    "RAR5 file crypt password check truncated"
+                                                        .into(),
+                                                ));
+                                            }
+                                            let mut chk = [0u8; 12];
+                                            chk.copy_from_slice(&header_bytes[epos..epos + 12]);
+                                            Some(chk)
+                                        } else {
+                                            None
+                                        };
                                         file_crypt = Some(Rar5CryptMeta {
                                             kdf_count: kdf,
                                             salt,
                                             iv,
                                             check_value,
+                                            use_hash_mac: (cflags & FHEXTRA_CRYPT_HASHMAC) != 0,
                                         });
                                     }
                                 }
                             }
                             FHEXTRA_HASH => {
-                                let h_type = read_vint(bytes, &mut epos).unwrap_or(0);
+                                let h_type = read_vint(header_bytes, &mut epos).unwrap_or(0);
                                 if h_type == 0 && epos + 32 <= rec_end {
                                     let mut dig = [0u8; 32];
-                                    dig.copy_from_slice(&bytes[epos..epos + 32]);
+                                    dig.copy_from_slice(&header_bytes[epos..epos + 32]);
                                     file_blake2sp = Some(dig);
                                 }
                             }
                             FHEXTRA_HTIME => {
-                                let tflags = read_vint(bytes, &mut epos).unwrap_or(0);
+                                let tflags = read_vint(header_bytes, &mut epos).unwrap_or(0);
                                 let is_unix = (tflags & 0x01) != 0;
                                 if (tflags & 0x02) != 0 {
                                     if is_unix && epos + 4 <= rec_end {
                                         let ts = u32::from_le_bytes(
-                                            bytes[epos..epos + 4].try_into().expect("4"),
+                                            header_bytes[epos..epos + 4].try_into().expect("4"),
                                         );
                                         htime = Some(ts as i64);
                                     } else if !is_unix && epos + 8 <= rec_end {
                                         let win_ft = u64::from_le_bytes(
-                                            bytes[epos..epos + 8].try_into().expect("8"),
+                                            header_bytes[epos..epos + 8].try_into().expect("8"),
                                         );
                                         let secs = win_ft / 10_000_000;
                                         if let Ok(secs_i64) = i64::try_from(secs) {
@@ -286,14 +390,14 @@ impl Rar5Container {
                     entry.crc32 = data_crc;
                     entry.encrypted = file_crypt.is_some();
                     entry.solid_group = if is_solid { Some(solid_group) } else { None };
-                    entry.data_offset = hdr_end as u64;
+                    entry.data_offset = data_offset as u64;
                     entry.data_len = data_size as u64;
 
                     entries.push(entry);
                     let is_split = (hflags & (HFL_SPLITBEFORE | HFL_SPLITAFTER)) != 0;
                     metas.push(Rar5FileMeta {
                         unpacked_size,
-                        packed_offset: hdr_end,
+                        packed_offset: data_offset,
                         packed_size: data_size,
                         method,
                         dict_bits,
@@ -310,7 +414,7 @@ impl Rar5Container {
                 _ => {}
             }
 
-            pos = hdr_end
+            pos = data_offset
                 .checked_add(data_size)
                 .ok_or_else(|| ZiprError::CorruptHeader("RAR5 data offset overflow".into()))?;
             if pos > bytes.len() {
@@ -318,9 +422,6 @@ impl Rar5Container {
             }
         }
 
-        if header_crypt.is_some() && entries.is_empty() {
-            return Err(ZiprError::PasswordRequired);
-        }
         Ok(Self {
             source,
             entries,
@@ -363,6 +464,7 @@ impl Rar5Container {
         let raw_slice = &bytes[meta.packed_offset..end];
 
         let decrypted_buf;
+        let mut hash_key = None;
         let payload = if let Some(crypt) = &meta.crypt {
             if crypt.kdf_count > 24 {
                 return Err(ZiprError::CorruptHeader(format!(
@@ -371,12 +473,17 @@ impl Rar5Container {
                 )));
             }
             let pw = password.ok_or(ZiprError::PasswordRequired)?;
-            let (dk_key, _, psw_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
+            let (dk_key, dk_hash, psw_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
             if let Some(expected_chk) = crypt.check_value
-                && !ct_eq(&psw_check[..8], &expected_chk[..8])
+                && !ct_eq(&psw_check, &expected_chk)
             {
                 return Err(ZiprError::InvalidPassword);
             }
+            hash_key = if crypt.use_hash_mac {
+                Some(dk_hash)
+            } else {
+                None
+            };
             decrypted_buf = decrypt_aes256_cbc_nopad(&dk_key, &crypt.iv, raw_slice)?;
             &decrypted_buf[..]
         } else {
@@ -395,29 +502,57 @@ impl Rar5Container {
         let dict_size = 1usize << meta.dict_bits.min(max_shift);
 
         if meta.method == 0 {
-            let len = unpacked_len.min(payload.len());
-            output.extend_from_slice(&payload[..len]);
+            if payload.len() < unpacked_len {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "RAR5 stored entry '{}' truncated: expected {}, got {}",
+                    entry.path,
+                    unpacked_len,
+                    payload.len()
+                )));
+            }
+            output.extend_from_slice(&payload[..unpacked_len]);
             if let Some(st) = solid_state {
+                if !meta.is_solid {
+                    st.dict_size = dict_size;
+                    st.window.clear();
+                } else {
+                    st.dict_size = st.dict_size.max(dict_size);
+                }
                 st.window.extend_from_slice(output);
-                st.trim_to_dict(dict_size);
+                st.trim_to_dict(st.dict_size);
             }
         } else if let Some(st) = solid_state {
-            st.dict_size = dict_size;
+            if !meta.is_solid {
+                st.dict_size = dict_size;
+                st.window.clear();
+            } else {
+                st.dict_size = st.dict_size.max(dict_size);
+            }
             let base = st.window.len();
-            decode_rar5_lzss_with_state(payload, unpacked_len, st, meta.is_solid)?;
+            let filters = decode_rar5_lzss_with_state(payload, unpacked_len, st, meta.is_solid)?;
             let end_pos = base.saturating_add(unpacked_len).min(st.window.len());
             output.extend_from_slice(&st.window[base..end_pos]);
-            st.trim_to_dict(dict_size);
+            apply_rar5_filters(output, &filters)?;
+            st.trim_to_dict(st.dict_size);
         } else {
             let mut local_state = Rar5SolidState::new(dict_size);
-            decode_rar5_lzss_with_state(payload, unpacked_len, &mut local_state, false)?;
-            output.extend_from_slice(&local_state.window[..unpacked_len.min(local_state.window.len())]);
+            let filters =
+                decode_rar5_lzss_with_state(payload, unpacked_len, &mut local_state, false)?;
+            output.extend_from_slice(
+                &local_state.window[..unpacked_len.min(local_state.window.len())],
+            );
+            apply_rar5_filters(output, &filters)?;
         }
 
         if verify_checksums {
             if let Some(expected_b2) = meta.blake2sp {
-                let actual = blake2sp_hash(output);
-                if actual != expected_b2 {
+                let raw_b2 = blake2sp_hash(output);
+                let actual = if let Some(hk) = hash_key.as_ref() {
+                    rar5_hash_mac_blake2sp(hk, &raw_b2)
+                } else {
+                    raw_b2
+                };
+                if !ct_eq(&actual, &expected_b2) {
                     return Err(ZiprError::ChecksumMismatch {
                         entry: entry.path.clone(),
                         expected: "blake2sp".into(),
@@ -426,7 +561,12 @@ impl Rar5Container {
                 }
             }
             if let Some(expected_crc) = meta.crc32 {
-                let actual = crc32_hash(output);
+                let raw_crc = crc32_hash(output);
+                let actual = if let Some(hk) = hash_key.as_ref() {
+                    rar5_hash_mac_crc32(hk, raw_crc)
+                } else {
+                    raw_crc
+                };
                 if actual != expected_crc {
                     return Err(ZiprError::ChecksumMismatch {
                         entry: entry.path.clone(),
@@ -474,7 +614,12 @@ impl ArchiveContainer for Rar5Container {
     fn try_borrow_store_slice(&self, entry_id: u64) -> Option<&[u8]> {
         let idx = entry_id as usize;
         let meta = self.metas.get(idx)?;
-        if meta.method != 0 || meta.crypt.is_some() || self.entries[idx].is_dir {
+        if meta.method != 0
+            || meta.crypt.is_some()
+            || meta.is_split
+            || (meta.packed_size as u64) < meta.unpacked_size
+            || self.entries[idx].is_dir
+        {
             return None;
         }
         let bytes = self.source.as_bytes();
@@ -498,7 +643,10 @@ impl ArchiveContainer for Rar5Container {
         // If solid, walk back to non-solid anchor and decode sequentially with persistent dictionary.
         let mut decoded = if meta.is_solid {
             let chain_start = self.solid_chain_anchor(idx);
-            let anchor_dict = 1usize << self.metas[chain_start].dict_bits.min(usize::BITS.saturating_sub(2));
+            let anchor_dict = 1usize
+                << self.metas[chain_start]
+                    .dict_bits
+                    .min(usize::BITS.saturating_sub(2));
             let mut state = Rar5SolidState::new(anchor_dict);
             let mut last = Vec::new();
             for cur in chain_start..=idx {
@@ -623,51 +771,59 @@ impl ArchiveContainer for Rar5Container {
             Ok(())
         };
 
-        let write_non_solid = |entry: &VfsEntry, target_ref: &Path, scratch: &mut Vec<u8>| -> Result<()> {
-            if options.cancel_flag.load(Ordering::Relaxed) {
-                return Err(ZiprError::Cancelled);
-            }
-            if let Some(slice) = self.try_borrow_store_slice(entry.id) {
-                if options.verify_checksums {
-                    let meta = &self.metas[entry.id as usize];
-                    if let Some(expected_b2) = meta.blake2sp
-                        && blake2sp_hash(slice) != expected_b2
-                    {
-                        return Err(ZiprError::ChecksumMismatch {
-                            entry: entry.path.clone(),
-                            expected: "blake2sp".into(),
-                            actual: "mismatch".into(),
-                        });
-                    }
-                    if let Some(expected_crc) = meta.crc32 {
-                        let actual = crc32_hash(slice);
-                        if actual != expected_crc {
+        let write_non_solid =
+            |entry: &VfsEntry, target_ref: &Path, scratch: &mut Vec<u8>| -> Result<()> {
+                if options.cancel_flag.load(Ordering::Relaxed) {
+                    return Err(ZiprError::Cancelled);
+                }
+                if let Some(slice) = self.try_borrow_store_slice(entry.id) {
+                    if options.verify_checksums {
+                        let meta = &self.metas[entry.id as usize];
+                        if let Some(expected_b2) = meta.blake2sp
+                            && blake2sp_hash(slice) != expected_b2
+                        {
                             return Err(ZiprError::ChecksumMismatch {
                                 entry: entry.path.clone(),
-                                expected: format!("{expected_crc:08x}"),
-                                actual: format!("{actual:08x}"),
+                                expected: "blake2sp".into(),
+                                actual: "mismatch".into(),
                             });
                         }
+                        if let Some(expected_crc) = meta.crc32 {
+                            let actual = crc32_hash(slice);
+                            if actual != expected_crc {
+                                return Err(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: format!("{expected_crc:08x}"),
+                                    actual: format!("{actual:08x}"),
+                                });
+                            }
+                        }
                     }
+                    return write_buf(entry, target_ref, slice);
                 }
-                return write_buf(entry, target_ref, slice);
-            }
-            self.decode_entry_with_state(
-                entry.id as usize,
-                options.password.as_deref(),
-                options.verify_checksums,
-                None,
-                scratch,
-            )?;
-            write_buf(entry, target_ref, scratch)
-        };
+                self.decode_entry_with_state(
+                    entry.id as usize,
+                    options.password.as_deref(),
+                    options.verify_checksums,
+                    None,
+                    scratch,
+                )?;
+                write_buf(entry, target_ref, scratch)
+            };
 
         let run_solid_chain = |(chain_start, chain_end): &(usize, usize)| -> Result<()> {
-            let anchor_dict =
-                1usize << self.metas[*chain_start].dict_bits.min(usize::BITS.saturating_sub(2));
+            let Some(last_needed) =
+                (*chain_start..=*chain_end).rfind(|k| target_map.contains_key(k))
+            else {
+                return Ok(());
+            };
+            let anchor_dict = 1usize
+                << self.metas[*chain_start]
+                    .dict_bits
+                    .min(usize::BITS.saturating_sub(2));
             let mut state = Rar5SolidState::new(anchor_dict);
             let mut scratch = Vec::<u8>::with_capacity(1024 * 1024);
-            for cur in *chain_start..=*chain_end {
+            for cur in *chain_start..=last_needed {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     return Err(ZiprError::Cancelled);
                 }
@@ -765,8 +921,10 @@ impl Rar5SolidState {
 #[cfg(test)]
 fn decode_rar5_lzss(input: &[u8], expected_size: usize, dict_size: usize) -> Result<Vec<u8>> {
     let mut state = Rar5SolidState::new(dict_size);
-    decode_rar5_lzss_with_state(input, expected_size, &mut state, false)?;
-    Ok(state.window)
+    let filters = decode_rar5_lzss_with_state(input, expected_size, &mut state, false)?;
+    let mut output = state.window;
+    apply_rar5_filters(&mut output, &filters)?;
+    Ok(output)
 }
 
 fn decode_rar5_lzss_with_state(
@@ -774,9 +932,9 @@ fn decode_rar5_lzss_with_state(
     expected_size: usize,
     state: &mut Rar5SolidState,
     preserve_state: bool,
-) -> Result<()> {
+) -> Result<Vec<Rar5FilterOp>> {
     if expected_size == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if !preserve_state {
         state.dist_hist = [0usize; 4];
@@ -824,11 +982,6 @@ fn decode_rar5_lzss_with_state(
             calc_check ^= b;
             block_size |= (b as usize) << (i * 8);
         }
-        if block_size == 0 {
-            return Err(ZiprError::CorruptHeader(
-                "RAR5 block header reports zero block_size".into(),
-            ));
-        }
         if calc_check != saved_checksum {
             return Err(ZiprError::ChecksumMismatch {
                 entry: "<rar5-block>".into(),
@@ -838,18 +991,35 @@ fn decode_rar5_lzss_with_state(
         }
 
         let block_start_bit = br.bit_position();
-        let block_total_bits = block_size.saturating_sub(1).saturating_mul(8).saturating_add(bit_size);
+        let block_total_bits = if block_size == 0 {
+            0
+        } else {
+            (block_size - 1)
+                .checked_mul(8)
+                .and_then(|value| value.checked_add(bit_size))
+                .ok_or_else(|| ZiprError::CorruptHeader("RAR5 block bit length overflow".into()))?
+        };
         let block_end_bit = block_start_bit
             .saturating_add(block_total_bits)
             .min(input_total_bits);
 
+        if block_size == 0 {
+            if is_last_block {
+                break 'block_loop;
+            }
+            continue;
+        }
+
         if table_present {
             state.block_tables = Some(read_rar5_tables(&mut br)?);
         }
-        let tables = state.block_tables.as_ref().ok_or_else(|| ZiprError::Codec {
-            codec: "RAR5".into(),
-            message: "RAR5 block missing Huffman tables".into(),
-        })?;
+        let tables = state
+            .block_tables
+            .as_ref()
+            .ok_or_else(|| ZiprError::Codec {
+                codec: "RAR5".into(),
+                message: "RAR5 block missing Huffman tables".into(),
+            })?;
 
         while out.len() < max_out_len && br.bit_position() < block_end_bit {
             let sym = tables.main.decode(&mut br)? as usize;
@@ -860,20 +1030,36 @@ fn decode_rar5_lzss_with_state(
                 let block_start_delta = read_vint_bits(&mut br)? as usize;
                 let block_length = read_vint_bits(&mut br)? as usize;
                 let filter_type = br.read_bits(3)? as u8;
+                if filter_type > 3 {
+                    return Err(ZiprError::Codec {
+                        codec: "RAR5".into(),
+                        message: format!("unsupported RAR5 filter type {filter_type}"),
+                    });
+                }
                 let channels = if filter_type == 0 {
                     (br.read_bits(5)? as usize) + 1
                 } else {
                     1
                 };
+                if filters.len() >= MAX_RAR5_FILTERS {
+                    return Err(ZiprError::CorruptHeader(
+                        "RAR5 filter queue limit exceeded".into(),
+                    ));
+                }
                 filters.push(Rar5FilterOp {
-                    start_out_pos: out.len().saturating_add(block_start_delta),
+                    file_offset: out
+                        .len()
+                        .saturating_sub(start_out)
+                        .saturating_add(block_start_delta),
                     block_len: block_length,
                     filter_type,
                     channels,
                 });
             } else if sym == 257 {
                 // Repeat previous match distance & length
-                copy_match(out, dist_hist[0], *last_len, dict_size, max_out_len)?;
+                if *last_len != 0 {
+                    copy_match(out, dist_hist[0], *last_len, dict_size, max_out_len)?;
+                }
             } else if sym < 262 {
                 let d_idx = sym - 258;
                 let dist = dist_hist[d_idx];
@@ -915,7 +1101,9 @@ fn decode_rar5_lzss_with_state(
                     if extra >= 4 {
                         let hi = br.read_bits((extra - 4) as u8)? as usize;
                         let lo = tables.low_dist.decode(&mut br)? as usize;
-                        base.saturating_add(hi << 4).saturating_add(lo).saturating_add(1)
+                        base.saturating_add(hi << 4)
+                            .saturating_add(lo)
+                            .saturating_add(1)
                     } else {
                         let lo = br.read_bits(extra as u8)? as usize;
                         base.saturating_add(lo).saturating_add(1)
@@ -944,21 +1132,32 @@ fn decode_rar5_lzss_with_state(
         }
     }
 
+    Ok(filters)
+}
+
+fn apply_rar5_filters(output: &mut [u8], filters: &[Rar5FilterOp]) -> Result<()> {
     for f in filters {
-        let end = f.start_out_pos.saturating_add(f.block_len).min(out.len());
-        if f.start_out_pos < end {
-            let ip_base = f.start_out_pos.saturating_sub(start_out) as u32;
-            let slice = &mut out[f.start_out_pos..end];
+        if f.block_len == 0 || f.block_len > MAX_RAR5_FILTER_BLOCK_SIZE {
+            continue;
+        }
+        let end = f.file_offset.saturating_add(f.block_len).min(output.len());
+        if f.file_offset < end {
+            let file_off = f.file_offset as u64;
+            let slice = &mut output[f.file_offset..end];
             match f.filter_type {
-                0 => decode_delta(slice, f.channels),
-                1 | 2 => decode_bcj_x86(slice, ip_base),
-                3 => decode_bcj_arm(slice, ip_base),
-                4 => decode_bcj_arm64(slice, ip_base),
-                _ => {}
+                0 => decode_rar5_delta(slice, f.channels),
+                1 => decode_rar5_e8(slice, file_off, false),
+                2 => decode_rar5_e8(slice, file_off, true),
+                3 => decode_rar5_arm(slice, file_off),
+                other => {
+                    return Err(ZiprError::Codec {
+                        codec: "RAR5".into(),
+                        message: format!("unsupported RAR5 filter type {other}"),
+                    });
+                }
             }
         }
     }
-
     Ok(())
 }
 
@@ -1002,6 +1201,11 @@ fn read_rar5_tables(br: &mut BitReader<'_>) -> Result<Rar5Tables> {
             all_lens[idx] = sym as u8;
             idx += 1;
         } else if sym == 16 || sym == 17 {
+            if idx == 0 {
+                return Err(ZiprError::CorruptHeader(
+                    "RAR5 Huffman table repeats previous length at index 0".into(),
+                ));
+            }
             let rep = if sym == 16 {
                 br.read_bits(3)? as usize + 3
             } else {
@@ -1077,7 +1281,11 @@ fn copy_match(
             message: format!("invalid LZSS back-reference dist={dist}, out={}", out.len()),
         });
     }
-    if out.len().checked_add(len).is_none_or(|end| end > max_out_len) {
+    if out
+        .len()
+        .checked_add(len)
+        .is_none_or(|end| end > max_out_len)
+    {
         return Err(ZiprError::Codec {
             codec: "RAR5".into(),
             message: format!("LZSS match len={len} exceeds expected unpacked limit {max_out_len}"),
@@ -1113,6 +1321,10 @@ pub fn open_rar5_arc(source: ArchiveSource) -> Result<Arc<dyn ArchiveContainer>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zipr_codecs::{
+        blake2sp_hash, crc32_hash, derive_rar5_keys, encrypt_aes256_cbc_nopad,
+        rar5_hash_mac_blake2sp, rar5_hash_mac_crc32,
+    };
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -1141,7 +1353,11 @@ mod tests {
             }
         }
         fn finish(mut self) -> (Vec<u8>, usize) {
-            let bit_size = if self.used == 0 { 8 } else { self.used as usize };
+            let bit_size = if self.used == 0 {
+                8
+            } else {
+                self.used as usize
+            };
             if self.used > 0 {
                 self.cur <<= 8 - self.used;
                 self.bytes.push(self.cur);
@@ -1261,5 +1477,464 @@ mod tests {
         b2.extend_from_slice(&p2);
         decode_rar5_lzss_with_state(&b2, 2, &mut st, true).unwrap();
         assert_eq!(st.window, b"ABABBA");
+    }
+
+    fn push_vint(dst: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            dst.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn append_plain_header(archive: &mut Vec<u8>, body: &[u8]) {
+        let mut header = Vec::new();
+        push_vint(&mut header, body.len() as u64);
+        header.extend_from_slice(body);
+        archive.extend_from_slice(&crc32_hash(&header).to_le_bytes());
+        archive.extend_from_slice(&header);
+    }
+
+    fn append_encrypted_header(archive: &mut Vec<u8>, key: &[u8; 32], iv: &[u8; 16], body: &[u8]) {
+        let mut header = Vec::new();
+        push_vint(&mut header, body.len() as u64);
+        header.extend_from_slice(body);
+        let mut plaintext = crc32_hash(&header).to_le_bytes().to_vec();
+        plaintext.extend_from_slice(&header);
+        while !plaintext.len().is_multiple_of(16) {
+            plaintext.push(0);
+        }
+        archive.extend_from_slice(iv);
+        archive.extend_from_slice(&encrypt_aes256_cbc_nopad(key, iv, &plaintext).unwrap());
+    }
+
+    fn append_extra_record(extra: &mut Vec<u8>, record_type: u64, data: &[u8]) {
+        let mut record = Vec::new();
+        push_vint(&mut record, record_type);
+        record.extend_from_slice(data);
+        push_vint(extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+    }
+
+    fn file_header_body(
+        name: &[u8],
+        hflags: u64,
+        data_size: usize,
+        unpacked_size: usize,
+        data_crc: u32,
+        extra: &[u8],
+    ) -> Vec<u8> {
+        let mut body = vec![HDR_FILE as u8];
+        push_vint(&mut body, hflags);
+        if hflags & HFL_EXTRA != 0 {
+            push_vint(&mut body, extra.len() as u64);
+        }
+        if hflags & HFL_DATA != 0 {
+            push_vint(&mut body, data_size as u64);
+        }
+        body.push(0x04); // CRC32 present
+        push_vint(&mut body, unpacked_size as u64);
+        push_vint(&mut body, 0x20); // attrs
+        body.extend_from_slice(&data_crc.to_le_bytes());
+        push_vint(&mut body, 0); // Store method
+        push_vint(&mut body, 0); // host_os
+        push_vint(&mut body, name.len() as u64);
+        body.extend_from_slice(name);
+        body.extend_from_slice(extra);
+        body
+    }
+
+    fn crypt_extra(
+        salt: &[u8; 16],
+        iv: &[u8; 16],
+        kdf_count: u8,
+        cflags: u64,
+        check_value: Option<&[u8; 12]>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        push_vint(&mut data, 0); // crypt record version
+        push_vint(&mut data, cflags);
+        data.push(kdf_count);
+        data.extend_from_slice(salt);
+        data.extend_from_slice(iv);
+        if let Some(check_value) = check_value {
+            data.extend_from_slice(check_value);
+        }
+        let mut extra = Vec::new();
+        append_extra_record(&mut extra, FHEXTRA_CRYPT, &data);
+        extra
+    }
+
+    fn rar5_store_archive(name: &[u8], flags: u64, payload: &[u8]) -> Vec<u8> {
+        let mut archive = RAR5_MAGIC.to_vec();
+        let body = file_header_body(
+            name,
+            HFL_DATA | flags,
+            payload.len(),
+            payload.len(),
+            crc32_hash(payload),
+            &[],
+        );
+        append_plain_header(&mut archive, &body);
+        archive.extend_from_slice(payload);
+        archive
+    }
+
+    fn rar5_header_crypt_body(password: &str, salt: &[u8; 16]) -> ([u8; 32], Vec<u8>) {
+        let (key, _, check_value) = derive_rar5_keys(password, salt, 0);
+        let mut body = vec![HDR_CRYPT as u8];
+        push_vint(&mut body, 0); // header flags
+        push_vint(&mut body, 0); // crypt version
+        push_vint(&mut body, CHFL_CRYPT_PSWCHECK);
+        body.push(0); // kdf count
+        body.extend_from_slice(salt);
+        body.extend_from_slice(&check_value);
+        (key, body)
+    }
+
+    fn padded_aes_plaintext(data: &[u8]) -> Vec<u8> {
+        let mut padded = data.to_vec();
+        while !padded.len().is_multiple_of(16) {
+            padded.push(0);
+        }
+        padded
+    }
+
+    fn temp_extract_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "zipr_rar5_wave2_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn tables_with_symbols(symbols: &[usize]) -> Rar5Tables {
+        let mut main_lengths = vec![0u8; 306];
+        for &symbol in symbols {
+            main_lengths[symbol] = 3;
+        }
+        Rar5Tables {
+            main: HuffTable::from_lengths(&main_lengths).unwrap(),
+            dist: HuffTable::from_lengths(&[1]).unwrap(),
+            low_dist: HuffTable::from_lengths(&[1]).unwrap(),
+            len: HuffTable::from_lengths(&[1]).unwrap(),
+        }
+    }
+
+    fn wrap_lzss_block(payload: &[u8], bit_size: usize, last: bool) -> Vec<u8> {
+        assert!(!payload.is_empty() && payload.len() < 256);
+        let flags = ((bit_size as u8 - 1) & 7) | if last { 0x40 } else { 0 };
+        let checksum = 0x5Au8 ^ flags ^ (payload.len() as u8);
+        let mut block = vec![flags, checksum, payload.len() as u8];
+        block.extend_from_slice(payload);
+        block
+    }
+
+    #[test]
+    fn rar5_solid_filter_does_not_mutate_lzss_window() {
+        let symbols = [2usize, 3, 10, 255, 256, 257];
+        let mut state = Rar5SolidState::new(1 << 17);
+        state.block_tables = Some(tables_with_symbols(&symbols));
+
+        let mut first_writer = BitWriter::new();
+        first_writer.write_bits(4, 3); // filter descriptor, symbol 256
+        first_writer.write_bits(0, 2); // start offset vint: one byte
+        first_writer.write_bits(0, 8);
+        first_writer.write_bits(0, 2); // filter length vint: one byte
+        first_writer.write_bits(4, 8);
+        first_writer.write_bits(0, 3); // FILTER_DELTA
+        first_writer.write_bits(0, 5); // one channel
+        first_writer.write_bits(2, 3); // literal 10
+        first_writer.write_bits(0, 3); // literal 2
+        first_writer.write_bits(1, 3); // literal 3
+        first_writer.write_bits(3, 3); // literal 255
+        let (first_payload, first_bit_size) = first_writer.finish();
+        let first_block = wrap_lzss_block(&first_payload, first_bit_size, true);
+
+        let filters = decode_rar5_lzss_with_state(&first_block, 4, &mut state, true).unwrap();
+        assert_eq!(state.window, [10, 2, 3, 255]);
+        let mut first_file = state.window[..4].to_vec();
+        apply_rar5_filters(&mut first_file, &filters).unwrap();
+        assert_eq!(first_file, [246, 244, 241, 242]);
+        assert_eq!(state.window, [10, 2, 3, 255]);
+
+        // The previous LZSS block established a 4-byte repeat distance and length.
+        state.dist_hist[0] = 4;
+        state.last_len = 4;
+        let mut second_writer = BitWriter::new();
+        second_writer.write_bits(5, 3); // repeat previous match, symbol 257
+        let (second_payload, second_bit_size) = second_writer.finish();
+        let second_block = wrap_lzss_block(&second_payload, second_bit_size, true);
+        let second_filters =
+            decode_rar5_lzss_with_state(&second_block, 4, &mut state, true).unwrap();
+        let mut second_file = state.window[4..].to_vec();
+        apply_rar5_filters(&mut second_file, &second_filters).unwrap();
+        assert!(second_filters.is_empty());
+        assert_eq!(second_file, [10, 2, 3, 255]);
+        assert_eq!(state.window, [10, 2, 3, 255, 10, 2, 3, 255]);
+    }
+
+    #[test]
+    fn rar5_encrypted_file_hashmac_and_12byte_psw_check() {
+        let password = "wave-two-password";
+        let payload = b"RAR5 keyed file checksum payload";
+        let salt = [0x41; 16];
+        let iv = [0x52; 16];
+        let (key, hash_key, check_value) = derive_rar5_keys(password, &salt, 0);
+        let padded = padded_aes_plaintext(payload);
+        let ciphertext = encrypt_aes256_cbc_nopad(&key, &iv, &padded).unwrap();
+        let crc_mac = rar5_hash_mac_crc32(&hash_key, crc32_hash(payload));
+        let blake_mac = rar5_hash_mac_blake2sp(&hash_key, &blake2sp_hash(payload));
+
+        let crypt = crypt_extra(
+            &salt,
+            &iv,
+            0,
+            FHEXTRA_CRYPT_PSWCHECK | FHEXTRA_CRYPT_HASHMAC,
+            Some(&check_value),
+        );
+        let mut hash_data = Vec::new();
+        push_vint(&mut hash_data, 0); // BLAKE2sp hash type
+        hash_data.extend_from_slice(&blake_mac);
+        let mut extra = crypt;
+        append_extra_record(&mut extra, FHEXTRA_HASH, &hash_data);
+
+        let body = file_header_body(
+            b"hashmac.txt",
+            HFL_EXTRA | HFL_DATA,
+            ciphertext.len(),
+            payload.len(),
+            crc_mac,
+            &extra,
+        );
+        let mut archive = RAR5_MAGIC.to_vec();
+        append_plain_header(&mut archive, &body);
+        archive.extend_from_slice(&ciphertext);
+
+        let container =
+            Rar5Container::open(ArchiveSource::from_bytes("hashmac.rar", archive)).unwrap();
+        assert_eq!(
+            container.read_entry_bytes(0, Some(password), None).unwrap(),
+            payload
+        );
+        assert!(matches!(
+            container.read_entry_bytes(0, Some("wrong password"), None),
+            Err(ZiprError::InvalidPassword)
+        ));
+
+        let mut bad_check = check_value;
+        bad_check[10] ^= 0x80;
+        let crypt = crypt_extra(
+            &salt,
+            &iv,
+            0,
+            FHEXTRA_CRYPT_PSWCHECK | FHEXTRA_CRYPT_HASHMAC,
+            Some(&bad_check),
+        );
+        let mut bad_extra = crypt;
+        append_extra_record(&mut bad_extra, FHEXTRA_HASH, &hash_data);
+        let bad_body = file_header_body(
+            b"bad-check.txt",
+            HFL_EXTRA | HFL_DATA,
+            ciphertext.len(),
+            payload.len(),
+            crc_mac,
+            &bad_extra,
+        );
+        let mut bad_archive = RAR5_MAGIC.to_vec();
+        append_plain_header(&mut bad_archive, &bad_body);
+        bad_archive.extend_from_slice(&ciphertext);
+        let bad_container =
+            Rar5Container::open(ArchiveSource::from_bytes("bad-check.rar", bad_archive)).unwrap();
+        assert!(matches!(
+            bad_container.read_entry_bytes(0, Some(password), None),
+            Err(ZiprError::InvalidPassword)
+        ));
+    }
+
+    #[test]
+    fn rar5_hp_encrypted_headers_roundtrip() {
+        let password = "header-password";
+        let header_salt = [0x63; 16];
+        let (header_key, crypt_body) = rar5_header_crypt_body(password, &header_salt);
+        let payload = b"encrypted RAR5 header data";
+        let file_salt = [0x74; 16];
+        let file_iv = [0x85; 16];
+        let (file_key, _, check_value) = derive_rar5_keys(password, &file_salt, 0);
+        let ciphertext =
+            encrypt_aes256_cbc_nopad(&file_key, &file_iv, &padded_aes_plaintext(payload)).unwrap();
+        let extra = crypt_extra(
+            &file_salt,
+            &file_iv,
+            0,
+            FHEXTRA_CRYPT_PSWCHECK,
+            Some(&check_value),
+        );
+        let file_body = file_header_body(
+            b"hp.txt",
+            HFL_EXTRA | HFL_DATA,
+            ciphertext.len(),
+            payload.len(),
+            crc32_hash(payload),
+            &extra,
+        );
+        let mut end_body = vec![HDR_END as u8];
+        push_vint(&mut end_body, 0);
+
+        let mut archive = RAR5_MAGIC.to_vec();
+        append_plain_header(&mut archive, &crypt_body);
+        append_encrypted_header(&mut archive, &header_key, &[0x96; 16], &file_body);
+        archive.extend_from_slice(&ciphertext);
+        append_encrypted_header(&mut archive, &header_key, &[0xA7; 16], &end_body);
+
+        let source = || ArchiveSource::from_bytes("hp.rar", archive.clone());
+        assert!(matches!(
+            Rar5Container::open_with_password(source(), None),
+            Err(ZiprError::PasswordRequired)
+        ));
+        assert!(matches!(
+            Rar5Container::open_with_password(source(), Some("wrong")),
+            Err(ZiprError::InvalidPassword)
+        ));
+        let container = Rar5Container::open_with_password(source(), Some(password)).unwrap();
+        assert_eq!(container.entries().len(), 1);
+        assert_eq!(container.entries()[0].path, "hp.txt");
+        let meta = &container.metas[0];
+        assert_eq!(meta.packed_size, ciphertext.len());
+        assert_eq!(
+            &container.source.as_bytes()[meta.packed_offset..meta.packed_offset + meta.packed_size],
+            &ciphertext
+        );
+        let meta_crypt = meta.crypt.as_ref().unwrap();
+        assert_eq!(meta_crypt.salt, file_salt);
+        assert_eq!(meta_crypt.iv, file_iv);
+        let direct_plain = zipr_codecs::decrypt_aes256_cbc_nopad(
+            &file_key,
+            &file_iv,
+            &container.source.as_bytes()[meta.packed_offset..meta.packed_offset + meta.packed_size],
+        )
+        .unwrap();
+        assert_eq!(&direct_plain[..payload.len()], payload);
+        assert_eq!(
+            container.read_entry_bytes(0, Some(password), None).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn rar5_split_flags_distinguish_skipifunknown_from_split() {
+        let payload = b"store payload";
+        let skip_archive = rar5_store_archive(b"skip.txt", HFL_SKIPIFUNKNOWN, payload);
+        let skip_container =
+            Rar5Container::open(ArchiveSource::from_bytes("skip.rar", skip_archive)).unwrap();
+        assert!(!skip_container.metas[0].is_split);
+        assert_eq!(
+            skip_container.read_entry_bytes(0, None, None).unwrap(),
+            payload
+        );
+
+        let skip_dir = temp_extract_dir("skip");
+        let summary = skip_container
+            .extract_to(&ExtractOptions::new(&skip_dir), None)
+            .unwrap();
+        assert_eq!(summary.files_extracted, 1);
+        assert_eq!(std::fs::read(skip_dir.join("skip.txt")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&skip_dir);
+
+        for split_flag in [HFL_SPLITAFTER, HFL_SPLITBEFORE] {
+            let archive = rar5_store_archive(b"split.txt", split_flag, payload);
+            let container =
+                Rar5Container::open(ArchiveSource::from_bytes("split.rar", archive)).unwrap();
+            assert!(container.metas[0].is_split);
+            assert!(matches!(
+                container.read_entry_bytes(0, None, None),
+                Err(ZiprError::UnsupportedFormat(_))
+            ));
+            let split_dir = temp_extract_dir("split");
+            assert!(matches!(
+                container.extract_to(&ExtractOptions::new(&split_dir), None),
+                Err(ZiprError::UnsupportedFormat(_))
+            ));
+            let _ = std::fs::remove_dir_all(&split_dir);
+        }
+    }
+
+    #[test]
+    fn rar5_truncated_store_entries_are_rejected_during_read_and_extract() {
+        let payload = b"short";
+        let body = file_header_body(
+            b"truncated.txt",
+            HFL_DATA,
+            payload.len(),
+            payload.len() + 3,
+            crc32_hash(payload),
+            &[],
+        );
+        let mut archive = RAR5_MAGIC.to_vec();
+        append_plain_header(&mut archive, &body);
+        archive.extend_from_slice(payload);
+        let container =
+            Rar5Container::open(ArchiveSource::from_bytes("truncated.rar", archive)).unwrap();
+        assert!(matches!(
+            container.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        let target = temp_extract_dir("truncated");
+        assert!(matches!(
+            container.extract_to(&ExtractOptions::new(&target), None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn rar5_lzss_edge_cases_zero_block_repeat_idx0_and_sym257() {
+        let flags = 0x40; // final block, one-byte block-size field, one significant bit
+        let checksum = 0x5Au8 ^ flags;
+        let zero_block = [flags, checksum, 0];
+        let mut state = Rar5SolidState::new(1 << 17);
+        assert!(
+            decode_rar5_lzss_with_state(&zero_block, 1, &mut state, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut repeat_lengths = vec![0u8; 306];
+        repeat_lengths[257] = 1;
+        state.block_tables = Some(Rar5Tables {
+            main: HuffTable::from_lengths(&repeat_lengths).unwrap(),
+            dist: HuffTable::from_lengths(&[1]).unwrap(),
+            low_dist: HuffTable::from_lengths(&[1]).unwrap(),
+            len: HuffTable::from_lengths(&[1]).unwrap(),
+        });
+        let repeat_payload = [0u8]; // sole main-table symbol 257 has code 0
+        let repeat_block = wrap_lzss_block(&repeat_payload, 1, true);
+        assert!(
+            decode_rar5_lzss_with_state(&repeat_block, 1, &mut state, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(state.window.is_empty());
+
+        let mut writer = BitWriter::new();
+        for symbol in 0..20usize {
+            writer.write_bits(if symbol == 16 { 1 } else { 0 }, 4);
+        }
+        writer.write_bits(0, 1); // sym 16 is the only pre-code symbol and occurs at index 0
+        let (table_bits, _) = writer.finish();
+        let mut bit_reader = BitReader::new(&table_bits);
+        assert!(matches!(
+            read_rar5_tables(&mut bit_reader),
+            Err(ZiprError::CorruptHeader(_))
+        ));
     }
 }
