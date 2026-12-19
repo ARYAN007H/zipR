@@ -8,9 +8,18 @@ pub use rar5::{RAR5_MAGIC, Rar5Container};
 use zipr_core::{ArchiveContainer, ArchiveSource, Result, ZiprError};
 
 pub fn open_rar(source: ArchiveSource) -> Result<Box<dyn ArchiveContainer>> {
+    open_rar_with_password(source, None)
+}
+
+pub fn open_rar_with_password(
+    source: ArchiveSource,
+    password: Option<&str>,
+) -> Result<Box<dyn ArchiveContainer>> {
     let bytes = source.as_bytes();
     if bytes.starts_with(RAR5_MAGIC) {
-        Ok(Box::new(Rar5Container::open(source)?))
+        Ok(Box::new(Rar5Container::open_with_password(
+            source, password,
+        )?))
     } else if bytes.starts_with(RAR4_MAGIC) {
         Ok(Box::new(Rar4Container::open(source)?))
     } else {
@@ -166,8 +175,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base_tmp);
         std::fs::create_dir_all(&base_tmp).unwrap();
-        let c = Rar5Container::open(ArchiveSource::from_bytes("multi.rar", archive.clone()))
-            .unwrap();
+        let c =
+            Rar5Container::open(ArchiveSource::from_bytes("multi.rar", archive.clone())).unwrap();
         let sum = c
             .extract_to(&zipr_core::ExtractOptions::new(&base_tmp), None)
             .unwrap();
