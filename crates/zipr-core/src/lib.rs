@@ -11,8 +11,9 @@ pub use vfs::{
     ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_duplicate_target_paths,
     has_unsafe_path_chars, human_size, is_clean_rel_vfs, is_windows_reserved_segment,
     normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
-    read_to_end_capped, sanitize_extract_path, set_file_permissions_safe, unique_rename_path,
-    verify_existing_dir_not_symlink, write_archive_slice_to_file, write_safe_file,
+    read_to_end_capped, sanitize_extract_path, sanitize_extract_path_with_windows_rules,
+    set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
+    write_archive_slice_to_file, write_safe_file,
 };
 
 #[cfg(test)]
@@ -101,14 +102,41 @@ mod tests {
             "dir/\u{2066}hidden.txt",
             "esc\x1b[31mred.txt",
             "line\nbreak.txt",
+        ] {
+            assert!(sanitize_extract_path(root, bad).is_err(), "must reject {bad:?}");
+        }
+
+        // Windows-only device-name / ADS / drive-prefix rules must be enforced on every OS.
+        for bad in [
             "CON",
             "sub/NUL.txt",
             "dir/COM1 ",
             "LPT9.",
             "AUX.log",
             "C:\\Windows\\System32\\cmd.exe",
+            "report.txt:hidden_stream",
         ] {
-            assert!(sanitize_extract_path(root, bad).is_err(), "must reject {bad:?}");
+            assert!(
+                sanitize_extract_path_with_windows_rules(root, bad, true).is_err(),
+                "must reject Windows-unsafe {bad:?}"
+            );
+        }
+
+        // 4-byte non-ASCII stems must not panic while probing COM/LPT prefixes.
+        assert!(!is_windows_reserved_segment("ABÖ"));
+        // A `..` substring is not traversal; only exact `..` segments are.
+        assert!(sanitize_extract_path(root, "a..b.txt").is_ok());
+        assert!(is_clean_rel_vfs("a..b.txt"));
+
+        #[cfg(unix)]
+        {
+            // Windows reserved names and colon-bearing timestamps are legal POSIX filenames.
+            for ok in ["aux.c", "src/con.h", "nested/nul", "logs/2026-12-19T12:00:00.log"] {
+                assert!(
+                    sanitize_extract_path(root, ok).is_ok(),
+                    "unix must allow {ok:?}"
+                );
+            }
         }
 
         let tmp = tempfile::tempdir().unwrap();

@@ -42,6 +42,53 @@ enum ZiprCodecChoice {
     Store,
 }
 
+impl OutFormat {
+    fn label(self) -> &'static str {
+        match self {
+            OutFormat::Zipr => "zipr",
+            OutFormat::Zip => "zip",
+            OutFormat::SevenZ => "7z",
+            OutFormat::Tar => "tar",
+            OutFormat::TarZst => "tar.zst",
+            OutFormat::TarGz => "tar.gz",
+        }
+    }
+}
+
+fn build_pack_format(
+    format: OutFormat,
+    codec: ZiprCodecChoice,
+    password: Option<String>,
+    level: u32,
+    no_dedup: bool,
+) -> Result<PackFormat> {
+    if password.is_some() && !matches!(format, OutFormat::Zipr) {
+        anyhow::bail!(
+            "password encryption is not yet supported when packing `{}` archives (only `zipr` supports encrypted packing); refusing to write an unencrypted archive",
+            format.label()
+        );
+    }
+    let chosen_codec = match codec {
+        ZiprCodecChoice::Zstd => CodecId::Zstd,
+        ZiprCodecChoice::Lz4 => CodecId::Lz4,
+        ZiprCodecChoice::Store => CodecId::Store,
+    };
+    Ok(match format {
+        OutFormat::Zipr => PackFormat::Zipr(ZiprPackOptions {
+            codec: chosen_codec,
+            level,
+            deduplicate: !no_dedup,
+            password,
+            ..Default::default()
+        }),
+        OutFormat::Zip => PackFormat::Zip,
+        OutFormat::SevenZ => PackFormat::SevenZ,
+        OutFormat::Tar => PackFormat::Tar,
+        OutFormat::TarZst => PackFormat::TarZstd,
+        OutFormat::TarGz => PackFormat::TarGz,
+    })
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List entries inside any supported archive or disk image
@@ -222,25 +269,7 @@ fn main() -> Result<()> {
             level,
             no_dedup,
         } => {
-            let chosen_codec = match codec {
-                ZiprCodecChoice::Zstd => CodecId::Zstd,
-                ZiprCodecChoice::Lz4 => CodecId::Lz4,
-                ZiprCodecChoice::Store => CodecId::Store,
-            };
-            let fmt = match format {
-                OutFormat::Zipr => PackFormat::Zipr(ZiprPackOptions {
-                    codec: chosen_codec,
-                    level,
-                    deduplicate: !no_dedup,
-                    password,
-                    ..Default::default()
-                }),
-                OutFormat::Zip => PackFormat::Zip,
-                OutFormat::SevenZ => PackFormat::SevenZ,
-                OutFormat::Tar => PackFormat::Tar,
-                OutFormat::TarZst => PackFormat::TarZstd,
-                OutFormat::TarGz => PackFormat::TarGz,
-            };
+            let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
             let summary = pack_directory(&source, &dest, fmt)?;
             println!(
                 "Packed {} files ({} -> {}) in {} ms",
@@ -364,7 +393,58 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_terminal_text;
+    use super::{OutFormat, ZiprCodecChoice, build_pack_format, sanitize_terminal_text};
+    use zipr_formats::PackFormat;
+
+    #[test]
+    fn pack_rejects_password_for_non_zipr_formats() {
+        for format in [
+            OutFormat::Zip,
+            OutFormat::SevenZ,
+            OutFormat::Tar,
+            OutFormat::TarZst,
+            OutFormat::TarGz,
+        ] {
+            for pw in [Some("secret".to_string()), Some(String::new())] {
+                assert!(
+                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, 3, false).is_err(),
+                    "must reject password for {:?}",
+                    format.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_accepts_password_for_zipr_and_none_for_all() {
+        let zipr = build_pack_format(
+            OutFormat::Zipr,
+            ZiprCodecChoice::Zstd,
+            Some("secret".into()),
+            3,
+            false,
+        )
+        .unwrap();
+        match zipr {
+            PackFormat::Zipr(opts) => assert_eq!(opts.password.as_deref(), Some("secret")),
+            _ => panic!("expected Zipr pack format"),
+        }
+
+        for format in [
+            OutFormat::Zipr,
+            OutFormat::Zip,
+            OutFormat::SevenZ,
+            OutFormat::Tar,
+            OutFormat::TarZst,
+            OutFormat::TarGz,
+        ] {
+            assert!(
+                build_pack_format(format, ZiprCodecChoice::Lz4, None, 5, true).is_ok(),
+                "must accept no password for {:?}",
+                format.label()
+            );
+        }
+    }
 
     #[test]
     fn neutralizes_ansi_bidi_and_c0_sequences() {
