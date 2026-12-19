@@ -22,7 +22,7 @@ use zipr_core::{
     open_or_replace_safe_file, open_target_for_policy, read_to_end_capped, sanitize_extract_path,
     set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
 };
-use zipr_format::{ZiprContainer, ZiprInputFile, ZiprPackOptions, ZiprPackStats, write_zipr_archive};
+use zipr_format::{ZiprContainer, ZiprInputFile, ZiprPackOptions, ZiprPackStats};
 use zipr_rar::open_rar;
 
 pub use detect::{detect_format, is_extractable_nested_archive};
@@ -1787,6 +1787,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         path: PathBuf,
         vfs_path: String,
         is_dir: bool,
+        modified_unix: Option<i64>,
+        permissions: Option<u32>,
     }
 
     let walk_items: Vec<WalkItem> = WalkDir::new(src)
@@ -1802,32 +1804,58 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
             if rel_str.is_empty() {
                 return None;
             }
-            Some(WalkItem {
-                path: path.to_path_buf(),
-                vfs_path: rel_str,
-                is_dir: entry.file_type().is_dir(),
-            })
-        })
-        .collect();
-
-    // Read all files and metadata in parallel across Rayon cores before compression.
-    let collected: Vec<ZiprInputFile> = walk_items
-        .into_par_iter()
-        .map(|item| -> Result<ZiprInputFile> {
-            let meta = fs::metadata(&item.path)?;
+            let is_dir = entry.file_type().is_dir();
+            let meta = entry.metadata().ok();
             let modified_unix = meta
-                .modified()
-                .ok()
+                .as_ref()
+                .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
             #[cfg(unix)]
             let permissions = {
                 use std::os::unix::fs::PermissionsExt;
-                Some(meta.permissions().mode() & 0o777)
+                meta.as_ref().map(|m| m.permissions().mode() & 0o777)
             };
             #[cfg(not(unix))]
             let permissions = None;
+            Some(WalkItem {
+                path: path.to_path_buf(),
+                vfs_path: rel_str,
+                is_dir,
+                modified_unix,
+                permissions,
+            })
+        })
+        .collect();
 
+    let file_count = walk_items.iter().filter(|i| !i.is_dir).count();
+
+    // `.zipr` streams batches from disk so multi-gigabyte folders pack with bounded memory.
+    if let PackFormat::Zipr(opts) = &format {
+        let sources: Vec<zipr_format::ZiprPackSource> = walk_items
+            .iter()
+            .map(|item| zipr_format::ZiprPackSource {
+                source_path: item.path.clone(),
+                vfs_path: item.vfs_path.clone(),
+                is_dir: item.is_dir,
+                modified_unix: item.modified_unix,
+                permissions: item.permissions,
+            })
+            .collect();
+        let stats: ZiprPackStats =
+            zipr_format::write_zipr_archive_streaming(dest, &sources, opts)?;
+        return Ok(PackSummary {
+            files: stats.files,
+            raw_bytes: stats.raw_bytes,
+            packed_bytes: stats.packed_bytes,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    // Other formats still collect inputs in memory before writing.
+    let collected: Vec<ZiprInputFile> = walk_items
+        .into_par_iter()
+        .map(|item| -> Result<ZiprInputFile> {
             let data = if item.is_dir {
                 Vec::new()
             } else {
@@ -1836,8 +1864,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
             Ok(ZiprInputFile {
                 vfs_path: item.vfs_path,
                 is_dir: item.is_dir,
-                modified_unix,
-                permissions,
+                modified_unix: item.modified_unix,
+                permissions: item.permissions,
                 data,
             })
         })
@@ -1848,18 +1876,9 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         .filter(|f| !f.is_dir)
         .map(|f| f.data.len() as u64)
         .sum();
-    let file_count = collected.iter().filter(|f| !f.is_dir).count();
 
     match format {
-        PackFormat::Zipr(opts) => {
-            let stats: ZiprPackStats = write_zipr_archive(dest, &collected, &opts)?;
-            Ok(PackSummary {
-                files: stats.files,
-                raw_bytes: stats.raw_bytes,
-                packed_bytes: stats.packed_bytes,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-            })
-        }
+        PackFormat::Zipr(_) => unreachable!("PackFormat::Zipr is handled by the streaming writer above"),
         PackFormat::Zip => {
             let packed_bytes = zip_writer::write_zip_parallel(dest, &collected, 6)?;
             Ok(PackSummary {
@@ -2261,7 +2280,7 @@ mod chaos_and_security_tests {
         let zipr_bytes = {
             let tmp = tempfile::tempdir().unwrap();
             let p = tmp.path().join("sample.zipr");
-            write_zipr_archive(
+            zipr_format::write_zipr_archive(
                 &p,
                 &[ZiprInputFile {
                     vfs_path: "dir/hello.txt".into(),
