@@ -5,7 +5,7 @@ mod workbench;
 
 use std::path::PathBuf;
 
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{AppContext, Application, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use workbench::ZiprWorkbench;
 
@@ -19,9 +19,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        let _ = cx.open_window(opts, move |window, cx| {
+        cx.open_window(opts, move |window, cx| {
             let workbench = cx.new(|cx| ZiprWorkbench::new(initial_archive.clone(), window, cx));
             cx.new(|cx| Root::new(workbench, window, cx))
-        });
+        })
+        .detach_and_log_err(cx);
     });
 }
