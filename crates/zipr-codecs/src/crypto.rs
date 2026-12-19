@@ -1,6 +1,6 @@
 use aes::Aes256;
 use argon2::{Algorithm, Argon2, Params, Version};
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit},
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use zipr_core::{Result, ZiprError};
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
+type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 
 pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
@@ -200,6 +201,54 @@ pub fn decrypt_aes256_cbc_nopad(
     Ok(buf)
 }
 
+pub fn encrypt_aes256_cbc_nopad(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    if !plaintext.len().is_multiple_of(16) {
+        return Err(ZiprError::Codec {
+            codec: "AES-256-CBC".into(),
+            message: "plaintext length is not a 16-byte block multiple".into(),
+        });
+    }
+    let mut buf = plaintext.to_vec();
+    let enc = Aes256CbcEnc::new_from_slices(key, iv).map_err(|e| ZiprError::Codec {
+        codec: "AES-256-CBC".into(),
+        message: e.to_string(),
+    })?;
+    let pt_len = buf.len();
+    enc.encrypt_padded_mut::<NoPadding>(&mut buf, pt_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "AES-256-CBC".into(),
+            message: "AES-256-CBC encryption failed".into(),
+        })?;
+    Ok(buf)
+}
+
+/// Convert a raw RAR5 BLAKE2sp digest into its keyed MAC using `HashKey`
+/// (`FHEXTRA_CRYPT_HASHMAC`, `unrar/crypt5.cpp`: `HMAC-SHA256(HashKey, digest)`).
+pub fn rar5_hash_mac_blake2sp(hash_key: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(hash_key).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(digest);
+    mac.finalize().into_bytes().into()
+}
+
+/// Convert a raw RAR5 CRC32 into its keyed 32-bit MAC using `HashKey`
+/// (`FHEXTRA_CRYPT_HASHMAC`, `unrar/crypt5.cpp`: fold `HMAC-SHA256(HashKey, crc32_le)` via 4-byte XOR).
+pub fn rar5_hash_mac_crc32(hash_key: &[u8; 32], crc32: u32) -> u32 {
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(hash_key).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(&crc32.to_le_bytes());
+    let digest: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut folded = [0u8; 4];
+    for (i, &b) in digest.iter().enumerate() {
+        folded[i & 3] ^= b;
+    }
+    u32::from_le_bytes(folded)
+}
+
 /// Pure-Rust clean-room BLAKE2s (RFC 7693) + 8-way BLAKE2sp used by RAR5 integrity checksums.
 pub fn blake2sp_hash(data: &[u8]) -> [u8; 32] {
     let mut leaf_states: [Blake2sState; 8] = std::array::from_fn(|node_offset| {
@@ -263,9 +312,8 @@ impl Blake2sState {
         // Parameter block words P[0..8] for BLAKE2s (little endian)
         let p0 = (outlen as u32) | ((fanout as u32) << 16) | ((depth as u32) << 24);
         let p2 = (node_offset & 0xFFFF_FFFF) as u32;
-        let p3 = ((node_offset >> 32) & 0xFFFF) as u32
-            | ((node_depth as u32) << 16)
-            | (32u32 << 24);
+        let p3 =
+            ((node_offset >> 32) & 0xFFFF) as u32 | ((node_depth as u32) << 16) | (32u32 << 24);
         h[0] ^= p0;
         h[2] ^= p2;
         h[3] ^= p3;
