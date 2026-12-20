@@ -18,8 +18,22 @@ use zipr_formats::{PackFormat, PackOptions, ZiprRegistry, detect_format, pack_di
     about = "zipR — Ultra-fast parallel Rust archive manager (full 7-Zip parity + clean-room RAR4/RAR5 + .zipr)"
 )]
 struct Cli {
+    #[arg(long, global = true, help = "Limit worker threads (useful for low-RAM or low-end devices)")]
+    threads: Option<usize>,
     #[command(subcommand)]
     command: Commands,
+}
+
+fn resolve_password(password: Option<String>, password_stdin: bool) -> Result<Option<String>> {
+    if !password_stdin {
+        return Ok(password);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    Ok(Some(line))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -76,6 +90,20 @@ fn build_pack_format(
             format.label()
         );
     }
+    if !matches!(format, OutFormat::Zipr) {
+        if level != 3 {
+            eprintln!(
+                "warning: --level {level} is only configurable for --format zipr; using default level for `{}`",
+                format.label()
+            );
+        }
+        if !matches!(codec, ZiprCodecChoice::Zstd) {
+            eprintln!(
+                "warning: --codec is only configurable for --format zipr; ignoring for `{}`",
+                format.label()
+            );
+        }
+    }
     let chosen_codec = match codec {
         ZiprCodecChoice::Zstd => CodecId::Zstd,
         ZiprCodecChoice::Lz4 => CodecId::Lz4,
@@ -102,8 +130,10 @@ enum Commands {
     /// List entries inside any supported archive or disk image
     List {
         archive: PathBuf,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
         #[arg(long)]
         json: bool,
         #[arg(long, help = "Identify format and capability tier without opening entries")]
@@ -114,8 +144,10 @@ enum Commands {
         archive: PathBuf,
         #[arg(short = 'o', long = "out", default_value = ".")]
         dest: PathBuf,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
         #[arg(short, long, help = "Recursively unpack nested archives in-memory")]
         recursive: bool,
         #[arg(long, default_value_t = 8)]
@@ -143,6 +175,8 @@ enum Commands {
         overwrite: bool,
         #[arg(short = 'n', long = "skip-existing", help = "Skip existing files without overwriting")]
         skip_existing: bool,
+        #[arg(value_name = "ENTRY", help = "Optional entry paths or directory prefixes to extract")]
+        entries: Vec<String>,
     },
     /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, or .tar.gz
     Pack {
@@ -152,8 +186,10 @@ enum Commands {
         format: OutFormat,
         #[arg(long, value_enum, default_value = "zstd")]
         codec: ZiprCodecChoice,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
         #[arg(short, long, default_value_t = 3)]
         level: u32,
         #[arg(long)]
@@ -165,16 +201,20 @@ enum Commands {
     Preview {
         archive: PathBuf,
         entry: String,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
         #[arg(long, default_value_t = 65536)]
         max_bytes: usize,
     },
     /// Verify archive integrity checksums across all entries in parallel
     Verify {
         archive: PathBuf,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
     },
     /// Run live multi-codec compression/decompression throughput benchmark
     Bench {
@@ -212,15 +252,23 @@ fn sanitize_terminal_text(s: &str, preserve_newlines: bool) -> String {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(threads) = cli.threads {
+        let count = threads.max(1);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .build_global();
+    }
     let registry = ZiprRegistry::default();
 
     match cli.command {
         Commands::List {
             archive,
             password,
+            password_stdin,
             json,
             identify,
         } => {
+            let password = resolve_password(password, password_stdin)?;
             if identify {
                 let source = ArchiveSource::open_file(&archive)?;
                 let fmt = detect_format(source.as_bytes(), Some(source.name()))?;
@@ -288,6 +336,7 @@ fn main() -> Result<()> {
             archive,
             dest,
             password,
+            password_stdin,
             recursive,
             max_depth,
             no_verify,
@@ -297,10 +346,11 @@ fn main() -> Result<()> {
             conflict,
             overwrite,
             skip_existing,
+            entries,
         } => {
             use std::io::IsTerminal;
             let mut opts = ExtractOptions::new(&dest);
-            opts.password = password;
+            opts.password = resolve_password(password, password_stdin)?;
             let chosen = if overwrite {
                 ConflictChoice::Overwrite
             } else if skip_existing {
@@ -332,6 +382,29 @@ fn main() -> Result<()> {
                 registry.extract_recursive(src, &opts, max_depth, None)?
             } else {
                 let container = registry.open_path(&archive, opts.password.as_deref())?;
+                if !entries.is_empty() {
+                    let needles: Vec<String> = entries
+                        .iter()
+                        .map(|p| zipr_core::normalize_vfs_path(p))
+                        .collect();
+                    let matched: Vec<u64> = container
+                        .entries()
+                        .iter()
+                        .filter(|e| {
+                            needles.iter().any(|n| {
+                                e.path == *n
+                                    || e.path
+                                        .strip_prefix(n.as_str())
+                                        .is_some_and(|rest| rest.starts_with('/'))
+                            })
+                        })
+                        .map(|e| e.id)
+                        .collect();
+                    if matched.is_empty() {
+                        anyhow::bail!("no archive entries matched filter: {}", entries.join(", "));
+                    }
+                    opts.selected_ids = Some(matched);
+                }
                 if chosen == ConflictChoice::Ask
                     && std::io::stdin().is_terminal()
                     && std::io::stderr().is_terminal()
@@ -377,10 +450,12 @@ fn main() -> Result<()> {
             format,
             codec,
             password,
+            password_stdin,
             level,
             no_dedup,
             ignore_errors,
         } => {
+            let password = resolve_password(password, password_stdin)?;
             let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
             let summary = pack_directory_with_options(
                 &source,
@@ -406,8 +481,10 @@ fn main() -> Result<()> {
             archive,
             entry,
             password,
+            password_stdin,
             max_bytes,
         } => {
+            let password = resolve_password(password, password_stdin)?;
             let container = registry.open_path(&archive, password.as_deref())?;
             let found = container
                 .entries()
@@ -460,18 +537,54 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Verify { archive, password } => {
+        Commands::Verify {
+            archive,
+            password,
+            password_stdin,
+        } => {
             let t0 = Instant::now();
+            let password = resolve_password(password, password_stdin)?;
             let container = registry.open_path(&archive, password.as_deref())?;
-            let tmp = tempfile::tempdir()?;
-            let mut opts = ExtractOptions::new(tmp.path());
-            opts.password = password;
-            opts.verify_checksums = true;
-            let summary = container.extract_to(&opts, None)?;
+            let mut verified_files = 0u64;
+            let mut verified_bytes = 0u64;
+            // Zero-disk verification: checks CRC32 / BLAKE3 in memory without writing to /tmp.
+            for entry in container.entries() {
+                if entry.is_dir || entry.is_symlink {
+                    continue;
+                }
+                let verify_slice = |data: &[u8]| -> Result<()> {
+                    if let Some(expected_crc) = entry.crc32 {
+                        let actual_crc = crc32fast::hash(data);
+                        if actual_crc != expected_crc {
+                            anyhow::bail!(
+                                "CRC32 mismatch for '{}': expected {expected_crc:08x}, got {actual_crc:08x}",
+                                entry.path
+                            );
+                        }
+                    }
+                    if let Some(expected_b3) = entry.blake3 {
+                        let actual_b3 = *blake3::hash(data).as_bytes();
+                        if actual_b3 != expected_b3 {
+                            anyhow::bail!("BLAKE3 mismatch for '{}'", entry.path);
+                        }
+                    }
+                    Ok(())
+                };
+                let len = if let Some(slice) = container.try_borrow_store_slice(entry.id) {
+                    verify_slice(slice)?;
+                    slice.len() as u64
+                } else {
+                    let data = container.read_entry_bytes(entry.id, password.as_deref(), None)?;
+                    verify_slice(&data)?;
+                    data.len() as u64
+                };
+                verified_files += 1;
+                verified_bytes = verified_bytes.saturating_add(len);
+            }
             println!(
-                "Verified {} files ({}) with 0 checksum errors in {} ms",
-                summary.files_extracted,
-                human_size(summary.bytes_written),
+                "Verified {} files ({}) with 0 checksum errors (in-memory, 0 bytes written to disk) in {} ms",
+                verified_files,
+                human_size(verified_bytes),
                 t0.elapsed().as_millis()
             );
         }

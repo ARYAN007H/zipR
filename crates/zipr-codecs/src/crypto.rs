@@ -139,7 +139,7 @@ pub fn derive_key_argon2id_params(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>> {
-    if !(1024..=1024 * 1024).contains(&m_cost_kib)
+    if !(1024..=256 * 1024).contains(&m_cost_kib)
         || !(1..=32).contains(&t_cost)
         || !(1..=16).contains(&p_cost)
     {

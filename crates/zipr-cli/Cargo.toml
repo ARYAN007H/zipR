@@ -17,3 +17,6 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+rayon = { workspace = true }
+crc32fast = { workspace = true }
+blake3 = { workspace = true }

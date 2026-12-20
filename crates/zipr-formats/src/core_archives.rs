@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -216,6 +216,15 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
 /// High-throughput ZIP container:
 /// Parses central directory ONCE on `open()` without seeking Local File Headers,
 /// enabling lock-free O(1) parallel slice decompression across Rayon threads via SIMD `zlib-rs`.
+struct SourceBytes(ArchiveSource);
+
+impl AsRef<[u8]> for SourceBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 pub struct ZipContainer {
     source: ArchiveSource,
     entries: Vec<VfsEntry>,
@@ -453,7 +462,9 @@ impl ArchiveContainer for ZipContainer {
         }
 
         let extract_one =
-            |(dec, scratch): &mut (Decompress, Vec<u8>),
+            |dec: &mut Decompress,
+             scratch: &mut Vec<u8>,
+             zip_cache: &mut Option<ZipArchive<Cursor<SourceBytes>>>,
              (entry, target_ref): &(&VfsEntry, PathBuf)|
              -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
@@ -645,10 +656,16 @@ impl ArchiveContainer for ZipContainer {
                             FastZipMethod::Fallback => unreachable!(),
                         }
                     } else {
-                        // Encrypted or exotic-method entries: stream via the `zip` crate.
-                        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
-                            ZiprError::CorruptHeader(format!("ZIP open error: {e}"))
-                        })?;
+                        // Encrypted or exotic-method entries: reuse per-worker ZipArchive handle (O(N)).
+                        let archive = match zip_cache {
+                            Some(a) => a,
+                            None => {
+                                let opened = ZipArchive::new(Cursor::new(SourceBytes(self.source.clone()))).map_err(|e| {
+                                    ZiprError::CorruptHeader(format!("ZIP open error: {e}"))
+                                })?;
+                                zip_cache.insert(opened)
+                            }
+                        };
                         let packed_size = meta.compressed_size as u64;
                         let written_opt = if meta.encrypted {
                             let pw = options
@@ -716,14 +733,16 @@ impl ArchiveContainer for ZipContainer {
             };
 
         if has_dups {
-            let mut state = (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024));
+            let mut dec = Decompress::new(false);
+            let mut scratch = Vec::<u8>::with_capacity(128 * 1024);
+            let mut zip_cache = None;
             for item in &file_targets {
-                extract_one(&mut state, item)?;
+                extract_one(&mut dec, &mut scratch, &mut zip_cache, item)?;
             }
         } else {
             file_targets.par_iter().try_for_each_init(
-                || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024)),
-                |state, item| extract_one(state, item),
+                || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024), None),
+                |(dec, scratch, zip_cache), item| extract_one(dec, scratch, zip_cache, item),
             )?;
         }
 
@@ -822,7 +841,7 @@ fn open_stream_reader<'a>(format: FormatId, raw: &'a [u8]) -> Result<Box<dyn Rea
         FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(Cursor::new(raw)))),
         FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(Cursor::new(raw), true))),
         FormatId::Lzma => Ok(Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(Cursor::new(raw), 256 * 1024 * 1024, None)
+            lzma_rust2::LzmaReader::new_mem_limit(Cursor::new(raw), 128 * 1024 * 1024, None)
                 .map_err(|e| ZiprError::Codec {
                     codec: "LZMA".into(),
                     message: e.to_string(),
@@ -964,22 +983,54 @@ impl ArchiveContainer for SevenZContainer {
                 }
                 return Ok(v);
             }
-            let decoded_block = self.decode_block_entries(block_idx, password)?;
-            let mut found = None;
-            for (name, data) in decoded_block {
-                if name == *target_name {
-                    found = Some(data.clone());
+            if let Some(limit) = max_bytes {
+                // Bounded preview/sniff: stream only the target entry up to `limit` bytes
+                // without buffering every sibling file in the solid block into RAM.
+                let bytes = self.source.as_bytes();
+                let pw = password
+                    .map(SevenZPassword::from)
+                    .unwrap_or_else(SevenZPassword::empty);
+                let mut cursor = Cursor::new(bytes);
+                let dec = BlockDecoder::new(1, block_idx, &self.archive, &pw, &mut cursor);
+                let mut found = None;
+                dec.for_each_entries(&mut |ae, reader| {
+                    if ae.is_directory {
+                        return Ok(true);
+                    }
+                    if ae.name == *target_name {
+                        let data = read_to_end_capped(reader, Some(limit))?;
+                        found = Some(data);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+                .map_err(|e| ZiprError::Codec {
+                    codec: "7z".into(),
+                    message: e.to_string(),
+                })?;
+                if let Some(v) = found {
+                    return Ok(v);
                 }
-                if let Some(match_id) = self.entry_names.iter().position(|n| n == &name) {
-                    self.solid_cache
-                        .insert(self.archive_key, match_id as u32, Arc::new(data));
+            } else {
+                let decoded_block = self.decode_block_entries(block_idx, password)?;
+                let mut name_to_id: HashMap<&str, usize> =
+                    HashMap::with_capacity(self.entry_names.len());
+                for (i, n) in self.entry_names.iter().enumerate() {
+                    name_to_id.entry(n.as_str()).or_insert(i);
                 }
-            }
-            if let Some(mut v) = found {
-                if let Some(limit) = max_bytes {
-                    v.truncate(limit);
+                let mut found = None;
+                for (name, data) in decoded_block {
+                    if name == *target_name && found.is_none() {
+                        found = Some(data.clone());
+                    }
+                    if let Some(&match_id) = name_to_id.get(name.as_str()) {
+                        self.solid_cache
+                            .insert(self.archive_key, match_id as u32, Arc::new(data));
+                    }
                 }
-                return Ok(v);
+                if let Some(v) = found {
+                    return Ok(v);
+                }
             }
         }
 
@@ -1081,10 +1132,14 @@ impl ArchiveContainer for SevenZContainer {
             1
         };
 
+        let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
+        let was_cancelled = AtomicBool::new(false);
+
         block_jobs
             .into_par_iter()
             .try_for_each(|(block_idx, mut target_by_name)| -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
+                    was_cancelled.store(true, Ordering::Relaxed);
                     return Err(ZiprError::Cancelled);
                 }
                 let mut cursor = Cursor::new(bytes);
@@ -1092,6 +1147,7 @@ impl ArchiveContainer for SevenZContainer {
 
                 dec.for_each_entries(&mut |ae, reader| {
                     if options.cancel_flag.load(Ordering::Relaxed) {
+                        was_cancelled.store(true, Ordering::Relaxed);
                         return Ok(false);
                     }
                     if ae.is_directory {
@@ -1108,14 +1164,25 @@ impl ArchiveContainer for SevenZContainer {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(true);
                     }
-                    bomb_guard
-                        .record_file()
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    if let Err(e) = bomb_guard.record_file() {
+                        let msg = e.to_string();
+                        if let Ok(mut slot) = first_err.lock() {
+                            slot.get_or_insert(e);
+                        }
+                        return Err(std::io::Error::other(msg).into());
+                    }
 
-                    let Some((file, opened_path)) =
-                        open_target_for_policy_with_path(&target_ref, options.conflict)
-                            .map_err(|e| std::io::Error::other(e.to_string()))?
-                    else {
+                    let opened = match open_target_for_policy_with_path(&target_ref, options.conflict) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(e);
+                            }
+                            return Err(std::io::Error::other(msg).into());
+                        }
+                    };
+                    let Some((file, opened_path)) = opened else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(true);
                     };
@@ -1166,7 +1233,11 @@ impl ArchiveContainer for SevenZContainer {
                             {
                                 let _ = fs::remove_file(&opened_path);
                             }
-                            return Err(std::io::Error::other(e.to_string()).into());
+                            let msg = e.to_string();
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(e);
+                            }
+                            return Err(std::io::Error::other(msg).into());
                         }
                     };
 
@@ -1187,12 +1258,29 @@ impl ArchiveContainer for SevenZContainer {
                     }
                     Ok(true)
                 })
-                .map_err(|e| ZiprError::Codec {
-                    codec: "7z".into(),
-                    message: e.to_string(),
+                .map_err(|e| {
+                    if let Ok(mut slot) = first_err.lock()
+                        && let Some(typed) = slot.take()
+                    {
+                        typed
+                    } else if was_cancelled.load(Ordering::Relaxed) {
+                        ZiprError::Cancelled
+                    } else {
+                        ZiprError::Codec {
+                            codec: "7z".into(),
+                            message: e.to_string(),
+                        }
+                    }
                 })?;
+                if was_cancelled.load(Ordering::Relaxed) {
+                    return Err(ZiprError::Cancelled);
+                }
                 Ok(())
             })?;
+
+        if was_cancelled.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
 
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
@@ -1797,6 +1885,17 @@ impl ArchiveContainer for SingleStreamContainer {
     ) -> Result<Vec<u8>> {
         if entry_id != 0 {
             return Err(ZiprError::EntryNotFound(entry_id.to_string()));
+        }
+        if let Some(limit) = max_bytes
+            && !matches!(self.format, FormatId::CompressZ | FormatId::Base64)
+        {
+            if let Ok(guard) = self.decoded.lock()
+                && let Some(cached) = guard.as_ref()
+            {
+                return Ok(cached[..limit.min(cached.len())].to_vec());
+            }
+            let reader = open_stream_reader(self.format, self.source.as_bytes())?;
+            return Ok(read_to_end_capped(reader, Some(limit))?);
         }
         let decoded = self.decode_all()?;
         let take = max_bytes.unwrap_or(decoded.len()).min(decoded.len());
