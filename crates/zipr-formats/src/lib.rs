@@ -37,6 +37,36 @@ impl ZiprRegistry {
         self.open_source(source, password)
     }
 
+    /// Opens an archive without auto-unwrapping compound compressed tar streams (`.tar.gz`, `.tar.xz`, etc.).
+    pub fn open_path_raw(&self, path: &Path, password: Option<&str>) -> Result<Arc<dyn ArchiveContainer>> {
+        let source = ArchiveSource::open_file(path)?;
+        self.open_source_raw(source, password)
+    }
+
+    /// Opens an archive source without auto-unwrapping compound compressed tar streams.
+    pub fn open_source_raw(
+        &self,
+        source: ArchiveSource,
+        password: Option<&str>,
+    ) -> Result<Arc<dyn ArchiveContainer>> {
+        let format = detect_format(source.as_bytes(), Some(source.name()))?;
+        if matches!(
+            format,
+            FormatId::Xz
+                | FormatId::Lzma
+                | FormatId::Gzip
+                | FormatId::Bzip2
+                | FormatId::Zstd
+                | FormatId::Brotli
+                | FormatId::Lz4
+        ) {
+            return Ok(Arc::new(core_archives::SingleStreamContainer::open(
+                format, source,
+            )?));
+        }
+        self.open_source(source, password)
+    }
+
     pub fn open_source(
         &self,
         source: ArchiveSource,
@@ -65,8 +95,18 @@ impl ZiprRegistry {
             | FormatId::Bzip2
             | FormatId::Zstd
             | FormatId::Brotli
-            | FormatId::Lz4
-            | FormatId::CompressZ
+            | FormatId::Lz4 => {
+                if let Some(tar_container) =
+                    core_archives::CompoundTarContainer::try_open(format, source.clone())?
+                {
+                    Ok(Arc::new(tar_container))
+                } else {
+                    Ok(Arc::new(core_archives::SingleStreamContainer::open(
+                        format, source,
+                    )?))
+                }
+            }
+            FormatId::CompressZ
             | FormatId::Base64
             | FormatId::Split => Ok(Arc::new(core_archives::SingleStreamContainer::open(
                 format, source,
@@ -184,7 +224,7 @@ impl ZiprRegistry {
             return Ok(sum);
         }
 
-        let root = self.open_source(source, options.password.as_deref())?;
+        let root = self.open_source_raw(source, options.password.as_deref())?;
         let files_extracted = AtomicU64::new(0);
         let dirs_created = AtomicU64::new(0);
         let bytes_written = AtomicU64::new(0);
@@ -1256,7 +1296,7 @@ impl ZiprRegistry {
                         .map(Arc::clone)
                         .unwrap_or_else(|| Arc::new(data.to_vec()));
                     let nested_src = ArchiveSource::from_arc(entry.name.clone(), nested_arc);
-                    if let Ok(nested) = self.open_source(nested_src, options.password.as_deref()) {
+                    if let Ok(nested) = self.open_source_raw(nested_src, options.password.as_deref()) {
                         let nested_dir_name = strip_nested_ext(&entry.name);
                         let nested_dest = target
                             .parent()
@@ -3204,7 +3244,7 @@ mod chaos_and_security_tests {
             );
             let out_dir = tmp.path().join(format!("out_{}", ext.replace('.', "_")));
             if ext == "tar.gz" || ext == "tar.zst" {
-                let container = reg.open_path(&archive, None).unwrap();
+                let container = reg.open_path_raw(&archive, None).unwrap();
                 let stream_out = tmp
                     .path()
                     .join(format!("stream_{}", ext.replace('.', "_")));
@@ -3491,5 +3531,32 @@ mod chaos_and_security_tests {
         let head = c.read_entry_bytes(0, None, Some(64)).unwrap();
         assert_eq!(head.len(), 64);
         assert!(head.iter().all(|&b| b == b'A'));
+    }
+
+    #[test]
+    fn compound_tar_gz_and_tar_zst_auto_unwrap_on_plain_extract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("pkg");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("hello.txt"), b"hello compound tar").unwrap();
+        fs::write(src.join("sub/data.bin"), b"0123456789").unwrap();
+
+        for (ext, fmt) in [("tar.gz", PackFormat::TarGz), ("tar.zst", PackFormat::TarZstd)] {
+            let arc = tmp.path().join(format!("bundle.{ext}"));
+            pack_directory(&src, &arc, fmt).unwrap();
+            let c = ZiprRegistry::default().open_path(&arc, None).unwrap();
+            assert!(c.entries().iter().any(|e| e.path == "hello.txt"), "expected hello.txt in {ext}");
+            let out = tmp.path().join(format!("out_{ext}"));
+            let opts = ExtractOptions::new(&out);
+            let sum = c.extract_to(&opts, None).unwrap();
+            assert_eq!(sum.files_extracted, 2);
+            assert_eq!(fs::read(out.join("hello.txt")).unwrap(), b"hello compound tar");
+            assert_eq!(fs::read(out.join("sub/data.bin")).unwrap(), b"0123456789");
+
+            // Raw mode must leave a single .tar stream entry.
+            let raw = ZiprRegistry::default().open_path_raw(&arc, None).unwrap();
+            assert_eq!(raw.entries().len(), 1);
+            assert!(raw.entries()[0].name.ends_with(".tar"));
+        }
     }
 }
