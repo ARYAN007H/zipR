@@ -40,6 +40,15 @@ impl ZiprRegistry {
     /// Opens an archive without auto-unwrapping compound compressed tar streams (`.tar.gz`, `.tar.xz`, etc.).
     pub fn open_path_raw(&self, path: &Path, password: Option<&str>) -> Result<Arc<dyn ArchiveContainer>> {
         let source = ArchiveSource::open_file(path)?;
+        self.open_source_raw(source, password)
+    }
+
+    /// Opens an archive source without auto-unwrapping compound compressed tar streams.
+    pub fn open_source_raw(
+        &self,
+        source: ArchiveSource,
+        password: Option<&str>,
+    ) -> Result<Arc<dyn ArchiveContainer>> {
         let format = detect_format(source.as_bytes(), Some(source.name()))?;
         if matches!(
             format,
@@ -215,7 +224,7 @@ impl ZiprRegistry {
             return Ok(sum);
         }
 
-        let root = self.open_source(source, options.password.as_deref())?;
+        let root = self.open_source_raw(source, options.password.as_deref())?;
         let files_extracted = AtomicU64::new(0);
         let dirs_created = AtomicU64::new(0);
         let bytes_written = AtomicU64::new(0);
@@ -1287,7 +1296,7 @@ impl ZiprRegistry {
                         .map(Arc::clone)
                         .unwrap_or_else(|| Arc::new(data.to_vec()));
                     let nested_src = ArchiveSource::from_arc(entry.name.clone(), nested_arc);
-                    if let Ok(nested) = self.open_source(nested_src, options.password.as_deref()) {
+                    if let Ok(nested) = self.open_source_raw(nested_src, options.password.as_deref()) {
                         let nested_dir_name = strip_nested_ext(&entry.name);
                         let nested_dest = target
                             .parent()
@@ -3235,7 +3244,7 @@ mod chaos_and_security_tests {
             );
             let out_dir = tmp.path().join(format!("out_{}", ext.replace('.', "_")));
             if ext == "tar.gz" || ext == "tar.zst" {
-                let container = reg.open_path(&archive, None).unwrap();
+                let container = reg.open_path_raw(&archive, None).unwrap();
                 let stream_out = tmp
                     .path()
                     .join(format!("stream_{}", ext.replace('.', "_")));
