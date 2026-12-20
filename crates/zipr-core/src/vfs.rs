@@ -362,9 +362,9 @@ impl ExtractOptions {
         Self {
             dest_dir: dest_dir.into(),
             password: None,
-            conflict: ConflictPolicy::Overwrite,
+            conflict: ConflictPolicy::Skip,
             verify_checksums: true,
-            preserve_permissions: false,
+            preserve_permissions: cfg!(unix),
             selected_ids: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             bomb_limits: BombLimits::default(),
@@ -518,6 +518,7 @@ pub trait ArchiveContainer: Send + Sync {
                     set_file_permissions_safe(&target_file, mode);
                 }
             }
+            set_file_mtime_safe(&target_file, entry.modified_unix);
 
             let done_b = processed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed)
                 + data.len() as u64;
@@ -663,6 +664,22 @@ pub fn set_file_permissions_safe(file: &File, mode: u32) {
 #[cfg(not(unix))]
 #[inline]
 pub fn set_file_permissions_safe(_file: &File, _mode: u32) {}
+
+/// Restores a file modification timestamp directly via the open file descriptor
+/// so symlink swaps cannot retarget metadata updates.
+#[inline]
+pub fn set_file_mtime_safe(file: &File, modified_unix: Option<i64>) {
+    let Some(secs) = modified_unix else {
+        return;
+    };
+    if secs < 0 {
+        return;
+    }
+    let ts = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64));
+    if let Some(t) = ts {
+        let _ = file.set_modified(t);
+    }
+}
 
 /// Returns true if two or more extracted entries resolve to the same destination path.
 /// Callers serialize extraction in that case to prevent concurrent truncation/interleaving.

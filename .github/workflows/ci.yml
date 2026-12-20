@@ -43,6 +43,9 @@ jobs:
       - name: Run unit & integration tests (core, codecs, zipr, rar, formats, cli)
         run: cargo test -p zipr-core -p zipr-codecs -p zipr-format -p zipr-rar -p zipr-formats -p zipr-cli
 
+      - name: Validate Pages schema & logic tests
+        run: node --test tests/site.test.mjs
+
       - name: Build release CLI binary
         run: cargo build --release -p zipr-cli
 

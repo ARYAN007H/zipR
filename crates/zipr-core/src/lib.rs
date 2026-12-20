@@ -12,7 +12,8 @@ pub use vfs::{
     has_duplicate_target_paths, has_unsafe_path_chars, human_size, is_clean_rel_vfs,
     is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
     open_target_for_policy, prepare_extract_targets, read_to_end_capped, sanitize_extract_path,
-    sanitize_extract_path_with_windows_rules, set_file_permissions_safe, stream_copy_guarded,
+    sanitize_extract_path_with_windows_rules, set_file_mtime_safe, set_file_permissions_safe,
+    stream_copy_guarded,
     unique_rename_path, verify_existing_dir_not_symlink, write_archive_slice_to_file,
     write_safe_file,
 };

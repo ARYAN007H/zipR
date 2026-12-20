@@ -14,7 +14,7 @@ use zipr_core::set_file_permissions_safe;
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
     ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
-    open_target_for_policy, prepare_extract_targets,
+    open_target_for_policy, prepare_extract_targets, set_file_mtime_safe,
 };
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
@@ -266,7 +266,7 @@ impl Rar5Container {
                         None
                     };
                     let comp_info = read_vint(header_bytes, &mut hdr_cursor)?;
-                    let _host_os = read_vint(header_bytes, &mut hdr_cursor)?;
+                    let host_os = read_vint(header_bytes, &mut hdr_cursor)?;
                     let name_len = usize::try_from(read_vint(header_bytes, &mut hdr_cursor)?)
                         .map_err(|_| {
                             ZiprError::CorruptHeader("RAR5 filename length overflow".into())
@@ -386,7 +386,8 @@ impl Rar5Container {
                         CodecId::Rar5
                     };
                     entry.modified_unix = htime;
-                    entry.permissions = Some(attrs as u32);
+                    // RAR5 host_os: 0 = Windows (DOS attrs, e.g. 0x20 = 0o040), 1 = Unix (POSIX mode).
+                    entry.permissions = if host_os == 1 { Some(attrs as u32) } else { None };
                     entry.crc32 = data_crc;
                     entry.encrypted = file_crypt.is_some();
                     entry.solid_group = if is_solid { Some(solid_group) } else { None };
@@ -753,6 +754,7 @@ impl ArchiveContainer for Rar5Container {
             {
                 set_file_permissions_safe(&f, mode);
             }
+            set_file_mtime_safe(&f, entry.modified_unix);
             let len = data.len() as u64;
             let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;

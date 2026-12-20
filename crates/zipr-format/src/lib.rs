@@ -21,6 +21,7 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
     open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
+    set_file_mtime_safe,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -1480,6 +1481,7 @@ impl ArchiveContainer for ZiprContainer {
                     set_file_permissions_safe(&f, mode);
                 }
             }
+            set_file_mtime_safe(&f, entry.modified_unix);
 
             let done_b = processed_bytes.fetch_add(written_total, Ordering::Relaxed) + written_total;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;

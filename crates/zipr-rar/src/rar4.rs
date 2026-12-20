@@ -86,6 +86,7 @@ impl Rar4Container {
                     u32::from_le_bytes(bytes[pos + 7..pos + 11].try_into().expect("4")) as u64;
                 let unp_lo =
                     u32::from_le_bytes(bytes[pos + 11..pos + 15].try_into().expect("4")) as u64;
+                let host_os = bytes[pos + 15];
                 let file_crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().expect("4"));
                 let _dos_time = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().expect("4"));
                 let method = bytes[pos + 25];
@@ -139,7 +140,8 @@ impl Rar4Container {
                     0x31..=0x35 => CodecId::Rar4Lz,
                     _ => CodecId::Unknown,
                 };
-                entry.permissions = Some(attr);
+                // RAR4 host_os: 3 = Unix (POSIX mode); 0=MS-DOS, 1=OS/2, 2=Windows store DOS attrs.
+                entry.permissions = if host_os == 3 { Some(attr) } else { None };
                 entry.crc32 = Some(file_crc);
                 entry.encrypted = encrypted;
                 entry.solid_group = if is_solid { Some(solid_group) } else { None };
