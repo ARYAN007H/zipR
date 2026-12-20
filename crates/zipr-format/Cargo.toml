@@ -13,3 +13,4 @@ rayon = { workspace = true }
 blake3 = { workspace = true }
 lru = { workspace = true }
 flume = { workspace = true }
+zeroize = { workspace = true }

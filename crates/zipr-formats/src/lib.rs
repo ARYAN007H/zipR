@@ -49,7 +49,7 @@ impl ZiprRegistry {
             )));
         }
         match format {
-            FormatId::Zipr => Ok(Arc::new(ZiprContainer::open(source)?)),
+            FormatId::Zipr => Ok(Arc::new(ZiprContainer::open_with_password(source, password)?)),
             FormatId::Zip => Ok(Arc::new(core_archives::ZipContainer::open(source)?)),
             FormatId::SevenZ => Ok(Arc::new(core_archives::SevenZContainer::open(
                 source, password,

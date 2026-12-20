@@ -1,15 +1,25 @@
 use std::path::Path;
 
 use zipr_core::{FormatId, FormatSupport, Result, ZiprError};
-use zipr_format::{ZIPR_FOOTER_MAGIC, ZIPR_HEADER_MAGIC};
+use zipr_format::{
+    ZIPR_FOOTER_MAGIC, ZIPR_FOOTER_MAGIC_V2, ZIPR_HEADER_MAGIC, ZIPR_HEADER_MAGIC_V2,
+};
 use zipr_rar::{RAR4_MAGIC, RAR5_MAGIC};
+
+/// Recognizes both legacy `.zipr` v1 and authenticated `.zipr` v2 containers by header and footer magic.
+fn is_zipr_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    let head = &bytes[0..6];
+    let tail = &bytes[bytes.len() - 64..bytes.len() - 58];
+    (head == ZIPR_HEADER_MAGIC && tail == ZIPR_FOOTER_MAGIC)
+        || (head == ZIPR_HEADER_MAGIC_V2 && tail == ZIPR_FOOTER_MAGIC_V2)
+}
 
 /// Multi-layer magic + structural offset + extension format detector covering all 59 zipR formats.
 pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
-    if bytes.len() >= 64
-        && &bytes[0..6] == ZIPR_HEADER_MAGIC
-        && &bytes[bytes.len() - 64..bytes.len() - 58] == ZIPR_FOOTER_MAGIC
-    {
+    if is_zipr_container(bytes) {
         return Ok(FormatId::Zipr);
     }
 
@@ -325,10 +335,7 @@ fn detect_nested_archive_candidate(filename: &str, bytes: &[u8]) -> Option<Forma
         .unwrap_or_default();
 
     // Require strong container magic for recursive unwrap
-    if bytes.len() >= 64
-        && &bytes[0..6] == ZIPR_HEADER_MAGIC
-        && &bytes[bytes.len() - 64..bytes.len() - 58] == ZIPR_FOOTER_MAGIC
-    {
+    if is_zipr_container(bytes) {
         return Some(FormatId::Zipr);
     }
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
