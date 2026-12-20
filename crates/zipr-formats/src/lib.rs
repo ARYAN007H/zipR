@@ -3478,4 +3478,18 @@ mod chaos_and_security_tests {
         let entry = c.entries().iter().find(|e| e.name == "ts.txt").unwrap();
         assert!(entry.modified_unix.is_some(), "expected DOS mtime on fast ZIP open");
     }
+
+    #[test]
+    fn single_stream_preview_does_not_decode_entire_payload() {
+        let big = b"A".repeat(256 * 1024);
+        let gz = compress_gzip(&big).unwrap();
+        let c = core_archives::SingleStreamContainer::open(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("big.txt.gz", gz),
+        )
+        .unwrap();
+        let head = c.read_entry_bytes(0, None, Some(64)).unwrap();
+        assert_eq!(head.len(), 64);
+        assert!(head.iter().all(|&b| b == b'A'));
+    }
 }
