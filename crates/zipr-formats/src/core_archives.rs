@@ -1326,6 +1326,7 @@ impl ArchiveContainer for SevenZContainer {
                         message: e.to_string(),
                     }
                 })
+                .map(|_| ())
             })?;
 
         Ok((
