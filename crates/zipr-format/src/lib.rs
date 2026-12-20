@@ -21,9 +21,10 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
     open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
+    set_file_mtime_safe,
 };
 #[cfg(unix)]
-use zipr_core::{set_file_mtime_safe, set_file_permissions_safe};
+use zipr_core::set_file_permissions_safe;
 
 pub const ZIPR_HEADER_MAGIC: &[u8; 6] = b"ZIPR\x01\x00";
 pub const ZIPR_FOOTER_MAGIC: &[u8; 6] = b"RPIZ\x01\x00";

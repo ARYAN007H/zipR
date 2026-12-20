@@ -121,6 +121,7 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
         if cur + 46 > cd_end || &bytes[cur..cur + 4] != b"PK\x01\x02" {
             return None;
         }
+        let version_made_by_os = bytes[cur + 5];
         let flags = u16::from_le_bytes([bytes[cur + 8], bytes[cur + 9]]);
         let method_raw = u16::from_le_bytes([bytes[cur + 10], bytes[cur + 11]]);
         let crc32 = u32::from_le_bytes(bytes[cur + 16..cur + 20].try_into().ok()?);
@@ -165,7 +166,7 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
         entry.size = if is_dir { 0 } else { uncomp_u32 as u64 };
         entry.packed_size = comp_u32 as u64;
         entry.crc32 = Some(crc32);
-        entry.permissions = Some(ext_attr >> 16).filter(|&m| m != 0);
+        entry.permissions = if version_made_by_os == 3 { Some(ext_attr >> 16).filter(|&m| m != 0) } else { None };
         entry.encrypted = false;
         entry.codec = codec;
         entry.data_offset = lfh_u32 as u64;
