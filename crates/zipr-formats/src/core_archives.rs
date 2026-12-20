@@ -424,7 +424,6 @@ impl ArchiveContainer for ZipContainer {
         let bytes = self.source.as_bytes();
         let has_dups = has_duplicate_target_paths(&file_targets);
         let bomb_guard = BombGuard::new(options.bomb_limits);
-        let bomb_guard = BombGuard::new(options.bomb_limits);
 
         // Fifield-style overlap bomb armor: reject ZIP archives whose compressed entry
         // spans overlap before a single byte is written to disk.
@@ -1552,6 +1551,7 @@ impl ArchiveContainer for TarContainer {
             .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let avg_size = total_bytes / total_files.max(1);
         let has_dups = has_duplicate_target_paths(&file_targets);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
         #[cfg(not(target_os = "linux"))]
         self.source.advise_sequential();
         #[cfg(target_os = "linux")]
@@ -1867,7 +1867,7 @@ impl ArchiveContainer for SingleStreamContainer {
                         Err(e) => {
                             drop(writer);
                             if options.conflict != ConflictPolicy::Overwrite
-                                || opened_path != target_ref
+                                || opened_path != *target_ref
                             {
                                 let _ = fs::remove_file(&opened_path);
                             }
