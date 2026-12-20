@@ -10,9 +10,11 @@ pub use codecs::{
     run_live_benchmark,
 };
 pub use crypto::{
+    ZIPR_V2_ARGON2_M_COST_KIB, ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys,
     blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad,
-    decrypt_xchacha20, derive_key_argon2id, derive_rar5_keys, encrypt_aes256_cbc_nopad,
-    encrypt_xchacha20, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32, sha256_hash,
+    decrypt_xchacha20, decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params,
+    derive_rar5_keys, derive_zipr_v2_subkeys, encrypt_aes256_cbc_nopad, encrypt_xchacha20,
+    encrypt_xchacha20_aad, fill_csprng, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32, sha256_hash,
 };
 pub use filters::{
     decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta, decode_ms_szdd,

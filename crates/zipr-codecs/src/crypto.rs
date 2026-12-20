@@ -109,6 +109,87 @@ pub fn derive_key_argon2id(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> 
     Ok(key)
 }
 
+/// Fill `dest` from the operating system CSPRNG.
+///
+/// This is a hard requirement for `.zipr` v2 salts and nonces: there is deliberately **no**
+/// weak fallback, because a predictable salt or nonce destroys the security guarantees of the
+/// Argon2id KDF and of XChaCha20-Poly1305 respectively.
+pub fn fill_csprng(dest: &mut [u8]) -> Result<()> {
+    getrandom::fill(dest).map_err(|e| ZiprError::Codec {
+        codec: "CSPRNG".into(),
+        message: e.to_string(),
+    })
+}
+
+/// OWASP-recommended Argon2id memory cost for `.zipr` v2 (64 MiB, well above the 19 MiB floor).
+pub const ZIPR_V2_ARGON2_M_COST_KIB: u32 = 65_536;
+/// OWASP-recommended Argon2id iteration count for `.zipr` v2.
+pub const ZIPR_V2_ARGON2_T_COST: u32 = 3;
+/// OWASP-recommended Argon2id parallelism for `.zipr` v2.
+pub const ZIPR_V2_ARGON2_P_COST: u32 = 1;
+
+/// Derive a 32-byte master key with explicit, bounds-checked Argon2id parameters.
+///
+/// The bounds keep hostile archives from forcing a multi-gigabyte / multi-minute KDF run while
+/// still allowing generous tuning. The returned key is zeroized on drop.
+pub fn derive_key_argon2id_params(
+    password: &str,
+    salt: &[u8; 16],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    if !(1024..=1024 * 1024).contains(&m_cost_kib)
+        || !(1..=32).contains(&t_cost)
+        || !(1..=16).contains(&p_cost)
+    {
+        return Err(ZiprError::CorruptHeader(format!(
+            "Argon2id KDF parameters out of safe bounds (m={m_cost_kib} KiB, t={t_cost}, p={p_cost})"
+        )));
+    }
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32)).map_err(|e| ZiprError::Codec {
+        codec: "Argon2id".into(),
+        message: e.to_string(),
+    })?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(password.as_bytes(), salt, &mut *key)
+        .map_err(|e| ZiprError::Codec {
+            codec: "Argon2id".into(),
+            message: e.to_string(),
+        })?;
+    Ok(key)
+}
+
+/// Domain-separated subkeys for a `.zipr` v2 archive.
+///
+/// Splitting the Argon2id master key by BLAKE3 key-derivation context means a nonce reuse or key
+/// compromise in one domain (directory AEAD, chunk AEAD, dedup MAC) cannot be pivoted into another.
+/// Every field is zeroized on drop.
+pub struct ZiprV2Subkeys {
+    pub dir_key: zeroize::Zeroizing<[u8; 32]>,
+    pub chunk_key: zeroize::Zeroizing<[u8; 32]>,
+    pub dedup_key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+pub fn derive_zipr_v2_subkeys(master_key: &[u8; 32]) -> ZiprV2Subkeys {
+    ZiprV2Subkeys {
+        dir_key: zeroize::Zeroizing::new(blake3::derive_key(
+            "zipR v2 directory aead key",
+            master_key,
+        )),
+        chunk_key: zeroize::Zeroizing::new(blake3::derive_key(
+            "zipR v2 chunk aead key",
+            master_key,
+        )),
+        dedup_key: zeroize::Zeroizing::new(blake3::derive_key(
+            "zipR v2 chunk dedup mac key",
+            master_key,
+        )),
+    }
+}
+
 pub fn encrypt_xchacha20(key: &[u8; 32], nonce: &[u8; 24], plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     cipher
@@ -124,6 +205,46 @@ pub fn decrypt_xchacha20(key: &[u8; 32], nonce: &[u8; 24], ciphertext: &[u8]) ->
     cipher
         .decrypt(XNonce::from_slice(nonce), ciphertext)
         .map_err(|_| ZiprError::InvalidPassword)
+}
+
+/// XChaCha20-Poly1305 with associated data, used by `.zipr` v2 to bind chunk metadata
+/// (salt, chunk index, raw length, codec, encryption flag) and the archive header to the ciphertext.
+pub fn encrypt_xchacha20_aad(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            chacha20poly1305::aead::Payload { msg: plaintext, aad },
+        )
+        .map_err(|e| ZiprError::Codec {
+            codec: "XChaCha20-Poly1305".into(),
+            message: e.to_string(),
+        })
+}
+
+/// AAD-aware decryption. The caller maps the failure to the right domain error: a directory tag
+/// mismatch means "wrong password", while a chunk tag mismatch means "tampered payload".
+pub fn decrypt_xchacha20_aad(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            chacha20poly1305::aead::Payload { msg: ciphertext, aad },
+        )
+        .map_err(|_| ZiprError::Codec {
+            codec: "XChaCha20-Poly1305".into(),
+            message: "AEAD authentication tag verification failed".into(),
+        })
 }
 
 /// Spec-accurate RAR5 PBKDF2-HMAC-SHA256 key derivation progression:
