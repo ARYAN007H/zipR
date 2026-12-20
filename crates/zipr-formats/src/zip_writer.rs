@@ -121,7 +121,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                     if !path.ends_with('/') {
                         path.push('/');
                     }
-                    let ext_attr = ((item.permissions.unwrap_or(0o755) & 0o777) << 16) | 0x10;
+                    let ext_attr = ((0o040000u32 | (item.permissions.unwrap_or(0o755) & 0o777)) << 16) | 0x10;
                     let (dos_time, dos_date) = unix_to_dos_datetime(item.modified_unix);
                     return Ok(PreparedZipEntry {
                         name_bytes: path.into_bytes(),
@@ -148,7 +148,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                         (METHOD_STORE, raw.to_vec())
                     }
                 };
-                let ext_attr = (item.permissions.unwrap_or(0o644) & 0o777) << 16;
+                let ext_attr = (0o100000u32 | (item.permissions.unwrap_or(0o644) & 0o777)) << 16;
                 let (dos_time, dos_date) = unix_to_dos_datetime(item.modified_unix);
 
                 Ok(PreparedZipEntry {
@@ -217,7 +217,13 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
         hdr[18..22].copy_from_slice(&lfh_comp.to_le_bytes());
         hdr[22..26].copy_from_slice(&lfh_raw.to_le_bytes());
-        hdr[26..28].copy_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
+        let name_len_u16 = u16::try_from(entry.name_bytes.len()).map_err(|_| {
+            ZiprError::CorruptHeader(format!(
+                "ZIP entry name exceeds 65535 bytes: {}",
+                entry.name_bytes.len()
+            ))
+        })?;
+        hdr[26..28].copy_from_slice(&name_len_u16.to_le_bytes());
         hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
         w.write_all(&hdr)?;
         w.write_all(&entry.name_bytes)?;
@@ -477,7 +483,7 @@ fn flush_small_batch<W: Write>(
                         (METHOD_STORE, raw)
                     }
                 };
-                let ext_attr = (src.permissions.unwrap_or(0o644) & 0o777) << 16;
+                let ext_attr = (0o100000u32 | (src.permissions.unwrap_or(0o644) & 0o777)) << 16;
                 let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
                 Ok(PreparedZipEntry {
                     name_bytes: path.into_bytes(),
@@ -542,7 +548,7 @@ fn stream_large_file(
     };
 
     let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
-    let ext_attr = (src.permissions.unwrap_or(0o644) & 0o777) << 16;
+    let ext_attr = (0o100000u32 | (src.permissions.unwrap_or(0o644) & 0o777)) << 16;
     let local_offset = *offset;
 
     let mut hdr = [0u8; 30];
@@ -671,7 +677,7 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
             if !path.ends_with('/') {
                 path.push('/');
             }
-            let ext_attr = ((src.permissions.unwrap_or(0o755) & 0o777) << 16) | 0x10;
+            let ext_attr = ((0o040000u32 | (src.permissions.unwrap_or(0o755) & 0o777)) << 16) | 0x10;
             let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
             let entry = PreparedZipEntry {
                 name_bytes: path.into_bytes(),

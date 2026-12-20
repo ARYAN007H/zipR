@@ -12,9 +12,10 @@ use zipr_codecs::{
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
-    ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
-    open_target_for_policy, prepare_extract_targets, set_file_mtime_safe,
+    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
+    ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
+    has_duplicate_target_paths, open_target_for_policy_with_path, prepare_extract_targets,
+    set_file_mtime_safe,
 };
 
 use crate::bitstream::{BitReader, HuffTable, read_vint};
@@ -682,6 +683,7 @@ impl ArchiveContainer for Rar5Container {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
 
         // Map selected entry id -> target path for solid chain reconstruction.
         let mut target_map: std::collections::HashMap<usize, Vec<&Path>> =
@@ -743,11 +745,22 @@ impl ArchiveContainer for Rar5Container {
             .collect();
 
         let write_buf = |entry: &VfsEntry, target_ref: &Path, data: &[u8]| -> Result<()> {
-            let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? else {
+            bomb_guard.record_file()?;
+            bomb_guard.record_bytes(data.len() as u64)?;
+            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
+            let Some((mut f, opened_path)) =
+                open_target_for_policy_with_path(target_ref, options.conflict)?
+            else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            f.write_all(data)?;
+            if let Err(err) = f.write_all(data) {
+                drop(f);
+                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                    let _ = std::fs::remove_file(&opened_path);
+                }
+                return Err(ZiprError::Io(err));
+            }
             #[cfg(unix)]
             if options.preserve_permissions
                 && let Some(mode) = entry.permissions

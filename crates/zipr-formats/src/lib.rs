@@ -1860,6 +1860,9 @@ pub fn pack_directory_with_options(
     let mut walk_items: Vec<WalkItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut skipped_entries: usize = 0;
+    let dest_abs = fs::canonicalize(dest)
+        .ok()
+        .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(dest)));
 
     for entry_res in WalkDir::new(src) {
         let entry = match entry_res {
@@ -1885,7 +1888,16 @@ pub fn pack_directory_with_options(
         let path = entry.path();
         let rel = path.strip_prefix(base).unwrap_or(path);
         let rel_str = normalize_vfs_path(&rel.to_string_lossy());
-        if entry.file_type().is_symlink() {
+        if let Some(ref target_abs) = dest_abs {
+            let entry_abs = fs::canonicalize(path).ok();
+            if entry_abs.as_ref() == Some(target_abs) || path == dest {
+                skipped_entries += 1;
+                warnings.push(format!("skipped output archive itself: {}", path.display()));
+                continue;
+            }
+        }
+        let ft = entry.file_type();
+        if ft.is_symlink() {
             skipped_entries += 1;
             let label = if rel_str.is_empty() {
                 path.display().to_string()
@@ -1893,6 +1905,16 @@ pub fn pack_directory_with_options(
                 rel_str
             };
             warnings.push(format!("skipped symlink: {label}"));
+            continue;
+        }
+        if !ft.is_file() && !ft.is_dir() {
+            skipped_entries += 1;
+            let label = if rel_str.is_empty() {
+                path.display().to_string()
+            } else {
+                rel_str
+            };
+            warnings.push(format!("skipped special file: {label}"));
             continue;
         }
         if rel_str.is_empty() {
@@ -3405,5 +3427,55 @@ mod chaos_and_security_tests {
             fs::read(out_dir.join("inner/inside.txt")).unwrap(),
             b"nested"
         );
+    }
+
+    #[test]
+    fn tar_rejects_truncated_payload_instead_of_clamping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut raw);
+            let data = b"hello world 1234567890";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "msg.txt", &data[..]).unwrap();
+            b.finish().unwrap();
+        }
+        // Truncate inside the file data block after the 512-byte header.
+        let mut bad = raw[..516].to_vec();
+        bad.resize(512 + 4, 0);
+        let container = core_archives::TarContainer::open(ArchiveSource::from_bytes("trunc.tar", bad));
+        if let Ok(c) = container {
+            let opts = ExtractOptions::new(tmp.path());
+            assert!(c.extract_to(&opts, None).is_err());
+        }
+    }
+
+    #[test]
+    fn pack_directory_skips_output_archive_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("proj");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let out = src.join("self.zip");
+        fs::write(&out, b"stale").unwrap();
+        let summary = pack_directory_with_options(&src, &out, PackFormat::Zip, &PackOptions::default()).unwrap();
+        assert_eq!(summary.files, 1);
+        assert!(summary.warnings.iter().any(|w| w.contains("output archive itself")));
+    }
+
+    #[test]
+    fn zip_fast_path_preserves_dos_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ts.txt"), b"timestamped").unwrap();
+        let zip_path = tmp.path().join("ts.zip");
+        pack_directory(&src, &zip_path, PackFormat::Zip).unwrap();
+        let c = ZiprRegistry::default().open_path(&zip_path, None).unwrap();
+        let entry = c.entries().iter().find(|e| e.name == "ts.txt").unwrap();
+        assert!(entry.modified_unix.is_some(), "expected DOS mtime on fast ZIP open");
     }
 }

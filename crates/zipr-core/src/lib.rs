@@ -11,7 +11,7 @@ pub use vfs::{
     ExtractOptions, ExtractSummary, ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack,
     has_duplicate_target_paths, has_unsafe_path_chars, human_size, is_clean_rel_vfs,
     is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
-    open_target_for_policy, prepare_extract_targets, read_to_end_capped, sanitize_extract_path,
+    open_target_for_policy, open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped, sanitize_extract_path,
     sanitize_extract_path_with_windows_rules, set_file_mtime_safe, set_file_permissions_safe,
     stream_copy_guarded,
     unique_rename_path, verify_existing_dir_not_symlink, write_archive_slice_to_file,
@@ -296,5 +296,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ZiprError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_dirs_rejects_preexisting_parent_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dest.join("a")).unwrap();
+
+        let entry = VfsEntry::from_raw_path(0, "a/./b/c.txt", false);
+        let opts = ExtractOptions::new(&dest);
+        // Force fallback_dirs path via a non-clean path on a custom VfsEntry.
+        let mut tricky = entry;
+        tricky.path = "a/./b/c.txt".to_string();
+        let err = prepare_extract_targets(&[tricky], &opts).unwrap_err();
+        assert!(matches!(err, ZiprError::PathTraversal(_)));
+        assert!(!outside.path().join("b").exists());
     }
 }

@@ -18,10 +18,9 @@ use zipr_codecs::{
     encrypt_xchacha20_aad, fill_csprng,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
-    open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
-    set_file_mtime_safe,
+    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
+    ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
+    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_path, prepare_extract_targets, set_file_mtime_safe,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -1374,6 +1373,7 @@ impl ArchiveContainer for ZiprContainer {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
 
         // Files are decoded and written chunk-by-chunk with per-worker decompressor state, so
         // extraction memory stays bounded regardless of archive or entry size.
@@ -1394,6 +1394,8 @@ impl ArchiveContainer for ZiprContainer {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
+            bomb_guard.record_file()?;
+            bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
 
             if options.verify_checksums {
                 let mut total_avail = 0u64;
@@ -1413,8 +1415,9 @@ impl ArchiveContainer for ZiprContainer {
                 }
             }
 
-            let existed = target_ref.exists();
-            let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? else {
+            let Some((mut f, opened_path)) =
+                open_target_for_policy_with_path(target_ref, options.conflict)?
+            else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
@@ -1440,6 +1443,7 @@ impl ArchiveContainer for ZiprContainer {
                     if options.verify_checksums {
                         hasher.update(&chunk[..take]);
                     }
+                    bomb_guard.record_bytes(take as u64)?;
                     f.write_all(&chunk[..take])?;
                     rem -= take as u64;
                     written_total += take as u64;
@@ -1469,8 +1473,8 @@ impl ArchiveContainer for ZiprContainer {
 
             if let Err(error) = stream_result {
                 drop(f);
-                if !existed {
-                    let _ = fs::remove_file(target_ref);
+                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                    let _ = fs::remove_file(&opened_path);
                 }
                 return Err(error);
             }

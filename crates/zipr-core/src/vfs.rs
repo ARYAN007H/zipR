@@ -478,12 +478,20 @@ pub trait ArchiveContainer: Send + Sync {
         let processed_bytes = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
 
         let extract_one = |entry: &VfsEntry, target_ref: &Path| -> Result<()> {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
+            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            bomb_guard.record_file()?;
             let data = self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
+            bomb_guard.record_bytes(data.len() as u64)?;
+            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
             if options.verify_checksums {
                 if let Some(expected_crc) = entry.crc32 {
                     let actual_crc = crc32fast::hash(&data);
@@ -507,11 +515,19 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
-            let Some(mut target_file) = open_target_for_policy(target_ref, options.conflict)? else {
+            let Some((mut target_file, opened_path)) =
+                open_target_for_policy_with_path(target_ref, options.conflict)?
+            else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            std::io::Write::write_all(&mut target_file, &data)?;
+            if let Err(err) = std::io::Write::write_all(&mut target_file, &data) {
+                drop(target_file);
+                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                    let _ = fs::remove_file(&opened_path);
+                }
+                return Err(ZiprError::Io(err));
+            }
             #[cfg(unix)]
             if options.preserve_permissions {
                 if let Some(mode) = entry.permissions {
@@ -594,19 +610,22 @@ pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Atomically opens a destination file according to `ConflictPolicy`, eliminating TOCTOU races
-/// for `Skip` and `Rename` via `create_new(true)` reservation.
-/// Returns `Ok(None)` when `ConflictPolicy::Skip` hits an existing path.
+/// Atomically opens a destination file according to `ConflictPolicy`, returning both the open
+/// handle and the exact path opened (which differs from `target` under `ConflictPolicy::Rename`).
+/// Callers can safely unlink the returned path on mid-stream write/checksum errors.
 #[inline]
-pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result<Option<File>> {
+pub fn open_target_for_policy_with_path(
+    target: &Path,
+    conflict: ConflictPolicy,
+) -> Result<Option<(File, PathBuf)>> {
     match conflict {
-        ConflictPolicy::Overwrite => open_or_replace_safe_file(target),
+        ConflictPolicy::Overwrite => Ok(open_or_replace_safe_file(target)?.map(|f| (f, target.to_path_buf()))),
         ConflictPolicy::Skip => match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(target)
         {
-            Ok(f) => Ok(Some(f)),
+            Ok(f) => Ok(Some((f, target.to_path_buf()))),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             Err(e) => Err(ZiprError::Io(e)),
         },
@@ -616,7 +635,7 @@ pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result
                 .create_new(true)
                 .open(target)
             {
-                Ok(f) => return Ok(Some(f)),
+                Ok(f) => return Ok(Some((f, target.to_path_buf()))),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(ZiprError::Io(e)),
             }
@@ -636,7 +655,7 @@ pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result
                     .create_new(true)
                     .open(&candidate)
                 {
-                    Ok(f) => return Ok(Some(f)),
+                    Ok(f) => return Ok(Some((f, candidate))),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(ZiprError::Io(e)),
                 }
@@ -647,6 +666,14 @@ pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result
             )))
         }
     }
+}
+
+/// Atomically opens a destination file according to `ConflictPolicy`, eliminating TOCTOU races
+/// for `Skip` and `Rename` via `create_new(true)` reservation.
+/// Returns `Ok(None)` when `ConflictPolicy::Skip` hits an existing path.
+#[inline]
+pub fn open_target_for_policy(target: &Path, conflict: ConflictPolicy) -> Result<Option<File>> {
+    Ok(open_target_for_policy_with_path(target, conflict)?.map(|(f, _)| f))
 }
 
 /// Applies sanitized POSIX permission bits directly via the open file descriptor (`fchmod`)
@@ -1047,36 +1074,42 @@ pub fn prepare_extract_targets<'a>(
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     verify_existing_dir_not_symlink(&dir_buf)?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir_all(&dir_buf)?;
-                    dirs_created += 1;
-                }
                 Err(e) => return Err(ZiprError::Io(e)),
             }
         }
     }
 
     if !fallback_dirs.is_empty() {
+        // Walk every ancestor component parent-first so a pre-existing symlink anywhere
+        // under `dest_dir` is rejected before any child directory is created.
         let mut dirs_vec: Vec<PathBuf> = fallback_dirs.into_iter().collect();
-        dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-        let mut created_set: HashSet<PathBuf> = HashSet::new();
+        dirs_vec.sort();
+        let mut verified_set: HashSet<PathBuf> = HashSet::new();
         for d in dirs_vec {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            if !created_set.contains(&d) {
-                fs::create_dir_all(&d)?;
-                verify_existing_dir_not_symlink(&d)?;
-                let mut cur = d.as_path();
-                while cur != options.dest_dir {
-                    verify_existing_dir_not_symlink(cur)?;
-                    created_set.insert(cur.to_path_buf());
-                    match cur.parent() {
-                        Some(p) => cur = p,
-                        None => break,
-                    }
+            let rel = match d.strip_prefix(&options.dest_dir) {
+                Ok(r) => r,
+                Err(_) => return Err(ZiprError::PathTraversal(d)),
+            };
+            let mut cur = options.dest_dir.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if verified_set.contains(&cur) {
+                    continue;
                 }
-                dirs_created += 1;
+                match fs::create_dir(&cur) {
+                    Ok(()) => {
+                        dirs_created += 1;
+                        verified_set.insert(cur.clone());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        verify_existing_dir_not_symlink(&cur)?;
+                        verified_set.insert(cur.clone());
+                    }
+                    Err(e) => return Err(ZiprError::Io(e)),
+                }
             }
         }
     }
