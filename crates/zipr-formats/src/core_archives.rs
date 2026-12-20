@@ -2192,15 +2192,16 @@ impl CompoundTarContainer {
             return Ok(None);
         }
 
-        let reader = open_stream_reader(format, raw)?;
-        let mut tar = TarArchive::new(reader);
         let mut entries = Vec::new();
         let mut is_special = Vec::new();
-        let iter = match tar.entries() {
-            Ok(it) => it,
-            Err(_) => return Ok(None),
-        };
-        for (i, item) in iter.enumerate() {
+        {
+            let reader = open_stream_reader(format, raw)?;
+            let mut tar = TarArchive::new(reader);
+            let iter = match tar.entries() {
+                Ok(it) => it,
+                Err(_) => return Ok(None),
+            };
+            for (i, item) in iter.enumerate() {
             let entry = match item {
                 Ok(e) => e,
                 Err(_) => return Ok(None),
@@ -2235,8 +2236,9 @@ impl CompoundTarContainer {
             if let Ok(Some(link)) = entry.link_name() {
                 vfs.symlink_target = Some(link.to_string_lossy().into_owned());
             }
-            entries.push(vfs);
-            is_special.push(special);
+                entries.push(vfs);
+                is_special.push(special);
+            }
         }
         Ok(Some(Self {
             format,
