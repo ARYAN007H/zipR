@@ -18,7 +18,7 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_target_for_policy, prepare_extract_targets,
+    has_duplicate_target_paths, open_target_for_policy, open_target_for_policy_with_path, prepare_extract_targets,
     read_to_end_capped, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
     write_archive_slice_to_file,
 };
@@ -68,6 +68,29 @@ impl ZipEntryMeta {
 /// Fast zero-copy PKZIP Central Directory parser: reads EOCD + CD once linearly
 /// without touching any Local File Header during `open()`, letting worker threads
 /// compute exact payload slices in parallel during extraction.
+/// Converts MS-DOS packed date/time fields from a ZIP central directory entry into Unix seconds (UTC).
+#[inline]
+fn dos_datetime_to_unix(dos_time: u16, dos_date: u16) -> Option<i64> {
+    let sec = ((dos_time & 0x1F) * 2) as u32;
+    let min = ((dos_time >> 5) & 0x3F) as u32;
+    let hour = ((dos_time >> 11) & 0x1F) as u32;
+    let day = (dos_date & 0x1F) as i64;
+    let month = ((dos_date >> 5) & 0x0F) as i64;
+    let year = ((dos_date >> 9) & 0x7F) as i64 + 1980;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (proleptic Gregorian -> Unix epoch days).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64))
+}
+
 fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)> {
     if bytes.len() < 22 {
         return None;
@@ -124,6 +147,8 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
         let version_made_by_os = bytes[cur + 5];
         let flags = u16::from_le_bytes([bytes[cur + 8], bytes[cur + 9]]);
         let method_raw = u16::from_le_bytes([bytes[cur + 10], bytes[cur + 11]]);
+        let dos_time = u16::from_le_bytes([bytes[cur + 12], bytes[cur + 13]]);
+        let dos_date = u16::from_le_bytes([bytes[cur + 14], bytes[cur + 15]]);
         let crc32 = u32::from_le_bytes(bytes[cur + 16..cur + 20].try_into().ok()?);
         let comp_u32 = u32::from_le_bytes(bytes[cur + 20..cur + 24].try_into().ok()?);
         let uncomp_u32 = u32::from_le_bytes(bytes[cur + 24..cur + 28].try_into().ok()?);
@@ -166,6 +191,7 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
         entry.size = if is_dir { 0 } else { uncomp_u32 as u64 };
         entry.packed_size = comp_u32 as u64;
         entry.crc32 = Some(crc32);
+        entry.modified_unix = dos_datetime_to_unix(dos_time, dos_date);
         entry.permissions = if version_made_by_os == 3 { Some(ext_attr >> 16).filter(|&m| m != 0) } else { None };
         entry.encrypted = false;
         entry.codec = codec;
@@ -557,6 +583,7 @@ impl ArchiveContainer for ZipContainer {
                                         target_ref,
                                         &entry.path,
                                         entry.permissions,
+                                        entry.modified_unix,
                                         meta.compressed_size as u64,
                                         Some(meta.uncompressed_size as u64),
                                         Some(meta.uncompressed_size as u64),
@@ -585,6 +612,7 @@ impl ArchiveContainer for ZipContainer {
                                         target_ref,
                                         &entry.path,
                                         entry.permissions,
+                                        entry.modified_unix,
                                         meta.compressed_size as u64,
                                         Some(meta.uncompressed_size as u64),
                                         Some(meta.uncompressed_size as u64),
@@ -599,6 +627,7 @@ impl ArchiveContainer for ZipContainer {
                                         target_ref,
                                         &entry.path,
                                         entry.permissions,
+                                        entry.modified_unix,
                                         meta.compressed_size as u64,
                                         Some(meta.uncompressed_size as u64),
                                         Some(meta.uncompressed_size as u64),
@@ -634,6 +663,7 @@ impl ArchiveContainer for ZipContainer {
                                 target_ref,
                                 &entry.path,
                                 entry.permissions,
+                                entry.modified_unix,
                                 packed_size,
                                 None,
                                 None,
@@ -651,6 +681,7 @@ impl ArchiveContainer for ZipContainer {
                                 target_ref,
                                 &entry.path,
                                 entry.permissions,
+                                entry.modified_unix,
                                 packed_size,
                                 None,
                                 None,
@@ -716,6 +747,7 @@ fn stream_to_target_with_guard<R: Read>(
     target_ref: &Path,
     entry_name: &str,
     permissions: Option<u32>,
+    modified_unix: Option<i64>,
     packed_size: u64,
     max_entry_bytes: Option<u64>,
     expected_size: Option<u64>,
@@ -723,8 +755,8 @@ fn stream_to_target_with_guard<R: Read>(
     options: &ExtractOptions,
     guard: &BombGuard,
 ) -> Result<Option<u64>> {
-    let existed = target_ref.exists();
-    let Some(f) = open_target_for_policy(target_ref, options.conflict)? else {
+    let Some((f, opened_path)) = open_target_for_policy_with_path(target_ref, options.conflict)?
+    else {
         return Ok(None);
     };
     let mut writer = BufWriter::with_capacity(256 * 1024, f);
@@ -770,12 +802,13 @@ fn stream_to_target_with_guard<R: Read>(
             {
                 set_file_permissions_safe(&f, mode);
             }
+            set_file_mtime_safe(&f, modified_unix);
             Ok(Some(written))
         }
         Err(e) => {
             drop(writer);
-            if !existed {
-                let _ = fs::remove_file(target_ref);
+            if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                let _ = fs::remove_file(&opened_path);
             }
             Err(e)
         }
@@ -1079,9 +1112,9 @@ impl ArchiveContainer for SevenZContainer {
                         .record_file()
                         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-                    let existed = target_ref.exists();
-                    let Some(file) = open_target_for_policy(&target_ref, options.conflict)
-                        .map_err(|e| std::io::Error::other(e.to_string()))?
+                    let Some((file, opened_path)) =
+                        open_target_for_policy_with_path(&target_ref, options.conflict)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?
                     else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(true);
@@ -1128,8 +1161,10 @@ impl ArchiveContainer for SevenZContainer {
                         }
                         Err(e) => {
                             drop(writer);
-                            if !existed {
-                                let _ = fs::remove_file(&target_ref);
+                            if options.conflict != ConflictPolicy::Overwrite
+                                || opened_path != *target_ref
+                            {
+                                let _ = fs::remove_file(&opened_path);
                             }
                             return Err(std::io::Error::other(e.to_string()).into());
                         }
@@ -1173,6 +1208,7 @@ impl ArchiveContainer for SevenZContainer {
 struct TarSpan {
     offset: usize,
     size: usize,
+    is_special: bool,
 }
 
 #[inline]
@@ -1364,6 +1400,7 @@ fn try_fast_open_tar(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<TarSpan>)> {
         spans.push(TarSpan {
             offset: data_offset,
             size: size_usize,
+            is_special: false,
         });
         pos = next_pos;
     }
@@ -1406,8 +1443,13 @@ impl TarContainer {
                 .path()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| format!("entry_{i}"));
-            let is_dir = entry.header().entry_type().is_dir();
-            let size = if is_dir { 0 } else { entry.size() };
+            let entry_type = entry.header().entry_type();
+            let is_dir = entry_type.is_dir();
+            let is_special = entry_type.is_hard_link()
+                || entry_type.is_fifo()
+                || entry_type.is_block_special()
+                || entry_type.is_character_special();
+            let size = if is_dir || is_special { 0 } else { entry.size() };
             let offset = usize::try_from(entry.raw_file_position()).map_err(|_| {
                 ZiprError::CorruptHeader("TAR entry offset exceeds platform usize".into())
             })?;
@@ -1432,6 +1474,7 @@ impl TarContainer {
             spans.push(TarSpan {
                 offset,
                 size: size_usize,
+                is_special,
             });
         }
 
@@ -1508,6 +1551,7 @@ impl ArchiveContainer for TarContainer {
             .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
         let avg_size = total_bytes / total_files.max(1);
         let has_dups = has_duplicate_target_paths(&file_targets);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
         #[cfg(not(target_os = "linux"))]
         self.source.advise_sequential();
         #[cfg(target_os = "linux")]
@@ -1530,13 +1574,37 @@ impl ArchiveContainer for TarContainer {
                 .spans
                 .get(entry.id as usize)
                 .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
-            if span.offset > bytes.len() {
-                return Err(ZiprError::CorruptHeader("TAR span out of bounds".into()));
+            if span.is_special {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
-            let end = span.offset.saturating_add(span.size).min(bytes.len());
+            let end = span
+                .offset
+                .checked_add(span.size)
+                .ok_or_else(|| ZiprError::CorruptHeader("TAR span offset overflow".into()))?;
+            if end > bytes.len() {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "TAR entry '{}' truncated: expected {} bytes, archive ended early",
+                    entry.path, span.size
+                )));
+            }
             let slice = &bytes[span.offset..end];
-            if let Some(mut f) = open_target_for_policy(target_ref, options.conflict)? {
-                write_archive_slice_to_file(&self.source, span.offset, slice, &mut f)?;
+            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            bomb_guard.record_file()?;
+            bomb_guard.record_bytes(slice.len() as u64)?;
+            if let Some((mut f, opened_path)) =
+                open_target_for_policy_with_path(target_ref, options.conflict)?
+            {
+                if let Err(err) = write_archive_slice_to_file(&self.source, span.offset, slice, &mut f) {
+                    drop(f);
+                    if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                        let _ = fs::remove_file(&opened_path);
+                    }
+                    return Err(err);
+                }
                 if options.preserve_permissions
                     && let Some(mode) = entry.permissions
                 {
@@ -1771,8 +1839,9 @@ impl ArchiveContainer for SingleStreamContainer {
                     let decoded = self.decode_all()?;
                     bomb_guard.record_bytes(decoded.len() as u64)?;
                     bomb_guard.check_ratio(&entry.path, decoded.len() as u64, packed_size)?;
-                    let existed = target_ref.exists();
-                    let Some(f) = open_target_for_policy(target_ref, options.conflict)? else {
+                    let Some((f, opened_path)) =
+                        open_target_for_policy_with_path(target_ref, options.conflict)?
+                    else {
                         skipped += 1;
                         continue;
                     };
@@ -1797,8 +1866,10 @@ impl ArchiveContainer for SingleStreamContainer {
                         }
                         Err(e) => {
                             drop(writer);
-                            if !existed {
-                                let _ = fs::remove_file(target_ref);
+                            if options.conflict != ConflictPolicy::Overwrite
+                                || opened_path != *target_ref
+                            {
+                                let _ = fs::remove_file(&opened_path);
                             }
                             return Err(e);
                         }
@@ -1811,6 +1882,7 @@ impl ArchiveContainer for SingleStreamContainer {
                         target_ref,
                         &entry.path,
                         entry.permissions,
+                        entry.modified_unix,
                         packed_size,
                         None,
                         None,
