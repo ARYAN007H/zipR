@@ -9,7 +9,7 @@ use zipr_core::{
     classify_preview, human_size,
 };
 use zipr_format::ZiprPackOptions;
-use zipr_formats::{PackFormat, ZiprRegistry, detect_format, pack_directory};
+use zipr_formats::{PackFormat, PackOptions, ZiprRegistry, detect_format, pack_directory_with_options};
 
 #[derive(Parser)]
 #[command(
@@ -33,6 +33,14 @@ enum OutFormat {
     TarZst,
     #[value(name = "tar.gz")]
     TarGz,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ConflictChoice {
+    Ask,
+    Skip,
+    Overwrite,
+    Rename,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -124,6 +132,17 @@ enum Commands {
             help = "Maximum allowed expansion ratio (uncompressed/compressed); <= 0 disables"
         )]
         max_ratio: f64,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["overwrite", "skip_existing"],
+            help = "How to handle existing files: ask, skip, overwrite, or rename (default: ask on TTY, skip otherwise)"
+        )]
+        conflict: Option<ConflictChoice>,
+        #[arg(short = 'y', long, conflicts_with = "skip_existing", help = "Overwrite existing files without prompting")]
+        overwrite: bool,
+        #[arg(short = 'n', long = "skip-existing", help = "Skip existing files without overwriting")]
+        skip_existing: bool,
     },
     /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, or .tar.gz
     Pack {
@@ -139,6 +158,8 @@ enum Commands {
         level: u32,
         #[arg(long)]
         no_dedup: bool,
+        #[arg(long, help = "Warn and continue when directories or metadata cannot be read")]
+        ignore_errors: bool,
     },
     /// Instant preview of an entry (syntax language / hex / executable summary)
     Preview {
@@ -273,10 +294,30 @@ fn main() -> Result<()> {
             max_bytes,
             max_files,
             max_ratio,
+            conflict,
+            overwrite,
+            skip_existing,
         } => {
+            use std::io::IsTerminal;
             let mut opts = ExtractOptions::new(&dest);
             opts.password = password;
-            opts.conflict = ConflictPolicy::Overwrite;
+            let chosen = if overwrite {
+                ConflictChoice::Overwrite
+            } else if skip_existing {
+                ConflictChoice::Skip
+            } else if let Some(c) = conflict {
+                c
+            } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                ConflictChoice::Ask
+            } else {
+                ConflictChoice::Skip
+            };
+            opts.conflict = match chosen {
+                ConflictChoice::Overwrite => ConflictPolicy::Overwrite,
+                ConflictChoice::Rename => ConflictPolicy::Rename,
+                ConflictChoice::Skip => ConflictPolicy::Skip,
+                ConflictChoice::Ask => ConflictPolicy::Skip,
+            };
             opts.verify_checksums = !no_verify;
             opts.bomb_limits.max_total_bytes = max_bytes;
             opts.bomb_limits.max_total_files = max_files;
@@ -291,14 +332,42 @@ fn main() -> Result<()> {
                 registry.extract_recursive(src, &opts, max_depth, None)?
             } else {
                 let container = registry.open_path(&archive, opts.password.as_deref())?;
+                if chosen == ConflictChoice::Ask
+                    && std::io::stdin().is_terminal()
+                    && std::io::stderr().is_terminal()
+                {
+                    let has_existing = container.entries().iter().any(|e| {
+                        !e.is_dir
+                            && !e.is_symlink
+                            && zipr_core::sanitize_extract_path(&dest, &e.path)
+                                .map(|p| p.exists())
+                                .unwrap_or(false)
+                    });
+                    if has_existing {
+                        use std::io::Write;
+                        eprint!(
+                            "Existing file(s) found in '{}'. [y]es overwrite all / [n]o skip existing / [r]ename all: ",
+                            dest.display()
+                        );
+                        let _ = std::io::stderr().flush();
+                        let mut ans = String::new();
+                        let _ = std::io::stdin().read_line(&mut ans);
+                        opts.conflict = match ans.trim().to_ascii_lowercase().as_str() {
+                            "y" | "yes" | "a" | "all" => ConflictPolicy::Overwrite,
+                            "r" | "rename" => ConflictPolicy::Rename,
+                            _ => ConflictPolicy::Skip,
+                        };
+                    }
+                }
                 container.extract_to(&opts, None)?
             };
 
             println!(
-                "Extracted {} files ({} dirs, {}) in {} ms",
+                "Extracted {} files ({} dirs, {}, {} skipped) in {} ms",
                 summary.files_extracted,
                 summary.dirs_created,
                 human_size(summary.bytes_written),
+                summary.skipped,
                 summary.elapsed_ms
             );
         }
@@ -310,9 +379,21 @@ fn main() -> Result<()> {
             password,
             level,
             no_dedup,
+            ignore_errors,
         } => {
             let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
-            let summary = pack_directory(&source, &dest, fmt)?;
+            let summary = pack_directory_with_options(
+                &source,
+                &dest,
+                fmt,
+                &PackOptions { ignore_errors },
+            )?;
+            for w in &summary.warnings {
+                eprintln!("warning: {}", sanitize_terminal_text(w, false));
+            }
+            if summary.skipped_entries > 0 {
+                eprintln!("Skipped {} entries during pack", summary.skipped_entries);
+            }
             println!(
                 "Packed {} files ({} -> {}) in {} ms",
                 summary.files,

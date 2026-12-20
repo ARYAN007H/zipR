@@ -23,7 +23,7 @@ use zipr_core::{
     open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
 };
 #[cfg(unix)]
-use zipr_core::set_file_permissions_safe;
+use zipr_core::{set_file_mtime_safe, set_file_permissions_safe};
 
 pub const ZIPR_HEADER_MAGIC: &[u8; 6] = b"ZIPR\x01\x00";
 pub const ZIPR_FOOTER_MAGIC: &[u8; 6] = b"RPIZ\x01\x00";
@@ -1480,6 +1480,7 @@ impl ArchiveContainer for ZiprContainer {
                     set_file_permissions_safe(&f, mode);
                 }
             }
+            set_file_mtime_safe(&f, entry.modified_unix);
 
             let done_b = processed_bytes.fetch_add(written_total, Ordering::Relaxed) + written_total;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;

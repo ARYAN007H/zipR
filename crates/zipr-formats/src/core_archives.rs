@@ -19,7 +19,8 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
     has_duplicate_target_paths, open_target_for_policy, prepare_extract_targets,
-    read_to_end_capped, set_file_permissions_safe, stream_copy_guarded, write_archive_slice_to_file,
+    read_to_end_capped, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
+    write_archive_slice_to_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -503,6 +504,7 @@ impl ArchiveContainer for ZipContainer {
                                 {
                                     set_file_permissions_safe(&f, mode);
                                 }
+                                set_file_mtime_safe(&f, entry.modified_unix);
                                 raw.len() as u64
                             }
                             FastZipMethod::Deflate => {
@@ -543,6 +545,7 @@ impl ArchiveContainer for ZipContainer {
                                     {
                                         set_file_permissions_safe(&f, mode);
                                     }
+                                    set_file_mtime_safe(&f, entry.modified_unix);
                                     scratch.len() as u64
                                 } else {
                                     // Large entry: stream from Deflate straight to disk (no 2 GiB cap).
@@ -1019,6 +1022,7 @@ impl ArchiveContainer for SevenZContainer {
                 {
                     set_file_permissions_safe(&f, mode);
                 }
+                set_file_mtime_safe(&f, entry.modified_unix);
                 files_extracted.fetch_add(1, Ordering::Relaxed);
             } else {
                 skipped.fetch_add(1, Ordering::Relaxed);
@@ -1118,6 +1122,7 @@ impl ArchiveContainer for SevenZContainer {
                             {
                                 set_file_permissions_safe(&f, mode);
                             }
+                            set_file_mtime_safe(&f, vfs_entry.modified_unix);
                             written
                         }
                         Err(e) => {
@@ -1536,6 +1541,7 @@ impl ArchiveContainer for TarContainer {
                 {
                     set_file_permissions_safe(&f, mode);
                 }
+                set_file_mtime_safe(&f, entry.modified_unix);
             } else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -1785,6 +1791,7 @@ impl ArchiveContainer for SingleStreamContainer {
                             {
                                 set_file_permissions_safe(&f, mode);
                             }
+                            set_file_mtime_safe(&f, entry.modified_unix);
                             decoded.len() as u64
                         }
                         Err(e) => {

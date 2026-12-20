@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use zipr_codecs::CodecBenchRow;
@@ -16,14 +17,52 @@ pub enum SortColumn {
     Codec,
 }
 
+fn synthesize_virtual_dirs(entries: &[VfsEntry]) -> Vec<VfsEntry> {
+    let explicit_dirs: HashSet<String> = entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.trim_end_matches('/').to_string())
+        .collect();
+
+    let mut stats: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for e in entries {
+        let mut cur = e.parent.trim_end_matches('/');
+        while !cur.is_empty() {
+            if !explicit_dirs.contains(cur) {
+                let slot = stats.entry(cur.to_string()).or_insert((0, 0));
+                if !e.is_dir {
+                    slot.0 = slot.0.saturating_add(e.size);
+                    slot.1 = slot.1.saturating_add(e.packed_size);
+                }
+            }
+            match cur.rfind('/') {
+                Some(pos) => cur = &cur[..pos],
+                None => break,
+            }
+        }
+    }
+
+    stats
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (path, (size, packed)))| {
+            let mut v = VfsEntry::from_raw_path(u64::MAX - idx as u64, &path, true);
+            v.size = size;
+            v.packed_size = packed;
+            v
+        })
+        .collect()
+}
+
 pub struct WorkbenchModel {
     pub registry: ZiprRegistry,
     pub mount_stack: Option<VfsMountStack>,
+    pub virtual_dirs: Vec<VfsEntry>,
     pub current_dir: String,
     pub search_query: String,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
-    pub filtered_indices: Vec<usize>,
+    pub filtered_entries: Vec<VfsEntry>,
     pub selected_entry_id: Option<u64>,
     pub preview: Option<PreviewKind>,
     pub password: Option<String>,
@@ -43,11 +82,12 @@ impl WorkbenchModel {
         Self {
             registry: ZiprRegistry::default(),
             mount_stack: None,
+            virtual_dirs: Vec::new(),
             current_dir: String::new(),
             search_query: String::new(),
             sort_col: SortColumn::Name,
             sort_asc: true,
-            filtered_indices: Vec::new(),
+            filtered_entries: Vec::new(),
             selected_entry_id: None,
             preview: None,
             password: None,
@@ -57,11 +97,20 @@ impl WorkbenchModel {
         }
     }
 
+    fn rebuild_virtual_dirs(&mut self) {
+        self.virtual_dirs = self
+            .mount_stack
+            .as_ref()
+            .map(|s| synthesize_virtual_dirs(s.current().entries()))
+            .unwrap_or_default();
+    }
+
     pub fn open_source(&mut self, source: ArchiveSource) -> zipr_core::Result<()> {
         let container = self.registry.open_source(source, self.password.as_deref())?;
         self.mount_stack = Some(VfsMountStack::new(container));
         self.current_dir.clear();
         self.search_query.clear();
+        self.rebuild_virtual_dirs();
         self.refresh_rows();
         self.select_first_visible();
         Ok(())
@@ -69,7 +118,7 @@ impl WorkbenchModel {
 
     pub fn dive_into_entry(&mut self, entry: &VfsEntry) -> zipr_core::Result<()> {
         if entry.is_dir {
-            self.current_dir = entry.path.clone();
+            self.current_dir = entry.path.trim_end_matches('/').to_string();
             self.refresh_rows();
             self.select_first_visible();
             return Ok(());
@@ -90,6 +139,7 @@ impl WorkbenchModel {
         }
         self.current_dir.clear();
         self.search_query.clear();
+        self.rebuild_virtual_dirs();
         self.refresh_rows();
         self.select_first_visible();
         Ok(())
@@ -99,6 +149,7 @@ impl WorkbenchModel {
         if let Some(stack) = &mut self.mount_stack {
             stack.pop_to(depth);
             self.current_dir.clear();
+            self.rebuild_virtual_dirs();
             self.refresh_rows();
             self.select_first_visible();
         }
@@ -106,29 +157,27 @@ impl WorkbenchModel {
 
     pub fn refresh_rows(&mut self) {
         let Some(stack) = &self.mount_stack else {
-            self.filtered_indices.clear();
+            self.filtered_entries.clear();
             return;
         };
         let entries = stack.current().entries();
         let q = self.search_query.trim().to_ascii_lowercase();
-        let mut indices: Vec<usize> = entries
+        let cur = self.current_dir.trim_end_matches('/');
+        let mut items: Vec<VfsEntry> = entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| {
+            .chain(self.virtual_dirs.iter())
+            .filter(|e| {
                 if !q.is_empty() {
                     return e.path.to_ascii_lowercase().contains(&q);
                 }
-                e.parent == self.current_dir
+                e.parent.trim_end_matches('/') == cur
             })
-            .map(|(i, _)| i)
+            .cloned()
             .collect();
 
         let asc = self.sort_asc;
         let col = self.sort_col;
-        indices.sort_by(|&a, &b| {
-            let ea = &entries[a];
-            let eb = &entries[b];
-            // Directories first
+        items.sort_by(|ea, eb| {
             let dir_ord = eb.is_dir.cmp(&ea.is_dir);
             if dir_ord != std::cmp::Ordering::Equal {
                 return dir_ord;
@@ -146,14 +195,11 @@ impl WorkbenchModel {
             if asc { ord } else { ord.reverse() }
         });
 
-        self.filtered_indices = indices;
+        self.filtered_entries = items;
     }
 
     pub fn select_first_visible(&mut self) {
-        if let Some(&idx) = self.filtered_indices.first()
-            && let Some(stack) = &self.mount_stack
-            && let Some(e) = stack.current().entries().get(idx)
-        {
+        if let Some(e) = self.filtered_entries.first().cloned() {
             self.select_entry(e.id);
         } else {
             self.selected_entry_id = None;
@@ -168,7 +214,13 @@ impl WorkbenchModel {
             return;
         };
         let container = stack.current().clone();
-        let Some(entry) = container.entries().iter().find(|e| e.id == entry_id).cloned() else {
+        let entry = container
+            .entries()
+            .iter()
+            .chain(self.virtual_dirs.iter())
+            .find(|e| e.id == entry_id)
+            .cloned();
+        let Some(entry) = entry else {
             self.preview = None;
             return;
         };
@@ -192,14 +244,7 @@ impl WorkbenchModel {
     }
 
     pub fn visible_entries(&self) -> Vec<VfsEntry> {
-        let Some(stack) = &self.mount_stack else {
-            return Vec::new();
-        };
-        let all = stack.current().entries();
-        self.filtered_indices
-            .iter()
-            .filter_map(|&i| all.get(i).cloned())
-            .collect()
+        self.filtered_entries.clone()
     }
 
     pub fn breadcrumbs(&self) -> Vec<(usize, String, FormatId)> {
@@ -246,7 +291,13 @@ mod tests {
         model
             .open_source(ArchiveSource::from_bytes("demo.zipr", bytes))
             .unwrap();
-        assert_eq!(model.visible_entries().len(), 1); // README.md at root
+        let root_items = model.visible_entries();
+        assert_eq!(root_items.len(), 2); // synthesized src/ dir + README.md
+        let src_dir = root_items.iter().find(|e| e.name == "src" && e.is_dir).unwrap().clone();
+        model.dive_into_entry(&src_dir).unwrap();
+        assert_eq!(model.visible_entries().len(), 1);
+        assert_eq!(model.visible_entries()[0].name, "main.rs");
+
         model.search_query = "main.rs".into();
         model.refresh_rows();
         assert_eq!(model.visible_entries().len(), 1);

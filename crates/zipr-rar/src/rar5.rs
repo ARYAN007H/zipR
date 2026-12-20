@@ -10,7 +10,7 @@ use zipr_codecs::{
     decrypt_aes256_cbc_nopad, derive_rar5_keys, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32,
 };
 #[cfg(unix)]
-use zipr_core::set_file_permissions_safe;
+use zipr_core::{set_file_mtime_safe, set_file_permissions_safe};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ExtractOptions, ExtractSummary, FormatId,
     ProgressUpdate, Result, VfsEntry, ZiprError, has_duplicate_target_paths,
@@ -753,6 +753,7 @@ impl ArchiveContainer for Rar5Container {
             {
                 set_file_permissions_safe(&f, mode);
             }
+            set_file_mtime_safe(&f, entry.modified_unix);
             let len = data.len() as u64;
             let done_b = processed_bytes.fetch_add(len, Ordering::Relaxed) + len;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;

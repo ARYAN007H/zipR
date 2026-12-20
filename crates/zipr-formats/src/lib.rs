@@ -1816,15 +1816,31 @@ pub enum PackFormat {
     TarGz,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackOptions {
+    pub ignore_errors: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PackSummary {
     pub files: usize,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
     pub elapsed_ms: u64,
+    pub skipped_entries: usize,
+    pub warnings: Vec<String>,
 }
 
 pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<PackSummary> {
+    pack_directory_with_options(src, dest, format, &PackOptions::default())
+}
+
+pub fn pack_directory_with_options(
+    src: &Path,
+    dest: &Path,
+    format: PackFormat,
+    pack_opts: &PackOptions,
+) -> Result<PackSummary> {
     let start = Instant::now();
     let base = if src.is_file() {
         src.parent().unwrap_or_else(|| Path::new("."))
@@ -1841,43 +1857,85 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         permissions: Option<u32>,
     }
 
-    let walk_items: Vec<WalkItem> = WalkDir::new(src)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter_map(|entry| {
-            if entry.file_type().is_symlink() {
-                return None;
+    let mut walk_items: Vec<WalkItem> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut skipped_entries: usize = 0;
+
+    for entry_res in WalkDir::new(src) {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                let bad_path = err
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| src.display().to_string());
+                if pack_opts.ignore_errors {
+                    skipped_entries += 1;
+                    warnings.push(format!("skipped unreadable path '{bad_path}': {err}"));
+                    continue;
+                }
+                return Err(ZiprError::Io(io::Error::new(
+                    err.io_error()
+                        .map(|e| e.kind())
+                        .unwrap_or(ErrorKind::PermissionDenied),
+                    format!("failed to read '{bad_path}': {err}"),
+                )));
             }
-            let path = entry.path();
-            let rel = path.strip_prefix(base).unwrap_or(path);
-            let rel_str = normalize_vfs_path(&rel.to_string_lossy());
-            if rel_str.is_empty() {
-                return None;
-            }
-            let is_dir = entry.file_type().is_dir();
-            let meta = entry.metadata().ok();
-            let modified_unix = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
-            #[cfg(unix)]
-            let permissions = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.as_ref().map(|m| m.permissions().mode() & 0o777)
+        };
+        let path = entry.path();
+        let rel = path.strip_prefix(base).unwrap_or(path);
+        let rel_str = normalize_vfs_path(&rel.to_string_lossy());
+        if entry.file_type().is_symlink() {
+            skipped_entries += 1;
+            let label = if rel_str.is_empty() {
+                path.display().to_string()
+            } else {
+                rel_str
             };
-            #[cfg(not(unix))]
-            let permissions = None;
-            Some(WalkItem {
-                path: path.to_path_buf(),
-                vfs_path: rel_str,
-                is_dir,
-                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                modified_unix,
-                permissions,
-            })
-        })
-        .collect();
+            warnings.push(format!("skipped symlink: {label}"));
+            continue;
+        }
+        if rel_str.is_empty() {
+            continue;
+        }
+        let is_dir = entry.file_type().is_dir();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                if pack_opts.ignore_errors {
+                    skipped_entries += 1;
+                    warnings.push(format!("skipped '{rel_str}' (metadata error): {err}"));
+                    continue;
+                }
+                return Err(ZiprError::Io(io::Error::new(
+                    err.io_error()
+                        .map(|e| e.kind())
+                        .unwrap_or(ErrorKind::Other),
+                    format!("failed to read metadata for '{rel_str}': {err}"),
+                )));
+            }
+        };
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let permissions = None;
+        walk_items.push(WalkItem {
+            path: path.to_path_buf(),
+            vfs_path: rel_str,
+            is_dir,
+            size: meta.len(),
+            modified_unix,
+            permissions,
+        });
+    }
 
     let file_count = walk_items.iter().filter(|i| !i.is_dir).count();
 
@@ -1900,6 +1958,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
             raw_bytes: stats.raw_bytes,
             packed_bytes: stats.packed_bytes,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            skipped_entries,
+            warnings,
         });
     }
 
@@ -1913,7 +1973,20 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
     let append_tar_entries = |writer: &mut dyn Write| -> Result<()> {
         let mut builder = tar::Builder::new(writer);
         for item in &walk_items {
-            if !item.is_dir {
+            if item.is_dir {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(tar::EntryType::Directory);
+                hdr.set_size(0);
+                hdr.set_mode(item.permissions.unwrap_or(0o755));
+                if let Some(mtime) = item.modified_unix
+                    && mtime >= 0
+                {
+                    hdr.set_mtime(mtime as u64);
+                }
+                hdr.set_cksum();
+                let dir_path = format!("{}/", item.vfs_path.trim_end_matches('/'));
+                builder.append_data(&mut hdr, &dir_path, io::empty())?;
+            } else {
                 let f = fs::File::open(&item.path)?;
                 let len = f.metadata()?.len();
                 let mut hdr = tar::Header::new_gnu();
@@ -1956,6 +2029,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
             })
         }
         PackFormat::SevenZ => {
@@ -1964,10 +2039,23 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 message: e.to_string(),
             })?;
             for item in &walk_items {
-                if !item.is_dir {
+                if item.is_dir {
+                    let ae = sevenz_rust2::ArchiveEntry::from_path(
+                        &item.path,
+                        item.vfs_path.clone(),
+                    );
+                    sz.push_archive_entry(ae, None::<io::Empty>)
+                        .map_err(|e| ZiprError::Codec {
+                            codec: "7z".into(),
+                            message: e.to_string(),
+                        })?;
+                } else {
                     let f = fs::File::open(&item.path)?;
                     let len = f.metadata()?.len();
-                    let mut ae = sevenz_rust2::ArchiveEntry::new_file(&item.vfs_path);
+                    let mut ae = sevenz_rust2::ArchiveEntry::from_path(
+                        &item.path,
+                        item.vfs_path.clone(),
+                    );
                     ae.size = len;
                     sz.push_archive_entry(
                         ae,
@@ -1989,6 +2077,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
             })
         }
         PackFormat::Tar => {
@@ -2003,6 +2093,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
             })
         }
         PackFormat::TarZstd => {
@@ -2022,6 +2114,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
             })
         }
         PackFormat::TarGz => {
@@ -2040,6 +2134,8 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
             })
         }
     }
