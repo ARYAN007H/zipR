@@ -3482,7 +3482,7 @@ mod chaos_and_security_tests {
     #[test]
     fn single_stream_preview_does_not_decode_entire_payload() {
         let big = b"A".repeat(256 * 1024);
-        let gz = compress_gzip(&big).unwrap();
+        let gz = compress_gzip(&big, 6).unwrap();
         let c = core_archives::SingleStreamContainer::open(
             FormatId::Gzip,
             ArchiveSource::from_bytes("big.txt.gz", gz),
