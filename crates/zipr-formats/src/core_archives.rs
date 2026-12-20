@@ -2101,3 +2101,284 @@ fn decode_pem_or_base64(raw: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+/// Returns true if the filename indicates a compound compressed tar archive.
+#[inline]
+pub fn is_compound_tar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tar.gz",
+        ".tgz",
+        ".tar.xz",
+        ".txz",
+        ".tar.zst",
+        ".tzst",
+        ".tar.bz2",
+        ".tbz2",
+        ".tbz",
+        ".tar.lz4",
+        ".tar.lzma",
+        ".tar.br",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns true if the first 512 decoded bytes look like a valid POSIX/GNU tar header.
+#[inline]
+fn looks_like_tar_header(hdr: &[u8]) -> bool {
+    if hdr.len() < 512 {
+        return false;
+    }
+    if &hdr[257..262] != b"ustar" {
+        return false;
+    }
+    let Some(expected_chk) = parse_tar_octal(&hdr[148..156]) else {
+        return false;
+    };
+    let mut sum: u32 = 8 * (b' ' as u32);
+    for &b in &hdr[0..148] {
+        sum += b as u32;
+    }
+    for &b in &hdr[156..512] {
+        sum += b as u32;
+    }
+    sum as u64 == expected_chk
+}
+
+/// Streaming compound compressed-TAR container (`.tar.gz`, `.tgz`, `.tar.xz`, `.txz`,
+/// `.tar.zst`, `.tzst`, `.tar.bz2`, `.tbz2`, `.tar.lz4`, `.tar.lzma`, `.tar.br`).
+/// Lists and extracts entries directly from the decompression stream with bounded RAM.
+pub struct CompoundTarContainer {
+    format: FormatId,
+    source: ArchiveSource,
+    entries: Vec<VfsEntry>,
+    is_special: Vec<bool>,
+}
+
+impl CompoundTarContainer {
+    /// Attempts to open `source` as a streaming compound tar archive.
+    /// Returns `Ok(None)` when the decompressed stream does not start with a valid tar header.
+    pub fn try_open(format: FormatId, source: ArchiveSource) -> Result<Option<Self>> {
+        if !matches!(
+            format,
+            FormatId::Gzip
+                | FormatId::Xz
+                | FormatId::Lzma
+                | FormatId::Bzip2
+                | FormatId::Zstd
+                | FormatId::Brotli
+                | FormatId::Lz4
+        ) {
+            return Ok(None);
+        }
+        let raw = source.as_bytes();
+        // Fast magic check on first 512 decoded bytes before scanning the full stream.
+        let mut sniff = [0u8; 512];
+        let mut read_total = 0usize;
+        {
+            let Ok(mut reader) = open_stream_reader(format, raw) else {
+                return Ok(None);
+            };
+            while read_total < 512 {
+                match reader.read(&mut sniff[read_total..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_total += n,
+                    Err(_) => return Ok(None),
+                }
+            }
+        }
+        if !looks_like_tar_header(&sniff[..read_total]) {
+            return Ok(None);
+        }
+
+        let reader = open_stream_reader(format, raw)?;
+        let mut tar = TarArchive::new(reader);
+        let mut entries = Vec::new();
+        let mut is_special = Vec::new();
+        let iter = match tar.entries() {
+            Ok(it) => it,
+            Err(_) => return Ok(None),
+        };
+        for (i, item) in iter.enumerate() {
+            let entry = match item {
+                Ok(e) => e,
+                Err(_) => return Ok(None),
+            };
+            let path = entry
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| format!("entry_{i}"));
+            let entry_type = entry.header().entry_type();
+            let is_dir = entry_type.is_dir();
+            let special = entry_type.is_hard_link()
+                || entry_type.is_fifo()
+                || entry_type.is_block_special()
+                || entry_type.is_character_special();
+            let size = if is_dir || special { 0 } else { entry.size() };
+            let mut vfs = VfsEntry::from_raw_path(i as u64, &path, is_dir);
+            vfs.size = size;
+            vfs.packed_size = size;
+            vfs.codec = match format {
+                FormatId::Gzip => CodecId::Deflate,
+                FormatId::Xz => CodecId::Lzma2,
+                FormatId::Lzma => CodecId::Lzma,
+                FormatId::Bzip2 => CodecId::Bzip2,
+                FormatId::Zstd => CodecId::Zstd,
+                FormatId::Brotli => CodecId::Brotli,
+                FormatId::Lz4 => CodecId::Lz4,
+                _ => CodecId::Store,
+            };
+            vfs.modified_unix = entry.header().mtime().ok().map(|m| m as i64);
+            vfs.permissions = entry.header().mode().ok();
+            vfs.is_symlink = entry_type.is_symlink();
+            if let Ok(Some(link)) = entry.link_name() {
+                vfs.symlink_target = Some(link.to_string_lossy().into_owned());
+            }
+            entries.push(vfs);
+            is_special.push(special);
+        }
+        Ok(Some(Self {
+            format,
+            source,
+            entries,
+            is_special,
+        }))
+    }
+}
+
+impl ArchiveContainer for CompoundTarContainer {
+    fn format(&self) -> FormatId {
+        self.format
+    }
+
+    fn source_name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let target_idx = entry_id as usize;
+        let meta = self
+            .entries
+            .get(target_idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if meta.is_dir || meta.is_symlink || self.is_special.get(target_idx).copied().unwrap_or(false)
+        {
+            return Ok(Vec::new());
+        }
+        let reader = open_stream_reader(self.format, self.source.as_bytes())?;
+        let mut tar = TarArchive::new(reader);
+        let iter = tar
+            .entries()
+            .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+        for (i, item) in iter.enumerate() {
+            let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+            if i == target_idx {
+                return Ok(read_to_end_capped(entry, max_bytes)?);
+            }
+        }
+        Err(ZiprError::EntryNotFound(entry_id.to_string()))
+    }
+
+    fn extract_to(
+        &self,
+        options: &ExtractOptions,
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+    ) -> Result<ExtractSummary> {
+        let start = Instant::now();
+        let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
+        let mut targets_by_id: HashMap<u64, PathBuf> =
+            HashMap::with_capacity(file_targets.len());
+        for (entry, path) in file_targets {
+            targets_by_id.insert(entry.id, path);
+        }
+        let total_files = targets_by_id.len() as u64;
+        let total_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| targets_by_id.contains_key(&e.id))
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
+        let bomb_guard = BombGuard::new(options.bomb_limits);
+        let packed_size = self.source.len() as u64;
+        let mut files_extracted = 0u64;
+        let mut bytes_written = 0u64;
+        let mut skipped = 0u64;
+
+        let reader = open_stream_reader(self.format, self.source.as_bytes())?;
+        let mut tar = TarArchive::new(reader);
+        let iter = tar
+            .entries()
+            .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+        for (i, item) in iter.enumerate() {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+            let id = i as u64;
+            let Some(target_ref) = targets_by_id.remove(&id) else {
+                continue;
+            };
+            if self.is_special.get(i).copied().unwrap_or(false) {
+                skipped += 1;
+                continue;
+            }
+            let vfs = &self.entries[i];
+            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                skipped += 1;
+                continue;
+            }
+            bomb_guard.record_file()?;
+            let written_opt = stream_to_target_with_guard(
+                entry,
+                &target_ref,
+                &vfs.path,
+                vfs.permissions,
+                vfs.modified_unix,
+                packed_size,
+                Some(vfs.size),
+                Some(vfs.size),
+                None,
+                options,
+                &bomb_guard,
+            )?;
+            match written_opt {
+                Some(w) => {
+                    bytes_written = bytes_written.saturating_add(w);
+                    files_extracted += 1;
+                    if let Some(tx) = progress
+                        && (files_extracted.is_multiple_of(64) || files_extracted == total_files)
+                    {
+                        let _ = tx.try_send(ProgressUpdate {
+                            completed_files: files_extracted,
+                            total_files,
+                            processed_bytes: bytes_written,
+                            total_bytes,
+                            current_entry: vfs.path.clone(),
+                        });
+                    }
+                }
+                None => skipped += 1,
+            }
+            if targets_by_id.is_empty() {
+                break;
+            }
+        }
+
+        Ok(ExtractSummary {
+            files_extracted,
+            dirs_created,
+            bytes_written,
+            skipped,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}

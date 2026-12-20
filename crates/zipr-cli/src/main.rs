@@ -175,6 +175,8 @@ enum Commands {
         overwrite: bool,
         #[arg(short = 'n', long = "skip-existing", help = "Skip existing files without overwriting")]
         skip_existing: bool,
+        #[arg(long, help = "Do not auto-unwrap compound compressed tar archives (.tar.gz, .tar.xz, etc.)")]
+        no_unwrap_tar: bool,
         #[arg(value_name = "ENTRY", help = "Optional entry paths or directory prefixes to extract")]
         entries: Vec<String>,
     },
@@ -346,6 +348,7 @@ fn main() -> Result<()> {
             conflict,
             overwrite,
             skip_existing,
+            no_unwrap_tar,
             entries,
         } => {
             use std::io::IsTerminal;
@@ -381,7 +384,11 @@ fn main() -> Result<()> {
                 let src = ArchiveSource::open_file(&archive)?;
                 registry.extract_recursive(src, &opts, max_depth, None)?
             } else {
-                let container = registry.open_path(&archive, opts.password.as_deref())?;
+                let container = if no_unwrap_tar {
+                    registry.open_path_raw(&archive, opts.password.as_deref())?
+                } else {
+                    registry.open_path(&archive, opts.password.as_deref())?
+                };
                 if !entries.is_empty() {
                     let needles: Vec<String> = entries
                         .iter()
