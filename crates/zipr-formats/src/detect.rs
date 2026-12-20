@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use zipr_core::{FormatId, Result, ZiprError};
+use zipr_core::{FormatId, FormatSupport, Result, ZiprError};
 use zipr_format::{ZIPR_FOOTER_MAGIC, ZIPR_HEADER_MAGIC};
 use zipr_rar::{RAR4_MAGIC, RAR5_MAGIC};
 
@@ -310,6 +310,11 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
 
 /// Fast check used during recursive nested extraction: avoid misclassifying random text/PNG/ELF as nested archives.
 pub fn is_extractable_nested_archive(filename: &str, bytes: &[u8]) -> Option<FormatId> {
+    let candidate = detect_nested_archive_candidate(filename, bytes)?;
+    (candidate.support() != FormatSupport::IdentifyOnly).then_some(candidate)
+}
+
+fn detect_nested_archive_candidate(filename: &str, bytes: &[u8]) -> Option<FormatId> {
     if bytes.len() < 16 {
         return None;
     }

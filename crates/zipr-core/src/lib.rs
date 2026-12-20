@@ -4,7 +4,7 @@ pub mod preview;
 pub mod vfs;
 
 pub use error::{Result, ZiprError};
-pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId};
+pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId, FormatSupport};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
     ArchiveContainer, ArchiveSource, ArchiveStats, ConflictPolicy, ExtractOptions, ExtractSummary,
@@ -41,6 +41,30 @@ mod tests {
         assert!(all.contains(&FormatId::Rar5));
         assert!(all.contains(&FormatId::Ntfs));
         assert!(all.contains(&FormatId::SquashFs));
+    }
+
+    #[test]
+    fn format_capability_tiers_partition_all_formats() {
+        let all = FormatId::all();
+        assert_eq!(all.len(), 59);
+
+        let mut full = 0usize;
+        let mut extract_only = 0usize;
+        let mut identify_only = 0usize;
+        for &fmt in all {
+            let d = fmt.descriptor();
+            assert_eq!(d.support, fmt.support());
+            assert_eq!(d.can_read, d.support != FormatSupport::IdentifyOnly);
+            assert_eq!(d.can_write, d.support == FormatSupport::Full);
+            match d.support {
+                FormatSupport::Full => full += 1,
+                FormatSupport::ExtractOnly => extract_only += 1,
+                FormatSupport::IdentifyOnly => identify_only += 1,
+            }
+        }
+        assert_eq!(full, 6);
+        assert_eq!(extract_only, 34);
+        assert_eq!(identify_only, 19);
     }
 
     #[test]

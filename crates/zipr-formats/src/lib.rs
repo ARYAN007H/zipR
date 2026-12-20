@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 use zipr_codecs::{compress_bytes, compress_gzip, crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs, normalize_vfs_path,
+    FormatId, FormatSupport, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs, normalize_vfs_path,
     open_or_replace_safe_file, open_target_for_policy, read_to_end_capped, sanitize_extract_path,
     set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
 };
@@ -42,6 +42,12 @@ impl ZiprRegistry {
         password: Option<&str>,
     ) -> Result<Arc<dyn ArchiveContainer>> {
         let format = detect_format(source.as_bytes(), Some(source.name()))?;
+        if format.support() == FormatSupport::IdentifyOnly {
+            return Err(ZiprError::UnsupportedFormat(format!(
+                "{} is currently identify-only; extraction is not yet implemented",
+                format.descriptor().name
+            )));
+        }
         match format {
             FormatId::Zipr => Ok(Arc::new(ZiprContainer::open(source)?)),
             FormatId::Zip => Ok(Arc::new(core_archives::ZipContainer::open(source)?)),
@@ -2819,6 +2825,149 @@ mod chaos_and_security_tests {
                 true
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn identify_only_formats_and_dynamic_vhd_return_unsupported_not_fake_txt() {
+        let reg = ZiprRegistry;
+
+        let mut ext = vec![0u8; 2048];
+        ext[1080] = 0x53;
+        ext[1081] = 0xEF;
+
+        let mut squashfs = vec![0u8; 128];
+        squashfs[0..4].copy_from_slice(b"hsqs");
+
+        let mut qcow2 = vec![0u8; 128];
+        qcow2[0..4].copy_from_slice(b"QFI\xFB");
+
+        let mut wim = vec![0u8; 256];
+        wim[0..8].copy_from_slice(b"MSWIM\0\0\0");
+
+        let mut chm = vec![0u8; 128];
+        chm[0..8].copy_from_slice(b"ITSF\x03\0\0\0");
+
+        let mut xar = vec![0u8; 128];
+        xar[0..4].copy_from_slice(b"xar!");
+
+        let mut dmg = vec![0u8; 1024];
+        dmg[512..516].copy_from_slice(b"koly");
+
+        let mut udf = vec![0u8; 0x8806];
+        udf[0x8801..0x8806].copy_from_slice(b"NSR02");
+
+        let mut hfs = vec![0u8; 2048];
+        hfs[1024..1026].copy_from_slice(b"H+");
+
+        let mut apfs = vec![0u8; 64];
+        apfs[32..36].copy_from_slice(b"NXSB");
+
+        let mut cramfs = vec![0u8; 64];
+        cramfs[0..4].copy_from_slice(&0x28CD_3D45u32.to_le_bytes());
+
+        let mut vhdx = vec![0u8; 128];
+        vhdx[0..8].copy_from_slice(b"vhdxfile");
+
+        let mut vdi = vec![0u8; 128];
+        vdi[64..68].copy_from_slice(b"\x7F\x10\xDA\xBE");
+
+        let mut vmdk = vec![0u8; 128];
+        vmdk[0..4].copy_from_slice(b"KDMV");
+
+        let mut uefi = vec![0u8; 64];
+        uefi[40..44].copy_from_slice(b"_FVH");
+
+        let mut avb = vec![0u8; 64];
+        avb[0..4].copy_from_slice(b"AVB0");
+
+        let mut lvm = vec![0u8; 1024];
+        lvm[512..520].copy_from_slice(b"LABELONE");
+
+        let mut lp = vec![0u8; 4608];
+        lp[4096..4100].copy_from_slice(&0x414C_5030u32.to_le_bytes());
+
+        let mut nsis = vec![0u8; 1024];
+        nsis[0..2].copy_from_slice(b"MZ");
+        nsis[512 + 4..512 + 20].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
+
+        let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
+            ("disk.ext4", FormatId::Ext, ext),
+            ("disk.sqfs", FormatId::SquashFs, squashfs),
+            ("disk.qcow2", FormatId::Qcow2, qcow2),
+            ("install.wim", FormatId::Wim, wim),
+            ("help.chm", FormatId::Chm, chm),
+            ("pkg.xar", FormatId::Xar, xar),
+            ("disk.dmg", FormatId::Dmg, dmg),
+            ("disc.udf", FormatId::Udf, udf),
+            ("disk.hfs", FormatId::Hfs, hfs),
+            ("disk.apfs", FormatId::Apfs, apfs),
+            ("disk.cramfs", FormatId::CramFs, cramfs),
+            ("disk.vhdx", FormatId::Vhdx, vhdx),
+            ("disk.vdi", FormatId::Vdi, vdi),
+            ("disk.vmdk", FormatId::Vmdk, vmdk),
+            ("fw.fd", FormatId::Uefi, uefi),
+            ("boot.avb", FormatId::Avb, avb),
+            ("disk.lvm", FormatId::Lvm, lvm),
+            ("super.img", FormatId::Lp, lp),
+            ("setup.exe", FormatId::Nsis, nsis),
+        ];
+        assert_eq!(cases.len(), 19);
+        for (name, expected, bytes) in cases {
+            let detected = detect_format(&bytes, Some(name)).unwrap();
+            assert_eq!(
+                detected, expected,
+                "detect_format must identify {expected:?}"
+            );
+            assert_eq!(expected.support(), FormatSupport::IdentifyOnly);
+            let err = reg
+                .open_source(ArchiveSource::from_bytes(name, bytes), None)
+                .err()
+                .unwrap_or_else(|| panic!("{name} must not open as an extractable container"));
+            assert!(
+                matches!(err, ZiprError::UnsupportedFormat(_)),
+                "{name} returned {err:?} instead of UnsupportedFormat"
+            );
+        }
+
+        // Dynamic VHD (disk_type == 3) must be identified then rejected, not faked as text.
+        let mut dynamic_vhd = vec![0u8; 1024];
+        dynamic_vhd[512..520].copy_from_slice(b"conectix");
+        dynamic_vhd[512 + 48..512 + 56].copy_from_slice(&512u64.to_be_bytes());
+        dynamic_vhd[512 + 60..512 + 64].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            detect_format(&dynamic_vhd, Some("dynamic.vhd")).unwrap(),
+            FormatId::Vhd
+        );
+        let err = reg
+            .open_source(ArchiveSource::from_bytes("dynamic.vhd", dynamic_vhd), None)
+            .err()
+            .expect("dynamic VHD must be rejected");
+        assert!(
+            matches!(&err, ZiprError::UnsupportedFormat(msg) if msg.contains("only fixed VHD")),
+            "unexpected dynamic VHD error: {err:?}"
+        );
+
+        // Fixed VHD (disk_type == 2) must still open and extract exact raw bytes.
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let mut fixed_vhd = payload.clone();
+        fixed_vhd.resize(1024, 0);
+        fixed_vhd[512..520].copy_from_slice(b"conectix");
+        fixed_vhd[512 + 48..512 + 56].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        fixed_vhd[512 + 60..512 + 64].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(
+            detect_format(&fixed_vhd, Some("fixed.vhd")).unwrap(),
+            FormatId::Vhd
+        );
+        let fixed = reg
+            .open_source(ArchiveSource::from_bytes("fixed.vhd", fixed_vhd), None)
+            .expect("fixed VHD must still open");
+        assert_eq!(fixed.entries().len(), 1);
+        assert_eq!(fixed.entries()[0].path, "disk0.img");
+        assert_eq!(
+            fixed.read_entry_bytes(0, None, None).unwrap(),
+            payload,
+            "fixed VHD must extract exact raw bytes"
         );
     }
 }

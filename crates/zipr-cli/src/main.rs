@@ -5,11 +5,11 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use zipr_codecs::run_live_benchmark;
 use zipr_core::{
-    ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, PreviewKind, classify_preview,
-    human_size,
+    ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, FormatSupport, PreviewKind,
+    classify_preview, human_size,
 };
 use zipr_format::ZiprPackOptions;
-use zipr_formats::{PackFormat, ZiprRegistry, pack_directory};
+use zipr_formats::{PackFormat, ZiprRegistry, detect_format, pack_directory};
 
 #[derive(Parser)]
 #[command(
@@ -98,6 +98,8 @@ enum Commands {
         password: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, help = "Identify format and capability tier without opening entries")]
+        identify: bool,
     },
     /// Extract entries in parallel using Rayon & SIMD codecs
     Extract {
@@ -186,7 +188,27 @@ fn main() -> Result<()> {
             archive,
             password,
             json,
+            identify,
         } => {
+            if identify {
+                let source = ArchiveSource::open_file(&archive)?;
+                let fmt = detect_format(source.as_bytes(), Some(source.name()))?;
+                let desc = fmt.descriptor();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                } else {
+                    println!(
+                        "{} ({}) [{}]",
+                        sanitize_terminal_text(source.name(), false),
+                        desc.name,
+                        desc.support.label()
+                    );
+                    println!("Category: {:?}", desc.category);
+                    println!("Extensions: {}", desc.extensions.join(", "));
+                    println!("Notes: {}", desc.notes);
+                }
+                return Ok(());
+            }
             let container = registry.open_path(&archive, password.as_deref())?;
             if json {
                 let stats = container.stats();
@@ -375,11 +397,30 @@ fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&descs)?);
             } else {
-                println!("zipR Format Matrix ({} supported formats):", descs.len());
+                let full_count = descs
+                    .iter()
+                    .filter(|d| d.support == FormatSupport::Full)
+                    .count();
+                let extract_only_count = descs
+                    .iter()
+                    .filter(|d| d.support == FormatSupport::ExtractOnly)
+                    .count();
+                let identify_only_count = descs
+                    .iter()
+                    .filter(|d| d.support == FormatSupport::IdentifyOnly)
+                    .count();
+                println!(
+                    "zipR Format Matrix ({} recognized: {} full, {} extract-only, {} identify-only):",
+                    descs.len(),
+                    full_count,
+                    extract_only_count,
+                    identify_only_count
+                );
                 for d in descs {
                     println!(
-                        "  {:<28} [{:?}] {}",
+                        "  {:<28} [{:<12}] [{:?}] {}",
                         d.name,
+                        d.support.label(),
                         d.category,
                         d.extensions.join(", ")
                     );
