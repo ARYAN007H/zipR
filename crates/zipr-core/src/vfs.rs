@@ -353,6 +353,7 @@ pub struct ExtractOptions {
     pub verify_checksums: bool,
     pub preserve_permissions: bool,
     pub selected_ids: Option<Vec<u64>>,
+    pub strip_components: usize,
     pub cancel_flag: Arc<AtomicBool>,
     pub bomb_limits: BombLimits,
 }
@@ -366,6 +367,7 @@ impl ExtractOptions {
             verify_checksums: true,
             preserve_permissions: cfg!(unix),
             selected_ids: None,
+            strip_components: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             bomb_limits: BombLimits::default(),
         }
@@ -458,6 +460,53 @@ pub trait ArchiveContainer: Send + Sync {
     /// Optional zero-copy borrow of an unencrypted Store entry payload backed by mmap/memory.
     fn try_borrow_store_slice(&self, _entry_id: u64) -> Option<&[u8]> {
         None
+    }
+
+    /// Zero-disk integrity verification across all non-directory entries.
+    /// Returns `(verified_files, verified_bytes)`. Containers should override this
+    /// to avoid O(N^2) re-decompression on streaming/solid archives and to run in parallel.
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        let mut verified_files = 0u64;
+        let mut verified_bytes = 0u64;
+        for entry in self.entries() {
+            if entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            let verify_slice = |data: &[u8]| -> Result<()> {
+                if let Some(expected_crc) = entry.crc32 {
+                    let actual_crc = crc32fast::hash(data);
+                    if actual_crc != expected_crc {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: format!("{expected_crc:08x}"),
+                            actual: format!("{actual_crc:08x}"),
+                        });
+                    }
+                }
+                if let Some(expected_b3) = entry.blake3 {
+                    let actual_b3 = *blake3::hash(data).as_bytes();
+                    if actual_b3 != expected_b3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: entry.path.clone(),
+                            expected: hex_prefix(&expected_b3),
+                            actual: hex_prefix(&actual_b3),
+                        });
+                    }
+                }
+                Ok(())
+            };
+            let len = if let Some(slice) = self.try_borrow_store_slice(entry.id) {
+                verify_slice(slice)?;
+                slice.len() as u64
+            } else {
+                let data = self.read_entry_bytes(entry.id, password, None)?;
+                verify_slice(&data)?;
+                data.len() as u64
+            };
+            verified_files += 1;
+            verified_bytes = verified_bytes.saturating_add(len);
+        }
+        Ok((verified_files, verified_bytes))
     }
 
     /// High-throughput parallel extraction: deduplicates and pre-creates parent directories
@@ -988,6 +1037,28 @@ pub fn is_clean_rel_vfs(path: &str) -> bool {
     !has_unsafe_path_chars(path) && is_clean_rel_vfs_inner(path, cfg!(windows))
 }
 
+/// Strips `count` leading path components from a normalized VFS path.
+/// Returns `None` if the path has `<= count` components.
+pub fn strip_vfs_components(path: &str, count: usize) -> Option<String> {
+    if count == 0 {
+        return Some(path.to_string());
+    }
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('/').filter(|p| !p.is_empty() && *p != ".");
+    for _ in 0..count {
+        parts.next()?;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.join("/"))
+    }
+}
+
 pub fn prepare_extract_targets<'a>(
     entries: &'a [VfsEntry],
     options: &ExtractOptions,
@@ -999,9 +1070,10 @@ pub fn prepare_extract_targets<'a>(
         .as_ref()
         .map(|ids| ids.iter().copied().collect());
 
-    let mut clean_dirs: HashSet<&'a str> = HashSet::new();
+    let mut clean_dirs: HashSet<String> = HashSet::new();
     let mut fallback_dirs: HashSet<PathBuf> = HashSet::new();
     let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(entries.len());
+    let mut file_rel_paths: Vec<String> = Vec::with_capacity(entries.len());
 
     for entry in entries {
         if let Some(set) = &filter_set
@@ -1012,44 +1084,62 @@ pub fn prepare_extract_targets<'a>(
         if entry.path.is_empty() || entry.is_symlink {
             continue;
         }
+        let eff_path_cow: std::borrow::Cow<'a, str> = if options.strip_components > 0 {
+            let norm = normalize_vfs_path(&entry.path);
+            let Some(stripped) = strip_vfs_components(&norm, options.strip_components) else {
+                continue;
+            };
+            // Preserve traversal detection on raw entries even when stripping components.
+            if entry.path.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(ZiprError::PathTraversal(PathBuf::from(&entry.path)));
+            }
+            std::borrow::Cow::Owned(stripped)
+        } else {
+            std::borrow::Cow::Borrowed(entry.path.as_str())
+        };
+        let eff_path = eff_path_cow.as_ref();
 
-        if is_clean_rel_vfs(&entry.path) {
+        if is_clean_rel_vfs(eff_path) {
             if entry.is_dir {
-                let mut cur = entry.path.trim_end_matches('/');
-                while !cur.is_empty() && clean_dirs.insert(cur) {
+                let mut cur = eff_path.trim_end_matches('/');
+                while !cur.is_empty() && !clean_dirs.contains(cur) {
+                    clean_dirs.insert(cur.to_string());
                     match cur.rfind('/') {
                         Some(pos) => cur = &cur[..pos],
                         None => break,
                     }
                 }
             } else {
-                if let Some(pos) = entry.path.rfind('/') {
-                    let mut cur = &entry.path[..pos];
-                    while !cur.is_empty() && clean_dirs.insert(cur) {
+                if let Some(pos) = eff_path.rfind('/') {
+                    let mut cur = &eff_path[..pos];
+                    while !cur.is_empty() && !clean_dirs.contains(cur) {
+                        clean_dirs.insert(cur.to_string());
                         match cur.rfind('/') {
                             Some(p2) => cur = &cur[..p2],
                             None => break,
                         }
                     }
                 }
-                file_targets.push((entry, options.dest_dir.join(&entry.path)));
+                file_rel_paths.push(eff_path.trim_end_matches('/').to_string());
+                file_targets.push((entry, options.dest_dir.join(eff_path)));
             }
         } else {
-            let target = sanitize_extract_path(&options.dest_dir, &entry.path)?;
+            let target = sanitize_extract_path(&options.dest_dir, eff_path)?;
             if entry.is_dir {
                 fallback_dirs.insert(target);
             } else {
                 if let Some(parent) = target.parent() {
                     fallback_dirs.insert(parent.to_path_buf());
                 }
+                file_rel_paths.push(eff_path.trim_end_matches('/').to_string());
                 file_targets.push((entry, target));
             }
         }
     }
 
     // Reject intra-archive directory/file path collisions cleanly instead of hitting EISDIR mid-write.
-    for (entry, target) in &file_targets {
-        if clean_dirs.contains(entry.path.trim_end_matches('/')) || fallback_dirs.contains(target) {
+    for ((entry, target), rel) in file_targets.iter().zip(file_rel_paths.iter()) {
+        if clean_dirs.contains(rel.as_str()) || fallback_dirs.contains(target) {
             return Err(ZiprError::CorruptHeader(format!(
                 "conflicting file and directory path in archive: {}",
                 entry.path
@@ -1059,7 +1149,7 @@ pub fn prepare_extract_targets<'a>(
 
     let mut dirs_created = 0u64;
     if !clean_dirs.is_empty() {
-        let mut sorted: Vec<&'a str> = clean_dirs.into_iter().collect();
+        let mut sorted: Vec<String> = clean_dirs.into_iter().collect();
         // Lexicographical order guarantees every parent precedes all of its descendants.
         sorted.sort_unstable();
         let mut dir_buf = options.dest_dir.clone();

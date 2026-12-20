@@ -47,6 +47,10 @@ enum OutFormat {
     TarZst,
     #[value(name = "tar.gz")]
     TarGz,
+    #[value(name = "tar.xz")]
+    TarXz,
+    #[value(name = "tar.bz2")]
+    TarBz2,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -73,6 +77,8 @@ impl OutFormat {
             OutFormat::Tar => "tar",
             OutFormat::TarZst => "tar.zst",
             OutFormat::TarGz => "tar.gz",
+            OutFormat::TarXz => "tar.xz",
+            OutFormat::TarBz2 => "tar.bz2",
         }
     }
 }
@@ -81,7 +87,7 @@ fn build_pack_format(
     format: OutFormat,
     codec: ZiprCodecChoice,
     password: Option<String>,
-    level: u32,
+    level: Option<u32>,
     no_dedup: bool,
 ) -> Result<PackFormat> {
     if password.is_some() && !matches!(format, OutFormat::Zipr) {
@@ -90,19 +96,19 @@ fn build_pack_format(
             format.label()
         );
     }
-    if !matches!(format, OutFormat::Zipr) {
-        if level != 3 {
-            eprintln!(
-                "warning: --level {level} is only configurable for --format zipr; using default level for `{}`",
-                format.label()
-            );
-        }
-        if !matches!(codec, ZiprCodecChoice::Zstd) {
-            eprintln!(
-                "warning: --codec is only configurable for --format zipr; ignoring for `{}`",
-                format.label()
-            );
-        }
+    if !matches!(format, OutFormat::Zipr) && !matches!(codec, ZiprCodecChoice::Zstd) {
+        eprintln!(
+            "warning: --codec is only configurable for --format zipr; ignoring for `{}`",
+            format.label()
+        );
+    }
+    if matches!(format, OutFormat::SevenZ | OutFormat::Tar)
+        && let Some(lv) = level
+    {
+        eprintln!(
+            "warning: --level {lv} is not configurable for --format {}; using default",
+            format.label()
+        );
     }
     let chosen_codec = match codec {
         ZiprCodecChoice::Zstd => CodecId::Zstd,
@@ -112,16 +118,18 @@ fn build_pack_format(
     Ok(match format {
         OutFormat::Zipr => PackFormat::Zipr(ZiprPackOptions {
             codec: chosen_codec,
-            level,
+            level: level.unwrap_or(3),
             deduplicate: !no_dedup,
             password,
             ..Default::default()
         }),
-        OutFormat::Zip => PackFormat::Zip,
+        OutFormat::Zip => PackFormat::Zip(level.unwrap_or(6)),
         OutFormat::SevenZ => PackFormat::SevenZ,
         OutFormat::Tar => PackFormat::Tar,
-        OutFormat::TarZst => PackFormat::TarZstd,
-        OutFormat::TarGz => PackFormat::TarGz,
+        OutFormat::TarZst => PackFormat::TarZstd(level.unwrap_or(3)),
+        OutFormat::TarGz => PackFormat::TarGz(level.unwrap_or(6)),
+        OutFormat::TarXz => PackFormat::TarXz(level.unwrap_or(6)),
+        OutFormat::TarBz2 => PackFormat::TarBz2(level.unwrap_or(6)),
     })
 }
 
@@ -177,10 +185,12 @@ enum Commands {
         skip_existing: bool,
         #[arg(long, help = "Do not auto-unwrap compound compressed tar archives (.tar.gz, .tar.xz, etc.)")]
         no_unwrap_tar: bool,
+        #[arg(long, default_value_t = 0, help = "Strip N leading path components from extracted entry paths")]
+        strip_components: usize,
         #[arg(value_name = "ENTRY", help = "Optional entry paths or directory prefixes to extract")]
         entries: Vec<String>,
     },
-    /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, or .tar.gz
+    /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2
     Pack {
         source: PathBuf,
         dest: PathBuf,
@@ -192,8 +202,8 @@ enum Commands {
         password: Option<String>,
         #[arg(long, help = "Read password from stdin instead of command-line args")]
         password_stdin: bool,
-        #[arg(short, long, default_value_t = 3)]
-        level: u32,
+        #[arg(short, long, help = "Compression level (format-specific default if omitted)")]
+        level: Option<u32>,
         #[arg(long)]
         no_dedup: bool,
         #[arg(long, help = "Warn and continue when directories or metadata cannot be read")]
@@ -349,6 +359,7 @@ fn main() -> Result<()> {
             overwrite,
             skip_existing,
             no_unwrap_tar,
+            strip_components,
             entries,
         } => {
             use std::io::IsTerminal;
@@ -372,6 +383,7 @@ fn main() -> Result<()> {
                 ConflictChoice::Ask => ConflictPolicy::Skip,
             };
             opts.verify_checksums = !no_verify;
+            opts.strip_components = strip_components;
             opts.bomb_limits.max_total_bytes = max_bytes;
             opts.bomb_limits.max_total_files = max_files;
             opts.bomb_limits.max_compression_ratio = if max_ratio > 0.0 {
@@ -383,6 +395,17 @@ fn main() -> Result<()> {
             let summary = if recursive {
                 let src = ArchiveSource::open_file(&archive)?;
                 registry.extract_recursive(src, &opts, max_depth, None)?
+            } else if !no_unwrap_tar && entries.is_empty() && chosen != ConflictChoice::Ask {
+                let src = ArchiveSource::open_file(&archive)?;
+                let detected = detect_format(src.as_bytes(), Some(src.name()))?;
+                if let Some(sum) = zipr_formats::core_archives::extract_compound_tar_streaming(
+                    detected, &src, &opts, None,
+                )? {
+                    sum
+                } else {
+                    let container = registry.open_source_raw(src, opts.password.as_deref())?;
+                    container.extract_to(&opts, None)?
+                }
             } else {
                 let container = if no_unwrap_tar {
                     registry.open_path_raw(&archive, opts.password.as_deref())?
@@ -552,42 +575,8 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let password = resolve_password(password, password_stdin)?;
             let container = registry.open_path(&archive, password.as_deref())?;
-            let mut verified_files = 0u64;
-            let mut verified_bytes = 0u64;
-            // Zero-disk verification: checks CRC32 / BLAKE3 in memory without writing to /tmp.
-            for entry in container.entries() {
-                if entry.is_dir || entry.is_symlink {
-                    continue;
-                }
-                let verify_slice = |data: &[u8]| -> Result<()> {
-                    if let Some(expected_crc) = entry.crc32 {
-                        let actual_crc = crc32fast::hash(data);
-                        if actual_crc != expected_crc {
-                            anyhow::bail!(
-                                "CRC32 mismatch for '{}': expected {expected_crc:08x}, got {actual_crc:08x}",
-                                entry.path
-                            );
-                        }
-                    }
-                    if let Some(expected_b3) = entry.blake3 {
-                        let actual_b3 = *blake3::hash(data).as_bytes();
-                        if actual_b3 != expected_b3 {
-                            anyhow::bail!("BLAKE3 mismatch for '{}'", entry.path);
-                        }
-                    }
-                    Ok(())
-                };
-                let len = if let Some(slice) = container.try_borrow_store_slice(entry.id) {
-                    verify_slice(slice)?;
-                    slice.len() as u64
-                } else {
-                    let data = container.read_entry_bytes(entry.id, password.as_deref(), None)?;
-                    verify_slice(&data)?;
-                    data.len() as u64
-                };
-                verified_files += 1;
-                verified_bytes = verified_bytes.saturating_add(len);
-            }
+            // Zero-disk verification: single-pass / parallel across container implementations.
+            let (verified_files, verified_bytes) = container.verify_all(password.as_deref())?;
             println!(
                 "Verified {} files ({}) with 0 checksum errors (in-memory, 0 bytes written to disk) in {} ms",
                 verified_files,
@@ -666,10 +655,12 @@ mod tests {
             OutFormat::Tar,
             OutFormat::TarZst,
             OutFormat::TarGz,
+            OutFormat::TarXz,
+            OutFormat::TarBz2,
         ] {
             for pw in [Some("secret".to_string()), Some(String::new())] {
                 assert!(
-                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, 3, false).is_err(),
+                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, Some(3), false).is_err(),
                     "must reject password for {:?}",
                     format.label()
                 );
@@ -683,7 +674,7 @@ mod tests {
             OutFormat::Zipr,
             ZiprCodecChoice::Zstd,
             Some("secret".into()),
-            3,
+            Some(3),
             false,
         )
         .unwrap();
@@ -699,9 +690,11 @@ mod tests {
             OutFormat::Tar,
             OutFormat::TarZst,
             OutFormat::TarGz,
+            OutFormat::TarXz,
+            OutFormat::TarBz2,
         ] {
             assert!(
-                build_pack_format(format, ZiprCodecChoice::Lz4, None, 5, true).is_ok(),
+                build_pack_format(format, ZiprCodecChoice::Lz4, None, Some(5), true).is_ok(),
                 "must accept no password for {:?}",
                 format.label()
             );

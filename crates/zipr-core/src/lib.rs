@@ -14,7 +14,7 @@ pub use vfs::{
     open_target_for_policy, open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped, sanitize_extract_path,
     sanitize_extract_path_with_windows_rules, set_file_mtime_safe, set_file_permissions_safe,
     stream_copy_guarded,
-    unique_rename_path, verify_existing_dir_not_symlink, write_archive_slice_to_file,
+    strip_vfs_components, unique_rename_path, verify_existing_dir_not_symlink, write_archive_slice_to_file,
     write_safe_file,
 };
 

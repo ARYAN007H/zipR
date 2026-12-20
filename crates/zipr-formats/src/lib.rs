@@ -764,6 +764,7 @@ impl ZiprRegistry {
                             verify_checksums: options.verify_checksums,
                             preserve_permissions: options.preserve_permissions,
                             selected_ids: None,
+                            strip_components: 0,
                             cancel_flag: options.cancel_flag.clone(),
                             bomb_limits: options.bomb_limits,
                         };
@@ -1071,6 +1072,7 @@ impl ZiprRegistry {
                             verify_checksums: options.verify_checksums,
                             preserve_permissions: options.preserve_permissions,
                             selected_ids: None,
+                            strip_components: 0,
                             cancel_flag: options.cancel_flag.clone(),
                             bomb_limits: options.bomb_limits,
                         };
@@ -1328,6 +1330,7 @@ impl ZiprRegistry {
                                 verify_checksums: options.verify_checksums,
                                 preserve_permissions: options.preserve_permissions,
                                 selected_ids: None,
+                                strip_components: 0,
                                 cancel_flag: options.cancel_flag.clone(),
                                 bomb_limits: options.bomb_limits,
                             };
@@ -1849,11 +1852,13 @@ fn looks_like_archive_ext(name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum PackFormat {
     Zipr(ZiprPackOptions),
-    Zip,
+    Zip(u32),
     SevenZ,
     Tar,
-    TarZstd,
-    TarGz,
+    TarZstd(u32),
+    TarGz(u32),
+    TarXz(u32),
+    TarBz2(u32),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2073,7 +2078,7 @@ pub fn pack_directory_with_options(
 
     match format {
         PackFormat::Zipr(_) => unreachable!("PackFormat::Zipr is handled by the streaming writer above"),
-        PackFormat::Zip => {
+        PackFormat::Zip(level) => {
             let sources: Vec<zip_writer::ZipPackSource> = walk_items
                 .iter()
                 .map(|item| zip_writer::ZipPackSource {
@@ -2085,7 +2090,7 @@ pub fn pack_directory_with_options(
                     permissions: item.permissions,
                 })
                 .collect();
-            let packed_bytes = zip_writer::write_zip_streaming(dest, &sources, 6)?;
+            let packed_bytes = zip_writer::write_zip_streaming(dest, &sources, level.clamp(1, 9))?;
             Ok(PackSummary {
                 files: file_count,
                 raw_bytes,
@@ -2159,12 +2164,12 @@ pub fn pack_directory_with_options(
                 warnings,
             })
         }
-        PackFormat::TarZstd => {
+        PackFormat::TarZstd(level) => {
             let file = open_or_replace_safe_file(dest)?
                 .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
             let mut enc = zstd::stream::write::Encoder::new(
                 BufWriter::with_capacity(2 * 1024 * 1024, file),
-                3,
+                level.clamp(1, 22) as i32,
             )?;
             let _ = enc.multithread(rayon::current_num_threads().min(16) as u32);
             append_tar_entries(&mut enc)?;
@@ -2180,12 +2185,61 @@ pub fn pack_directory_with_options(
                 warnings,
             })
         }
-        PackFormat::TarGz => {
+        PackFormat::TarGz(level) => {
             let file = open_or_replace_safe_file(dest)?
                 .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
             let mut enc = flate2::write::GzEncoder::new(
                 BufWriter::with_capacity(2 * 1024 * 1024, file),
-                flate2::Compression::new(6),
+                flate2::Compression::new(level.clamp(0, 9)),
+            );
+            append_tar_entries(&mut enc)?;
+            let mut bw = enc.finish()?;
+            bw.flush()?;
+            let packed_bytes = fs::metadata(dest)?.len();
+            Ok(PackSummary {
+                files: file_count,
+                raw_bytes,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
+            })
+        }
+        PackFormat::TarXz(level) => {
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let mut xz_opts = lzma_rust2::XzOptions::with_preset(level.clamp(0, 9));
+            xz_opts.set_check_sum_type(lzma_rust2::CheckType::Crc64);
+            let mut enc = lzma_rust2::XzWriter::new(
+                BufWriter::with_capacity(2 * 1024 * 1024, file),
+                xz_opts,
+            )
+            .map_err(|e| ZiprError::Codec {
+                codec: "XZ".into(),
+                message: e.to_string(),
+            })?;
+            append_tar_entries(&mut enc)?;
+            let mut bw = enc.finish().map_err(|e| ZiprError::Codec {
+                codec: "XZ".into(),
+                message: e.to_string(),
+            })?;
+            bw.flush()?;
+            let packed_bytes = fs::metadata(dest)?.len();
+            Ok(PackSummary {
+                files: file_count,
+                raw_bytes,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
+            })
+        }
+        PackFormat::TarBz2(level) => {
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let mut enc = bzip2::write::BzEncoder::new(
+                BufWriter::with_capacity(2 * 1024 * 1024, file),
+                bzip2::Compression::new(level.clamp(1, 9)),
             );
             append_tar_entries(&mut enc)?;
             let mut bw = enc.finish()?;
@@ -2221,7 +2275,7 @@ mod tests {
 
         for (ext, fmt) in [
             ("zipr", PackFormat::Zipr(ZiprPackOptions::default())),
-            ("zip", PackFormat::Zip),
+            ("zip", PackFormat::Zip(6)),
             ("7z", PackFormat::SevenZ),
             ("tar", PackFormat::Tar),
         ] {
@@ -2291,7 +2345,7 @@ mod tests {
         fs::write(src_dir.join("beta.txt"), b"second file").unwrap();
 
         let tgz_path = tmp.path().join("bundle.tar.gz");
-        pack_directory(&src_dir, &tgz_path, PackFormat::TarGz).unwrap();
+        pack_directory(&src_dir, &tgz_path, PackFormat::TarGz(6)).unwrap();
 
         let out_dir = tmp.path().join("out");
         let reg = ZiprRegistry::default();
@@ -2440,7 +2494,7 @@ mod tests {
         fs::write(src_dir.join("zero.bin"), b"").unwrap();
 
         let zip_out = tmp.path().join("edge.zip");
-        pack_directory(&src_dir, &zip_out, PackFormat::Zip).unwrap();
+        pack_directory(&src_dir, &zip_out, PackFormat::Zip(6)).unwrap();
         let opened_zip = reg.open_path(&zip_out, None).unwrap();
         let z_extract = tmp.path().join("zext");
         let sum = opened_zip
@@ -3229,11 +3283,11 @@ mod chaos_and_security_tests {
         let reg = ZiprRegistry;
         let formats = [
             ("zipr", PackFormat::Zipr(ZiprPackOptions::default())),
-            ("zip", PackFormat::Zip),
+            ("zip", PackFormat::Zip(6)),
             ("7z", PackFormat::SevenZ),
             ("tar", PackFormat::Tar),
-            ("tar.zst", PackFormat::TarZstd),
-            ("tar.gz", PackFormat::TarGz),
+            ("tar.zst", PackFormat::TarZstd(3)),
+            ("tar.gz", PackFormat::TarGz(6)),
         ];
         for (ext, fmt) in formats {
             let archive = tmp.path().join(format!("bundle.{ext}"));
@@ -3501,7 +3555,7 @@ mod chaos_and_security_tests {
         fs::write(src.join("a.txt"), b"alpha").unwrap();
         let out = src.join("self.zip");
         fs::write(&out, b"stale").unwrap();
-        let summary = pack_directory_with_options(&src, &out, PackFormat::Zip, &PackOptions::default()).unwrap();
+        let summary = pack_directory_with_options(&src, &out, PackFormat::Zip(6), &PackOptions::default()).unwrap();
         assert_eq!(summary.files, 1);
         assert!(summary.warnings.iter().any(|w| w.contains("output archive itself")));
     }
@@ -3513,7 +3567,7 @@ mod chaos_and_security_tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("ts.txt"), b"timestamped").unwrap();
         let zip_path = tmp.path().join("ts.zip");
-        pack_directory(&src, &zip_path, PackFormat::Zip).unwrap();
+        pack_directory(&src, &zip_path, PackFormat::Zip(6)).unwrap();
         let c = ZiprRegistry::default().open_path(&zip_path, None).unwrap();
         let entry = c.entries().iter().find(|e| e.name == "ts.txt").unwrap();
         assert!(entry.modified_unix.is_some(), "expected DOS mtime on fast ZIP open");
@@ -3541,7 +3595,7 @@ mod chaos_and_security_tests {
         fs::write(src.join("hello.txt"), b"hello compound tar").unwrap();
         fs::write(src.join("sub/data.bin"), b"0123456789").unwrap();
 
-        for (ext, fmt) in [("tar.gz", PackFormat::TarGz), ("tar.zst", PackFormat::TarZstd)] {
+        for (ext, fmt) in [("tar.gz", PackFormat::TarGz(6)), ("tar.zst", PackFormat::TarZstd(3))] {
             let arc = tmp.path().join(format!("bundle.{ext}"));
             pack_directory(&src, &arc, fmt).unwrap();
             let c = ZiprRegistry::default().open_path(&arc, None).unwrap();
@@ -3558,5 +3612,102 @@ mod chaos_and_security_tests {
             assert_eq!(raw.entries().len(), 1);
             assert!(raw.entries()[0].name.ends_with(".tar"));
         }
+    }
+
+    #[test]
+    fn compound_tar_single_pass_extract_verify_strip_and_new_pack_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("top/sub")).unwrap();
+        fs::write(src.join("top/hello.txt"), b"hello world
+".repeat(200)).unwrap();
+        fs::write(src.join("top/sub/data.bin"), (0u8..=255).cycle().take(65_536).collect::<Vec<_>>()).unwrap();
+
+        let reg = ZiprRegistry::default();
+        for (ext, fmt) in [
+            ("tar.gz", PackFormat::TarGz(6)),
+            ("tar.zst", PackFormat::TarZstd(3)),
+            ("tar.xz", PackFormat::TarXz(1)),
+            ("tar.bz2", PackFormat::TarBz2(6)),
+        ] {
+            let archive_path = tmp.path().join(format!("bundle.{ext}"));
+            pack_directory(&src, &archive_path, fmt).unwrap();
+
+            // Single-pass verify_all
+            let container = reg.open_path(&archive_path, None).unwrap();
+            let (vfiles, vbytes) = container.verify_all(None).unwrap();
+            assert_eq!(vfiles, 2, "{ext}");
+            assert!(vbytes > 65_536, "{ext}");
+
+            // Single-pass streaming extract with strip_components = 1
+            let out = tmp.path().join(format!("out_{ext}"));
+            let source = ArchiveSource::open_file(&archive_path).unwrap();
+            let detected = detect_format(source.as_bytes(), Some(source.name())).unwrap();
+            let mut opts = ExtractOptions::new(&out);
+            opts.strip_components = 1;
+            let sum = core_archives::extract_compound_tar_streaming(detected, &source, &opts, None)
+                .unwrap()
+                .expect("expected compound tar");
+            assert_eq!(sum.files_extracted, 2, "{ext}");
+            assert!(out.join("hello.txt").exists(), "{ext}");
+            assert!(out.join("sub/data.bin").exists(), "{ext}");
+            assert!(!out.join("top").exists(), "{ext}");
+        }
+    }
+
+    #[test]
+    fn verify_all_checks_zip_tar_sevenz_and_zipr_and_catches_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha payload ".repeat(1000)).unwrap();
+        fs::write(src.join("b.txt"), b"beta payload ".repeat(1000)).unwrap();
+        let reg = ZiprRegistry::default();
+
+        for (ext, fmt) in [
+            ("zip", PackFormat::Zip(1)),
+            ("tar", PackFormat::Tar),
+            ("7z", PackFormat::SevenZ),
+            ("zipr", PackFormat::Zipr(ZiprPackOptions::default())),
+        ] {
+            let p = tmp.path().join(format!("ok.{ext}"));
+            pack_directory(&src, &p, fmt).unwrap();
+            let c = reg.open_path(&p, None).unwrap();
+            let (files, bytes) = c.verify_all(None).unwrap();
+            assert_eq!(files, 2, "{ext}");
+            assert!(bytes > 20_000, "{ext}");
+        }
+
+        // Verify Zipr catches tampered chunk bytes.
+        let zp = tmp.path().join("tampered.zipr");
+        pack_directory(&src, &zp, PackFormat::Zipr(ZiprPackOptions::default())).unwrap();
+        let mut raw = fs::read(&zp).unwrap();
+        let flip_at = raw.len() / 2;
+        raw[flip_at] ^= 0xFF;
+        fs::write(&zp, &raw).unwrap();
+        let res = reg.open_path(&zp, None).and_then(|c| c.verify_all(None));
+        assert!(res.is_err(), "tampered .zipr must fail verify_all");
+    }
+
+    #[test]
+    fn pack_respects_compression_level_for_zip_and_tar_gz() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let data = b"compressible repetitive text pattern 0123456789abcdef
+".repeat(4000);
+        fs::write(src.join("big.txt"), &data).unwrap();
+
+        let z1 = tmp.path().join("l1.zip");
+        let z9 = tmp.path().join("l9.zip");
+        let s1 = pack_directory(&src, &z1, PackFormat::Zip(1)).unwrap();
+        let s9 = pack_directory(&src, &z9, PackFormat::Zip(9)).unwrap();
+        assert!(s9.packed_bytes <= s1.packed_bytes, "zip -9 should be <= -1");
+
+        let g1 = tmp.path().join("l1.tar.gz");
+        let g9 = tmp.path().join("l9.tar.gz");
+        let sg1 = pack_directory(&src, &g1, PackFormat::TarGz(1)).unwrap();
+        let sg9 = pack_directory(&src, &g9, PackFormat::TarGz(9)).unwrap();
+        assert!(sg9.packed_bytes <= sg1.packed_bytes, "tar.gz -9 should be <= -1");
     }
 }

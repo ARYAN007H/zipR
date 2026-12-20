@@ -1276,6 +1276,99 @@ impl ArchiveContainer for ZiprContainer {
         &self.entries
     }
 
+    /// Parallel zero-disk integrity check: verifies every unique chunk's AEAD tag and
+    /// BLAKE3 MAC once, plus every entry's chunk references, length, and file MAC.
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        let needs_key = self.dir.chunks.iter().any(|c| c.encrypted);
+        let v1_key = if needs_key && self.v2_subkeys.is_none() {
+            let k = self.resolve_v1_key(password)?;
+            if k.is_none() {
+                return Err(ZiprError::PasswordRequired);
+            }
+            k
+        } else {
+            None
+        };
+
+        // 1) Verify every unique chunk once in parallel (authenticates AEAD tag + chunk BLAKE3).
+        (0..self.dir.chunks.len()).into_par_iter().try_for_each_init(
+            ZstdBulkDecompressor::new,
+            |zstd_dec, cidx| -> Result<()> {
+                let _ = self.decode_chunk_with(cidx as u32, v1_key.as_ref(), true, zstd_dec)?;
+                Ok(())
+            },
+        )?;
+
+        // 2) Verify entry chunk references, lengths, and multi-chunk file-level BLAKE3 MACs.
+        let verified_files = AtomicU64::new(0);
+        let verified_bytes = AtomicU64::new(0);
+        self.dir.entries.par_iter().try_for_each_init(
+            ZstdBulkDecompressor::new,
+            |zstd_dec, meta| -> Result<()> {
+                if meta.is_dir {
+                    return Ok(());
+                }
+                let mut total_avail = 0u64;
+                for &cidx in &meta.chunk_indices {
+                    let desc = self
+                        .dir
+                        .chunks
+                        .get(cidx as usize)
+                        .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
+                    total_avail = total_avail.saturating_add(desc.raw_len as u64);
+                }
+                if total_avail < meta.size {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "zipR entry '{}' truncated: expected {} bytes, got {}",
+                        meta.path, meta.size, total_avail
+                    )));
+                }
+                if meta.chunk_indices.len() == 1 {
+                    let desc = &self.dir.chunks[meta.chunk_indices[0] as usize];
+                    if desc.raw_len as u64 == meta.size && desc.blake3 != meta.file_blake3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: meta.path.clone(),
+                            expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                            actual: "mismatch".into(),
+                        });
+                    }
+                } else if !meta.chunk_indices.is_empty() {
+                    let mut rem = meta.size;
+                    let mut hasher = self.file_hasher();
+                    for &cidx in &meta.chunk_indices {
+                        if rem == 0 {
+                            break;
+                        }
+                        let chunk = self.decode_chunk_with(
+                            cidx,
+                            v1_key.as_ref(),
+                            false,
+                            zstd_dec,
+                        )?;
+                        let take = rem.min(chunk.len() as u64) as usize;
+                        hasher.update(&chunk[..take]);
+                        rem -= take as u64;
+                    }
+                    if *hasher.finalize().as_bytes() != meta.file_blake3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: meta.path.clone(),
+                            expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                            actual: "mismatch".into(),
+                        });
+                    }
+                }
+                verified_files.fetch_add(1, Ordering::Relaxed);
+                verified_bytes.fetch_add(meta.size, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+
+        Ok((
+            verified_files.load(Ordering::Relaxed),
+            verified_bytes.load(Ordering::Relaxed),
+        ))
+    }
+
     fn read_entry_bytes(
         &self,
         entry_id: u64,

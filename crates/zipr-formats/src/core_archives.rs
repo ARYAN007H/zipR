@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufWriter, Cursor, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +18,10 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_target_for_policy, open_target_for_policy_with_path, prepare_extract_targets,
-    read_to_end_capped, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
-    write_archive_slice_to_file,
+    has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
+    open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped,
+    sanitize_extract_path, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
+    strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -324,6 +325,127 @@ impl ArchiveContainer for ZipContainer {
         FormatId::Zip
     }
 
+    /// Parallel zero-disk ZIP integrity check with per-worker decompressor and archive handle.
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        let bytes = self.source.as_bytes();
+        let verified_files = AtomicU64::new(0);
+        let verified_bytes = AtomicU64::new(0);
+        let entries: Vec<&VfsEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_symlink)
+            .collect();
+
+        entries.par_iter().try_for_each_init(
+            || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024), None::<ZipArchive<Cursor<SourceBytes>>>),
+            |(dec, scratch, zip_cache), entry| -> Result<()> {
+                let idx = entry.id as usize;
+                let meta = self
+                    .metas
+                    .get(idx)
+                    .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
+
+                let (len, actual_crc) =
+                    if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
+                        let data_start = meta.data_start(bytes)?;
+                        let end = data_start.checked_add(meta.compressed_size).ok_or_else(|| {
+                            ZiprError::CorruptHeader("ZIP entry offset overflow".into())
+                        })?;
+                        if end > bytes.len() {
+                            return Err(ZiprError::CorruptHeader(
+                                "ZIP entry compressed slice out of bounds".into(),
+                            ));
+                        }
+                        let raw = &bytes[data_start..end];
+                        match meta.method {
+                            FastZipMethod::Store => {
+                                if raw.len() != meta.uncompressed_size {
+                                    return Err(ZiprError::CorruptHeader(format!(
+                                        "ZIP size mismatch for '{}': expected {}, got {}",
+                                        entry.path,
+                                        meta.uncompressed_size,
+                                        raw.len()
+                                    )));
+                                }
+                                (raw.len() as u64, crc32_hash(raw))
+                            }
+                            FastZipMethod::Deflate => {
+                                if meta.uncompressed_size <= 2 * 1024 * 1024 {
+                                    decompress_raw_deflate_into(
+                                        raw,
+                                        Some(meta.uncompressed_size),
+                                        dec,
+                                        scratch,
+                                    )?;
+                                    (scratch.len() as u64, crc32_hash(scratch))
+                                } else {
+                                    stream_to_sink_crc32(flate2::read::DeflateDecoder::new(
+                                        Cursor::new(raw),
+                                    ))?
+                                }
+                            }
+                            FastZipMethod::Zstd => {
+                                let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw))
+                                    .map_err(|e| ZiprError::Codec {
+                                        codec: "Zstd".into(),
+                                        message: e.to_string(),
+                                    })?;
+                                stream_to_sink_crc32(decoder)?
+                            }
+                            FastZipMethod::Bzip2 => {
+                                stream_to_sink_crc32(bzip2::read::BzDecoder::new(Cursor::new(raw)))?
+                            }
+                            FastZipMethod::Fallback => unreachable!(),
+                        }
+                    } else {
+                        let archive = match zip_cache {
+                            Some(a) => a,
+                            None => {
+                                let opened = ZipArchive::new(Cursor::new(SourceBytes(
+                                    self.source.clone(),
+                                )))
+                                .map_err(|e| {
+                                    ZiprError::CorruptHeader(format!("ZIP open error: {e}"))
+                                })?;
+                                zip_cache.insert(opened)
+                            }
+                        };
+                        if meta.encrypted {
+                            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+                            let file = archive
+                                .by_index_decrypt(idx, pw.as_bytes())
+                                .map_err(|_| ZiprError::InvalidPassword)?;
+                            stream_to_sink_crc32(file)?
+                        } else {
+                            let file = archive.by_index(idx).map_err(|e| ZiprError::Codec {
+                                codec: "ZIP".into(),
+                                message: e.to_string(),
+                            })?;
+                            stream_to_sink_crc32(file)?
+                        }
+                    };
+
+                if let Some(expected_crc) = entry.crc32
+                    && actual_crc != expected_crc
+                {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: format!("{actual_crc:08x}"),
+                    });
+                }
+                verified_files.fetch_add(1, Ordering::Relaxed);
+                verified_bytes.fetch_add(len, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+
+        Ok((
+            verified_files.load(Ordering::Relaxed),
+            verified_bytes.load(Ordering::Relaxed),
+        ))
+    }
+
     fn source_name(&self) -> &str {
         self.source.name()
     }
@@ -518,9 +640,8 @@ impl ArchiveContainer for ZipContainer {
                                         });
                                     }
                                 }
-                                let existed = target_ref.exists();
-                                let Some(mut f) =
-                                    open_target_for_policy(target_ref, options.conflict)?
+                                let Some((mut f, opened_path)) =
+                                    open_target_for_policy_with_path(target_ref, options.conflict)?
                                 else {
                                     skipped.fetch_add(1, Ordering::Relaxed);
                                     return Ok(());
@@ -532,8 +653,10 @@ impl ArchiveContainer for ZipContainer {
                                     &mut f,
                                 ) {
                                     drop(f);
-                                    if !existed {
-                                        let _ = fs::remove_file(target_ref);
+                                    if options.conflict != ConflictPolicy::Overwrite
+                                        || opened_path != *target_ref
+                                    {
+                                        let _ = fs::remove_file(&opened_path);
                                     }
                                     return Err(e);
                                 }
@@ -571,13 +694,21 @@ impl ArchiveContainer for ZipContainer {
                                             });
                                         }
                                     }
-                                    let Some(mut f) =
-                                        open_target_for_policy(target_ref, options.conflict)?
+                                    let Some((mut f, opened_path)) =
+                                        open_target_for_policy_with_path(target_ref, options.conflict)?
                                     else {
                                         skipped.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
                                     };
-                                    f.write_all(scratch)?;
+                                    if let Err(e) = f.write_all(scratch) {
+                                        drop(f);
+                                        if options.conflict != ConflictPolicy::Overwrite
+                                            || opened_path != *target_ref
+                                        {
+                                            let _ = fs::remove_file(&opened_path);
+                                        }
+                                        return Err(ZiprError::Io(e));
+                                    }
                                     if options.preserve_permissions
                                         && let Some(mode) = entry.permissions
                                     {
@@ -836,6 +967,171 @@ fn stream_to_target_with_guard<R: Read>(
 
 /// Builds a streaming decompressor for single-stream formats, borrowing the compressed
 /// slice without materializing the full decoded payload in memory.
+
+/// Streams `reader` to `io::sink()` in bounded 256 KiB chunks, returning `(bytes_read, crc32)`.
+fn stream_to_sink_crc32<R: Read>(mut reader: R) -> Result<(u64, u32)> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut hasher = crc32fast::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hasher.finalize()))
+}
+
+struct PrefixedReader<R> {
+    prefix: [u8; 512],
+    pos: usize,
+    len: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let take = (self.len - self.pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.inner.read(buf)
+    }
+}
+
+struct PipelinedStreamReader {
+    rx: flume::Receiver<Result<Vec<u8>>>,
+    cur: Vec<u8>,
+    pos: usize,
+    done: bool,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Read for PipelinedStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !self.done {
+            if self.pos < self.cur.len() {
+                let take = (self.cur.len() - self.pos).min(buf.len());
+                buf[..take].copy_from_slice(&self.cur[self.pos..self.pos + take]);
+                self.pos += take;
+                return Ok(take);
+            }
+            match self.rx.recv() {
+                Ok(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        self.done = true;
+                        break;
+                    }
+                    self.cur = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Err(io::Error::other(e.to_string()));
+                }
+                Err(_) => {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+impl Drop for PipelinedStreamReader {
+    fn drop(&mut self) {
+        self.done = true;
+        let (dummy_tx, dummy_rx) = flume::bounded(0);
+        drop(dummy_tx);
+        let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
+        drop(old_rx);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Safe `'static` owned stream reader backed by `Cursor<SourceBytes>`.
+fn open_owned_stream_reader(format: FormatId, source: ArchiveSource) -> Result<Box<dyn Read>> {
+    let cursor = Cursor::new(SourceBytes(source));
+    match format {
+        FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(cursor))),
+        FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(cursor, true))),
+        FormatId::Lzma => Ok(Box::new(
+            lzma_rust2::LzmaReader::new_mem_limit(cursor, 128 * 1024 * 1024, None).map_err(
+                |e| ZiprError::Codec {
+                    codec: "LZMA".into(),
+                    message: e.to_string(),
+                },
+            )?,
+        )),
+        FormatId::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(cursor))),
+        FormatId::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(cursor).map_err(
+            |e| ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: e.to_string(),
+            },
+        )?)),
+        FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(cursor, 64 * 1024))),
+        FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(cursor))),
+        FormatId::Split => Ok(Box::new(cursor)),
+        other => Err(ZiprError::UnsupportedFormat(other.descriptor().name.into())),
+    }
+}
+
+/// Opens a stream reader, spawning a bounded background decode thread for large streams
+/// (>= 2 MiB compressed) so CPU decompression overlaps with tar parsing and disk writes.
+fn open_pipelined_stream_reader(format: FormatId, source: ArchiveSource) -> Result<Box<dyn Read>> {
+    if source.len() < 2 * 1024 * 1024 {
+        let owned = open_owned_stream_reader(format, source)?;
+        return Ok(Box::new(BufReader::with_capacity(256 * 1024, owned)));
+    }
+    let (tx, rx) = flume::bounded::<Result<Vec<u8>>>(8);
+    let join = std::thread::Builder::new()
+        .name("zipr-stream-dec".into())
+        .spawn(move || {
+            let mut reader = match open_stream_reader(format, source.as_bytes()) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            loop {
+                let mut buf = vec![0u8; 256 * 1024];
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(ZiprError::Io(e)));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(ZiprError::Io)?;
+    Ok(Box::new(PipelinedStreamReader {
+        rx,
+        cur: Vec::new(),
+        pos: 0,
+        done: false,
+        join: Some(join),
+    }))
+}
+
 fn open_stream_reader<'a>(format: FormatId, raw: &'a [u8]) -> Result<Box<dyn Read + 'a>> {
     match format {
         FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(Cursor::new(raw)))),
@@ -949,6 +1245,93 @@ impl SevenZContainer {
 impl ArchiveContainer for SevenZContainer {
     fn format(&self) -> FormatId {
         FormatId::SevenZ
+    }
+
+    /// Single-pass per solid block parallel zero-disk 7z integrity verification.
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        let mut block_indices: Vec<usize> = self
+            .entry_block_index
+            .iter()
+            .filter_map(|&b| b)
+            .collect();
+        block_indices.sort_unstable();
+        block_indices.dedup();
+
+        let empty_files = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| !e.is_dir && !e.is_symlink && self.entry_block_index[*i].is_none())
+            .count() as u64;
+
+        let verified_files = AtomicU64::new(empty_files);
+        let verified_bytes = AtomicU64::new(0);
+        let bytes = self.source.as_bytes();
+        let pw = password
+            .map(SevenZPassword::from)
+            .unwrap_or_else(SevenZPassword::empty);
+        let block_threads: u32 = if block_indices.len() <= 1 {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4)
+        } else {
+            1
+        };
+        let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
+
+        block_indices
+            .into_par_iter()
+            .try_for_each(|block_idx| -> Result<()> {
+                let mut cursor = Cursor::new(bytes);
+                let dec =
+                    BlockDecoder::new(block_threads, block_idx, &self.archive, &pw, &mut cursor);
+                dec.for_each_entries(&mut |ae, reader| {
+                    if ae.is_directory {
+                        return Ok(true);
+                    }
+                    let (written, actual_crc) = match stream_to_sink_crc32(reader) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Ok(mut slot) = first_err.lock() {
+                                slot.get_or_insert(e);
+                            }
+                            return Err(io::Error::other(msg).into());
+                        }
+                    };
+                    if ae.has_crc && actual_crc != ae.crc as u32 {
+                        let e = ZiprError::ChecksumMismatch {
+                            entry: ae.name.clone(),
+                            expected: format!("{:08x}", ae.crc as u32),
+                            actual: format!("{actual_crc:08x}"),
+                        };
+                        let msg = e.to_string();
+                        if let Ok(mut slot) = first_err.lock() {
+                            slot.get_or_insert(e);
+                        }
+                        return Err(io::Error::other(msg).into());
+                    }
+                    verified_files.fetch_add(1, Ordering::Relaxed);
+                    verified_bytes.fetch_add(written, Ordering::Relaxed);
+                    Ok(true)
+                })
+                .map_err(|e| {
+                    if let Ok(mut slot) = first_err.lock()
+                        && let Some(orig) = slot.take()
+                    {
+                        return orig;
+                    }
+                    ZiprError::Codec {
+                        codec: "7z".into(),
+                        message: e.to_string(),
+                    }
+                })
+            })?;
+
+        Ok((
+            verified_files.load(Ordering::Relaxed),
+            verified_bytes.load(Ordering::Relaxed),
+        ))
     }
 
     fn source_name(&self) -> &str {
@@ -1579,6 +1962,38 @@ impl ArchiveContainer for TarContainer {
         FormatId::Tar
     }
 
+    /// Zero-copy TAR integrity check: validates every span offset and detects truncated payloads.
+    fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
+        let len = self.source.len();
+        let mut files = 0u64;
+        let mut total_bytes = 0u64;
+        for entry in &self.entries {
+            if entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            let span = self
+                .spans
+                .get(entry.id as usize)
+                .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
+            if span.is_special {
+                continue;
+            }
+            let end = span
+                .offset
+                .checked_add(span.size)
+                .ok_or_else(|| ZiprError::CorruptHeader("TAR span offset overflow".into()))?;
+            if end > len {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "TAR entry '{}' truncated: expected {} bytes, archive ended early",
+                    entry.path, span.size
+                )));
+            }
+            files += 1;
+            total_bytes = total_bytes.saturating_add(span.size as u64);
+        }
+        Ok((files, total_bytes))
+    }
+
     fn source_name(&self) -> &str {
         self.source.name()
     }
@@ -1867,6 +2282,18 @@ impl SingleStreamContainer {
 impl ArchiveContainer for SingleStreamContainer {
     fn format(&self) -> FormatId {
         self.format
+    }
+
+    /// Bounded-RAM single-stream verification: drains decompressor directly to `io::sink()`.
+    fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
+        let written = match self.format {
+            FormatId::CompressZ | FormatId::Base64 => self.decode_all()?.len() as u64,
+            format => {
+                let reader = open_stream_reader(format, self.source.as_bytes())?;
+                stream_to_sink_crc32(reader)?.0
+            }
+        };
+        Ok((1, written))
     }
 
     fn source_name(&self) -> &str {
@@ -2254,6 +2681,40 @@ impl ArchiveContainer for CompoundTarContainer {
         self.format
     }
 
+    /// Single-pass zero-disk compound-TAR verification (O(N) instead of O(N^2)).
+    fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
+        let reader = open_pipelined_stream_reader(self.format, self.source.clone())?;
+        let mut tar = TarArchive::new(reader);
+        let iter = tar
+            .entries()
+            .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+        let mut files = 0u64;
+        let mut total_bytes = 0u64;
+        for item in iter {
+            let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+            let et = entry.header().entry_type();
+            if et.is_dir()
+                || et.is_symlink()
+                || et.is_hard_link()
+                || et.is_fifo()
+                || et.is_block_special()
+                || et.is_character_special()
+            {
+                continue;
+            }
+            let declared = entry.size();
+            let (read_bytes, _) = stream_to_sink_crc32(entry)?;
+            if read_bytes != declared {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "TAR entry truncated: expected {declared} bytes, got {read_bytes}"
+                )));
+            }
+            files += 1;
+            total_bytes = total_bytes.saturating_add(read_bytes);
+        }
+        Ok((files, total_bytes))
+    }
+
     fn source_name(&self) -> &str {
         self.source.name()
     }
@@ -2383,4 +2844,199 @@ impl ArchiveContainer for CompoundTarContainer {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Single-pass streaming extractor for compound compressed-TAR archives (`.tar.gz`, `.tgz`,
+/// `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, `.tar.bz2`, `.tbz2`, `.tar.lz4`, `.tar.lzma`, `.tar.br`).
+///
+/// Reads the stream exactly ONCE (eliminating `CompoundTarContainer::try_open`'s pre-scan),
+/// pipelines decompression on a bounded worker thread for streams >= 2 MiB, and enforces full
+/// symlink-safe directory creation, `BombGuard`, `ConflictPolicy`, `--strip-components`,
+/// permissions, mtimes, and partial-file cleanup. Returns `Ok(None)` when the decompressed
+/// stream does not start with a valid POSIX/GNU tar header.
+pub fn extract_compound_tar_streaming(
+    format: FormatId,
+    source: &ArchiveSource,
+    options: &ExtractOptions,
+    progress: Option<&flume::Sender<ProgressUpdate>>,
+) -> Result<Option<ExtractSummary>> {
+    if !matches!(
+        format,
+        FormatId::Gzip
+            | FormatId::Xz
+            | FormatId::Lzma
+            | FormatId::Bzip2
+            | FormatId::Zstd
+            | FormatId::Brotli
+            | FormatId::Lz4
+    ) {
+        return Ok(None);
+    }
+
+    let start = Instant::now();
+    let mut reader = match open_pipelined_stream_reader(format, source.clone()) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let mut sniff = [0u8; 512];
+    let mut read_total = 0usize;
+    while read_total < 512 {
+        match reader.read(&mut sniff[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(_) => return Ok(None),
+        }
+    }
+    if !looks_like_tar_header(&sniff[..read_total]) {
+        return Ok(None);
+    }
+
+    fs::create_dir_all(&options.dest_dir)?;
+    let prefixed = PrefixedReader {
+        prefix: sniff,
+        pos: 0,
+        len: read_total,
+        inner: reader,
+    };
+    let mut tar = TarArchive::new(prefixed);
+    let iter = tar
+        .entries()
+        .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dirs_created = 0u64;
+    let mut files_extracted = 0u64;
+    let mut bytes_written = 0u64;
+    let mut skipped = 0u64;
+    let bomb_guard = BombGuard::new(options.bomb_limits);
+    let packed_size = source.len() as u64;
+
+    let ensure_safe_dir = |dir: &Path,
+                           verified: &mut HashSet<PathBuf>,
+                           created: &mut u64|
+     -> Result<()> {
+        if dir == options.dest_dir || verified.contains(dir) {
+            return Ok(());
+        }
+        let rel = dir
+            .strip_prefix(&options.dest_dir)
+            .map_err(|_| ZiprError::PathTraversal(dir.to_path_buf()))?;
+        let mut cur = options.dest_dir.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            if verified.contains(&cur) {
+                continue;
+            }
+            match fs::create_dir(&cur) {
+                Ok(()) => {
+                    *created += 1;
+                    verified.insert(cur.clone());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    verify_existing_dir_not_symlink(&cur)?;
+                    verified.insert(cur.clone());
+                }
+                Err(e) => return Err(ZiprError::Io(e)),
+            }
+        }
+        Ok(())
+    };
+
+    for (i, item) in iter.enumerate() {
+        if options.cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+        let et = entry.header().entry_type();
+        let is_dir = et.is_dir();
+        let is_special = et.is_hard_link()
+            || et.is_fifo()
+            || et.is_block_special()
+            || et.is_character_special();
+        if et.is_symlink() || is_special {
+            skipped += 1;
+            continue;
+        }
+        let raw_path = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| format!("entry_{i}"));
+        if raw_path.is_empty() {
+            continue;
+        }
+        if !is_clean_rel_vfs(&raw_path) {
+            let _ = sanitize_extract_path(&options.dest_dir, &raw_path)?;
+        }
+        let norm = normalize_vfs_path(&raw_path);
+        let eff_path = if options.strip_components > 0 {
+            let Some(stripped) = strip_vfs_components(&norm, options.strip_components) else {
+                continue;
+            };
+            stripped
+        } else {
+            norm
+        };
+        if eff_path.is_empty() {
+            continue;
+        }
+        let target_ref = if is_clean_rel_vfs(&eff_path) {
+            options.dest_dir.join(&eff_path)
+        } else {
+            sanitize_extract_path(&options.dest_dir, &eff_path)?
+        };
+        if is_dir {
+            ensure_safe_dir(&target_ref, &mut verified_dirs, &mut dirs_created)?;
+            continue;
+        }
+        if let Some(parent) = target_ref.parent() {
+            ensure_safe_dir(parent, &mut verified_dirs, &mut dirs_created)?;
+        }
+        if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+            skipped += 1;
+            continue;
+        }
+        let size = entry.size();
+        let permissions = entry.header().mode().ok();
+        let modified_unix = entry.header().mtime().ok().map(|m| m as i64);
+        bomb_guard.record_file()?;
+        let written_opt = stream_to_target_with_guard(
+            entry,
+            &target_ref,
+            &eff_path,
+            permissions,
+            modified_unix,
+            packed_size,
+            Some(size),
+            Some(size),
+            None,
+            options,
+            &bomb_guard,
+        )?;
+        match written_opt {
+            Some(w) => {
+                bytes_written = bytes_written.saturating_add(w);
+                files_extracted += 1;
+                if let Some(tx) = progress
+                    && files_extracted.is_multiple_of(64)
+                {
+                    let _ = tx.try_send(ProgressUpdate {
+                        completed_files: files_extracted,
+                        total_files: files_extracted,
+                        processed_bytes: bytes_written,
+                        total_bytes: bytes_written,
+                        current_entry: eff_path,
+                    });
+                }
+            }
+            None => skipped += 1,
+        }
+    }
+
+    Ok(Some(ExtractSummary {
+        files_extracted,
+        dirs_created,
+        bytes_written,
+        skipped,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    }))
 }
