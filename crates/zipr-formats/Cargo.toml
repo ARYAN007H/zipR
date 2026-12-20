@@ -16,6 +16,11 @@ blake3 = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }
 flate2 = { workspace = true }
+zstd = { workspace = true }
+lzma-rust2 = { workspace = true }
+bzip2 = { workspace = true }
+brotli = { workspace = true }
+lz4_flex = { workspace = true }
 sevenz-rust2 = { workspace = true }
 walkdir = { workspace = true }
 

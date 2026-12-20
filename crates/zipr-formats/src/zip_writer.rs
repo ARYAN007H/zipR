@@ -1,5 +1,6 @@
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use flate2::{Compress, Compression as FlateLevel};
 use rayon::prelude::*;
@@ -28,6 +29,52 @@ struct PreparedZipEntry {
     dos_time: u16,
     dos_date: u16,
 }
+
+/// Lightweight central-directory metadata kept after an entry's payload has been streamed to disk.
+struct CentralRecord {
+    name_bytes: Vec<u8>,
+    method: u16,
+    crc32: u32,
+    raw_size: u64,
+    packed_size: u64,
+    external_attr: u32,
+    dos_time: u16,
+    dos_date: u16,
+    local_offset: u64,
+}
+
+/// On-disk source entry for bounded-memory parallel ZIP archive creation.
+#[derive(Debug, Clone)]
+pub struct ZipPackSource {
+    pub source_path: PathBuf,
+    pub vfs_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: Option<i64>,
+    pub permissions: Option<u32>,
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+const SMALL_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
+const BATCH_TARGET_BYTES: usize = 32 * 1024 * 1024;
+const STREAM_BUF_SIZE: usize = 256 * 1024;
+const TRIAL_DEFLATE_BYTES: usize = 64 * 1024;
 
 /// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into DOS `(time, date)` fields,
 /// clamping pre-1980 or out-of-range timestamps to the valid DOS epoch (1980-01-01 00:00:00).
@@ -190,15 +237,38 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
     }
 
     let cd_offset = offset;
+    let records: Vec<CentralRecord> = central
+        .iter()
+        .map(|meta| CentralRecord {
+            name_bytes: meta.entry.name_bytes.clone(),
+            method: meta.entry.method,
+            crc32: meta.entry.crc32,
+            raw_size: meta.entry.raw_size,
+            packed_size: meta.entry.packed_bytes.len() as u64,
+            external_attr: meta.entry.external_attr,
+            dos_time: meta.entry.dos_time,
+            dos_date: meta.entry.dos_date,
+            local_offset: meta.local_offset,
+        })
+        .collect();
+    write_central_directory_and_eocd(&mut w, &records, cd_offset)
+}
+
+/// Writes the ZIP Central Directory, optional Zip64 EOCD + Locator, and EOCD.
+/// Returns the total archive size in bytes.
+fn write_central_directory_and_eocd<W: Write>(
+    w: &mut W,
+    central: &[CentralRecord],
+    cd_offset: u64,
+) -> Result<u64> {
     let mut cd_buf = Vec::with_capacity(central.len() * 84);
     let version_made_by: u16 = (3 << 8) | 20;
 
-    for meta in &central {
-        let e = meta.entry;
-        let packed_len = e.packed_bytes.len() as u64;
+    for e in central {
+        let packed_len = e.packed_size;
         let need_raw = e.raw_size >= u32::MAX as u64;
         let need_comp = packed_len >= u32::MAX as u64;
-        let need_off = meta.local_offset >= u32::MAX as u64;
+        let need_off = e.local_offset >= u32::MAX as u64;
         let need_z64 = need_raw || need_comp || need_off;
 
         let z64_len =
@@ -226,7 +296,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
             &if need_off {
                 u32::MAX
             } else {
-                meta.local_offset as u32
+                e.local_offset as u32
             }
             .to_le_bytes(),
         );
@@ -242,7 +312,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                 cd_buf.extend_from_slice(&packed_len.to_le_bytes());
             }
             if need_off {
-                cd_buf.extend_from_slice(&meta.local_offset.to_le_bytes());
+                cd_buf.extend_from_slice(&e.local_offset.to_le_bytes());
             }
         }
     }
@@ -291,4 +361,365 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
     w.flush()?;
 
     Ok(end_offset + 22)
+}
+
+fn write_prepared_entry<W: Write>(
+    w: &mut W,
+    entry: PreparedZipEntry,
+    offset: &mut u64,
+    central: &mut Vec<CentralRecord>,
+) -> Result<()> {
+    if entry.name_bytes.len() > u16::MAX as usize {
+        return Err(ZiprError::Codec {
+            codec: "ZIP".into(),
+            message: "entry path exceeds 64 KiB ZIP limit".into(),
+        });
+    }
+    let packed_len = entry.packed_bytes.len() as u64;
+    let need_zip64_local = entry.raw_size >= u32::MAX as u64 || packed_len >= u32::MAX as u64;
+    let version_needed: u16 = if need_zip64_local { 45 } else { 20 };
+    let extra_len: u16 = if need_zip64_local { 20 } else { 0 };
+    let lfh_comp = if need_zip64_local {
+        u32::MAX
+    } else {
+        packed_len as u32
+    };
+    let lfh_raw = if need_zip64_local {
+        u32::MAX
+    } else {
+        entry.raw_size as u32
+    };
+
+    let local_offset = *offset;
+    let mut hdr = [0u8; 30];
+    hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
+    hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
+    hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+    hdr[8..10].copy_from_slice(&entry.method.to_le_bytes());
+    hdr[10..12].copy_from_slice(&entry.dos_time.to_le_bytes());
+    hdr[12..14].copy_from_slice(&entry.dos_date.to_le_bytes());
+    hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+    hdr[18..22].copy_from_slice(&lfh_comp.to_le_bytes());
+    hdr[22..26].copy_from_slice(&lfh_raw.to_le_bytes());
+    hdr[26..28].copy_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
+    hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
+    w.write_all(&hdr)?;
+    w.write_all(&entry.name_bytes)?;
+    if need_zip64_local {
+        let mut z64 = [0u8; 20];
+        z64[0..2].copy_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+        z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+        z64[4..12].copy_from_slice(&entry.raw_size.to_le_bytes());
+        z64[12..20].copy_from_slice(&packed_len.to_le_bytes());
+        w.write_all(&z64)?;
+    }
+    if !entry.packed_bytes.is_empty() {
+        w.write_all(&entry.packed_bytes)?;
+    }
+
+    *offset += 30 + entry.name_bytes.len() as u64 + extra_len as u64 + packed_len;
+    central.push(CentralRecord {
+        name_bytes: entry.name_bytes,
+        method: entry.method,
+        crc32: entry.crc32,
+        raw_size: entry.raw_size,
+        packed_size: packed_len,
+        external_attr: entry.external_attr,
+        dos_time: entry.dos_time,
+        dos_date: entry.dos_date,
+        local_offset,
+    });
+    Ok(())
+}
+
+/// Reads up to `buf.len()` bytes from `file`, looping over short reads; returns < buf.len() only at EOF.
+fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        let n = file.read(&mut buf[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+/// Reads + compresses a batch of small (<= 8 MiB) files in parallel, writes their entries
+/// sequentially to the archive, and drops every payload buffer as soon as it is written.
+fn flush_small_batch<W: Write>(
+    w: &mut W,
+    offset: &mut u64,
+    central: &mut Vec<CentralRecord>,
+    batch: &mut Vec<&ZipPackSource>,
+    level: u32,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let flate_level = FlateLevel::new(level.clamp(1, 9));
+    let prepared: Vec<PreparedZipEntry> = batch
+        .par_iter()
+        .map_init(
+            || (Compress::new(flate_level, false), Vec::<u8>::with_capacity(64 * 1024)),
+            |(comp, scratch), src| -> Result<PreparedZipEntry> {
+                let raw = fs::read(&src.source_path)?;
+                let path = zipr_core::normalize_vfs_path(&src.vfs_path);
+                let crc32 = crc32_hash(&raw);
+                let raw_size = raw.len() as u64;
+                let (method, packed_bytes) = if raw.is_empty() {
+                    (METHOD_STORE, Vec::new())
+                } else {
+                    compress_raw_deflate_into(&raw, comp, scratch)?;
+                    if scratch.len() < raw.len() {
+                        (METHOD_DEFLATE, scratch.clone())
+                    } else {
+                        (METHOD_STORE, raw)
+                    }
+                };
+                let ext_attr = (src.permissions.unwrap_or(0o644) & 0o777) << 16;
+                let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
+                Ok(PreparedZipEntry {
+                    name_bytes: path.into_bytes(),
+                    method,
+                    crc32,
+                    raw_size,
+                    packed_bytes,
+                    external_attr: ext_attr,
+                    dos_time,
+                    dos_date,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    batch.clear();
+    for entry in prepared {
+        write_prepared_entry(w, entry, offset, central)?;
+    }
+    Ok(())
+}
+
+/// Streams a large (> 8 MiB) on-disk file directly into the archive in 256 KiB chunks.
+/// A trial Deflate over the first 64 KiB picks Deflate vs STORE; the Local File Header
+/// always reserves a 20-byte Zip64 extra field which is patched in-place after streaming,
+/// so files of any size (4 GiB, 20 GiB, ...) never require re-shifting archive bytes.
+fn stream_large_file(
+    src: &ZipPackSource,
+    w: &mut BufWriter<File>,
+    offset: &mut u64,
+    central: &mut Vec<CentralRecord>,
+    level: u32,
+) -> Result<()> {
+    let path = zipr_core::normalize_vfs_path(&src.vfs_path);
+    let name_bytes = path.into_bytes();
+    if name_bytes.len() > u16::MAX as usize {
+        return Err(ZiprError::Codec {
+            codec: "ZIP".into(),
+            message: "entry path exceeds 64 KiB ZIP limit".into(),
+        });
+    }
+
+    let mut file = File::open(&src.source_path)?;
+    let mut first_buf = vec![0u8; STREAM_BUF_SIZE];
+    let first_len = read_chunk(&mut file, &mut first_buf)?;
+
+    let sample_len = first_len.min(TRIAL_DEFLATE_BYTES);
+    let method = if sample_len == 0 {
+        METHOD_STORE
+    } else {
+        let mut trial_comp = Compress::new(FlateLevel::new(level.clamp(1, 9)), false);
+        let mut trial_out = Vec::with_capacity(sample_len / 2 + 64);
+        compress_raw_deflate_into(
+            &first_buf[..sample_len],
+            &mut trial_comp,
+            &mut trial_out,
+        )?;
+        if trial_out.len() >= sample_len * 98 / 100 {
+            METHOD_STORE
+        } else {
+            METHOD_DEFLATE
+        }
+    };
+
+    let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
+    let ext_attr = (src.permissions.unwrap_or(0o644) & 0o777) << 16;
+    let local_offset = *offset;
+
+    let mut hdr = [0u8; 30];
+    hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
+    hdr[4..6].copy_from_slice(&45u16.to_le_bytes()); // Zip64
+    hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+    hdr[8..10].copy_from_slice(&method.to_le_bytes());
+    hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
+    hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
+    // crc32 placeholder 0 (patched after streaming)
+    hdr[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+    hdr[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
+    hdr[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    hdr[28..30].copy_from_slice(&20u16.to_le_bytes());
+    w.write_all(&hdr)?;
+    w.write_all(&name_bytes)?;
+    let mut z64 = [0u8; 20];
+    z64[0..2].copy_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+    z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+    w.write_all(&z64)?;
+    *offset += 30 + name_bytes.len() as u64 + 20;
+
+    let mut hasher = crc32fast::Hasher::new();
+    let mut raw_size = 0u64;
+    let packed_size = if method == METHOD_STORE {
+        if first_len > 0 {
+            hasher.update(&first_buf[..first_len]);
+            raw_size += first_len as u64;
+            w.write_all(&first_buf[..first_len])?;
+        }
+        if first_len == STREAM_BUF_SIZE {
+            let mut chunk = vec![0u8; STREAM_BUF_SIZE];
+            loop {
+                let n = file.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk[..n]);
+                raw_size += n as u64;
+                w.write_all(&chunk[..n])?;
+            }
+        }
+        raw_size
+    } else {
+        let mut cw = CountingWriter { inner: &mut *w, written: 0 };
+        {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(&mut cw, FlateLevel::new(level.clamp(1, 9)));
+            if first_len > 0 {
+                hasher.update(&first_buf[..first_len]);
+                raw_size += first_len as u64;
+                enc.write_all(&first_buf[..first_len])?;
+            }
+            if first_len == STREAM_BUF_SIZE {
+                let mut chunk = vec![0u8; STREAM_BUF_SIZE];
+                loop {
+                    let n = file.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&chunk[..n]);
+                    raw_size += n as u64;
+                    enc.write_all(&chunk[..n])?;
+                }
+            }
+            enc.finish()?;
+        }
+        cw.written
+    };
+    let crc32 = hasher.finalize();
+    *offset += packed_size;
+    let end_offset = *offset;
+
+    // Patch the CRC32 and Zip64 (raw_size, packed_size) fields in-place.
+    w.flush()?;
+    {
+        let f = w.get_mut();
+        f.seek(SeekFrom::Start(local_offset + 14))?;
+        f.write_all(&crc32.to_le_bytes())?;
+        let z64_payload_off = local_offset + 30 + name_bytes.len() as u64 + 4;
+        f.seek(SeekFrom::Start(z64_payload_off))?;
+        f.write_all(&raw_size.to_le_bytes())?;
+        f.write_all(&packed_size.to_le_bytes())?;
+        f.seek(SeekFrom::Start(end_offset))?;
+    }
+
+    central.push(CentralRecord {
+        name_bytes,
+        method,
+        crc32,
+        raw_size,
+        packed_size,
+        external_attr: ext_attr,
+        dos_time,
+        dos_date,
+        local_offset,
+    });
+    Ok(())
+}
+
+/// Bounded-memory parallel streaming ZIP writer: small/medium files (<= 8 MiB) are
+/// read + Deflated in parallel Rayon batches capped at 32 MiB raw bytes, while large
+/// files (> 8 MiB) are streamed directly from disk in 256 KiB chunks with in-place
+/// Zip64 header patching. Only lightweight `CentralRecord`s persist in memory.
+pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -> Result<u64> {
+    let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
+        ZiprError::PathTraversal(dest.to_path_buf())
+    })?;
+    let mut w = BufWriter::with_capacity(2 * 1024 * 1024, file);
+    let mut offset: u64 = 0;
+    let mut central: Vec<CentralRecord> = Vec::with_capacity(sources.len());
+    let mut small_batch: Vec<&ZipPackSource> = Vec::new();
+    let mut small_batch_bytes: usize = 0;
+
+    for src in sources {
+        if src.is_dir {
+            flush_small_batch(
+                &mut w,
+                &mut offset,
+                &mut central,
+                &mut small_batch,
+                level,
+            )?;
+            small_batch_bytes = 0;
+            let mut path = zipr_core::normalize_vfs_path(&src.vfs_path);
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            let ext_attr = ((src.permissions.unwrap_or(0o755) & 0o777) << 16) | 0x10;
+            let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
+            let entry = PreparedZipEntry {
+                name_bytes: path.into_bytes(),
+                method: METHOD_STORE,
+                crc32: 0,
+                raw_size: 0,
+                packed_bytes: Vec::new(),
+                external_attr: ext_attr,
+                dos_time,
+                dos_date,
+            };
+            write_prepared_entry(&mut w, entry, &mut offset, &mut central)?;
+            continue;
+        }
+        if src.size <= SMALL_FILE_THRESHOLD {
+            let sz = usize::try_from(src.size).unwrap_or(usize::MAX);
+            if !small_batch.is_empty()
+                && small_batch_bytes.saturating_add(sz) > BATCH_TARGET_BYTES
+            {
+                flush_small_batch(
+                    &mut w,
+                    &mut offset,
+                    &mut central,
+                    &mut small_batch,
+                    level,
+                )?;
+                small_batch_bytes = 0;
+            }
+            small_batch.push(src);
+            small_batch_bytes = small_batch_bytes.saturating_add(sz);
+        } else {
+            flush_small_batch(
+                &mut w,
+                &mut offset,
+                &mut central,
+                &mut small_batch,
+                level,
+            )?;
+            small_batch_bytes = 0;
+            stream_large_file(src, &mut w, &mut offset, &mut central, level)?;
+        }
+    }
+    flush_small_batch(
+        &mut w,
+        &mut offset,
+        &mut central,
+        &mut small_batch,
+        level,
+    )?;
+    write_central_directory_and_eocd(&mut w, &central, offset)
 }

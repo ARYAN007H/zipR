@@ -6,7 +6,7 @@ pub mod zip_writer;
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufReader, Cursor, ErrorKind, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,14 +15,15 @@ use std::time::Instant;
 use flate2::Decompress;
 use rayon::prelude::*;
 use walkdir::WalkDir;
-use zipr_codecs::{compress_bytes, compress_gzip, crc32_hash, decompress_raw_deflate_into};
+use zipr_codecs::{crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, FormatSupport, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs, normalize_vfs_path,
-    open_or_replace_safe_file, open_target_for_policy, read_to_end_capped, sanitize_extract_path,
-    set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
+    ArchiveContainer, ArchiveSource, BombLimits, ConflictPolicy, ExtractOptions, ExtractSummary,
+    FormatId, FormatSupport, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs,
+    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, read_to_end_capped,
+    sanitize_extract_path, set_file_permissions_safe, unique_rename_path,
+    verify_existing_dir_not_symlink,
 };
-use zipr_format::{ZiprContainer, ZiprInputFile, ZiprPackOptions, ZiprPackStats};
+use zipr_format::{ZiprContainer, ZiprPackOptions, ZiprPackStats};
 use zipr_rar::open_rar_with_password;
 
 pub use detect::{detect_format, is_extractable_nested_archive};
@@ -128,7 +129,7 @@ impl ZiprRegistry {
         max_depth: usize,
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
-        let guard = RecursiveGuard::default();
+        let guard = RecursiveGuard::new(options.bomb_limits);
         let ancestors = Vec::new();
         self.extract_recursive_guarded(
             source,
@@ -648,9 +649,12 @@ impl ZiprRegistry {
                         t
                     };
 
-                    if raw_size > MAX_SINGLE_ENTRY_BYTES {
+                    if depth < max_depth
+                        && looks_like_archive_ext(&vfs_path)
+                        && raw_size > MAX_NESTED_ARCHIVE_BYTES
+                    {
                         return Err(ZiprError::CorruptHeader(
-                            "TAR entry exceeds 2 GiB safety limit".into(),
+                            "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
                         ));
                     }
 
@@ -721,6 +725,7 @@ impl ZiprRegistry {
                             preserve_permissions: options.preserve_permissions,
                             selected_ids: None,
                             cancel_flag: options.cancel_flag.clone(),
+                            bomb_limits: options.bomb_limits,
                         };
                         let sum = self.extract_recursive_guarded(
                             nested_src,
@@ -738,7 +743,7 @@ impl ZiprRegistry {
                         continue;
                     }
 
-                    guard.reserve_files_and_bytes(1, buf.len() as u64)?;
+                    guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
                     batch_bytes += buf.len();
                     batch.push(TarWriteItem {
                         target,
@@ -987,9 +992,12 @@ impl ZiprRegistry {
                     };
 
                     let raw_size = entry.size();
-                    if raw_size > MAX_SINGLE_ENTRY_BYTES {
+                    if depth < max_depth
+                        && looks_like_archive_ext(&vfs_path)
+                        && raw_size > MAX_NESTED_ARCHIVE_BYTES
+                    {
                         return Err(ZiprError::CorruptHeader(
-                            "TAR entry exceeds 2 GiB safety limit".into(),
+                            "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
                         ));
                     }
                     let mode = entry.header().mode().ok();
@@ -1024,6 +1032,7 @@ impl ZiprRegistry {
                             preserve_permissions: options.preserve_permissions,
                             selected_ids: None,
                             cancel_flag: options.cancel_flag.clone(),
+                            bomb_limits: options.bomb_limits,
                         };
                         let sum = self.extract_recursive_guarded(
                             nested_src,
@@ -1040,7 +1049,7 @@ impl ZiprRegistry {
                         skipped.fetch_add(sum.skipped, Ordering::Relaxed);
                         continue;
                     }
-                    guard.reserve_files_and_bytes(1, buf.len() as u64)?;
+                    guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
 
                     if tx
                         .send(TarWriteItem {
@@ -1228,6 +1237,7 @@ impl ZiprRegistry {
                             nested_dest_buf,
                             options,
                             guard,
+                            depth + 1,
                             dec,
                             scratch,
                             zip_recs,
@@ -1267,6 +1277,7 @@ impl ZiprRegistry {
                                 .map(|e| e.size)
                                 .fold(0u64, u64::saturating_add);
                             guard.reserve_files_and_bytes(
+                                depth + 1,
                                 nested.entries().iter().filter(|e| !e.is_dir).count() as u64,
                                 sub_bytes,
                             )?;
@@ -1278,6 +1289,7 @@ impl ZiprRegistry {
                                 preserve_permissions: options.preserve_permissions,
                                 selected_ids: None,
                                 cancel_flag: options.cancel_flag.clone(),
+                                bomb_limits: options.bomb_limits,
                             };
                             let sum = nested.extract_to(&sub_opts, None)?;
                             files_extracted.fetch_add(sum.files_extracted, Ordering::Relaxed);
@@ -1301,7 +1313,7 @@ impl ZiprRegistry {
                             progress,
                         );
                     }
-                    guard.reserve_files_and_bytes(1, data.len() as u64)?;
+                    guard.reserve_files_and_bytes(depth, 1, data.len() as u64)?;
                     if !write_fast_file_with_policy(target, data, options.conflict)? {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
@@ -1311,7 +1323,7 @@ impl ZiprRegistry {
                     return Ok(());
                 }
 
-                guard.reserve_files_and_bytes(1, data.len() as u64)?;
+                guard.reserve_files_and_bytes(depth, 1, data.len() as u64)?;
                 if !write_fast_file_with_policy(target, data, options.conflict)? {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
@@ -1341,32 +1353,60 @@ impl ZiprRegistry {
 }
 
 const MAX_RECURSION_DEPTH: usize = 64;
-const MAX_SINGLE_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_NESTED_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RECURSIVE_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_RECURSIVE_TOTAL_FILES: u64 = 250_000;
 
 struct RecursiveGuard {
+    limits: BombLimits,
     total_bytes: AtomicU64,
     total_files: AtomicU64,
+    nested_bytes: AtomicU64,
+    nested_files: AtomicU64,
 }
 
 impl Default for RecursiveGuard {
     fn default() -> Self {
-        Self {
-            total_bytes: AtomicU64::new(0),
-            total_files: AtomicU64::new(0),
-        }
+        Self::new(BombLimits::default())
     }
 }
 
 impl RecursiveGuard {
-    fn reserve_files_and_bytes(&self, files: u64, bytes: u64) -> Result<()> {
+    fn new(limits: BombLimits) -> Self {
+        Self {
+            limits,
+            total_bytes: AtomicU64::new(0),
+            total_files: AtomicU64::new(0),
+            nested_bytes: AtomicU64::new(0),
+            nested_files: AtomicU64::new(0),
+        }
+    }
+
+    fn reserve_files_and_bytes(&self, depth: usize, files: u64, bytes: u64) -> Result<()> {
         let f = self.total_files.fetch_add(files, Ordering::Relaxed).saturating_add(files);
         let b = self.total_bytes.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
-        if f > MAX_RECURSIVE_TOTAL_FILES || b > MAX_RECURSIVE_TOTAL_BYTES {
-            return Err(ZiprError::CorruptHeader(
-                "recursive extraction bomb safety limit exceeded".into(),
-            ));
+        if let Some(max_files) = self.limits.max_total_files
+            && f > max_files
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: file count {f} > max {max_files}"
+            )));
+        }
+        if let Some(max_bytes) = self.limits.max_total_bytes
+            && b > max_bytes
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: total bytes {b} > max {max_bytes}"
+            )));
+        }
+        if depth > 0 {
+            let nf = self.nested_files.fetch_add(files, Ordering::Relaxed).saturating_add(files);
+            let nb = self.nested_bytes.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+            if nf > MAX_RECURSIVE_TOTAL_FILES || nb > MAX_RECURSIVE_TOTAL_BYTES {
+                return Err(ZiprError::CorruptHeader(
+                    "recursive extraction bomb safety limit exceeded".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1402,6 +1442,7 @@ fn try_fast_unwrap_nested_zip(
     nested_dest: &Path,
     options: &ExtractOptions,
     guard: &RecursiveGuard,
+    depth: usize,
     dec: &mut Decompress,
     scratch: &mut Vec<u8>,
     recs: &mut Vec<NestedZipRec>,
@@ -1562,7 +1603,7 @@ fn try_fast_unwrap_nested_zip(
             }
         }
     }
-    guard.reserve_files_and_bytes(planned_files, planned_uncomp)?;
+    guard.reserve_files_and_bytes(depth, planned_files, planned_uncomp)?;
 
     let mut dirs_created = 0u64;
     match fs::create_dir(nested_dest) {
@@ -1795,6 +1836,7 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         path: PathBuf,
         vfs_path: String,
         is_dir: bool,
+        size: u64,
         modified_unix: Option<i64>,
         permissions: Option<u32>,
     }
@@ -1830,6 +1872,7 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 path: path.to_path_buf(),
                 vfs_path: rel_str,
                 is_dir,
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 modified_unix,
                 permissions,
             })
@@ -1860,35 +1903,54 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
         });
     }
 
-    // Other formats still collect inputs in memory before writing.
-    let collected: Vec<ZiprInputFile> = walk_items
-        .into_par_iter()
-        .map(|item| -> Result<ZiprInputFile> {
-            let data = if item.is_dir {
-                Vec::new()
-            } else {
-                fs::read(&item.path)?
-            };
-            Ok(ZiprInputFile {
-                vfs_path: item.vfs_path,
-                is_dir: item.is_dir,
-                modified_unix: item.modified_unix,
-                permissions: item.permissions,
-                data,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let raw_bytes: u64 = collected
+    // Every remaining format streams directly from disk: zero whole-tree fs::read buffering.
+    let raw_bytes: u64 = walk_items
         .iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| f.data.len() as u64)
-        .sum();
+        .filter(|i| !i.is_dir)
+        .map(|i| i.size)
+        .fold(0u64, u64::saturating_add);
+
+    let append_tar_entries = |writer: &mut dyn Write| -> Result<()> {
+        let mut builder = tar::Builder::new(writer);
+        for item in &walk_items {
+            if !item.is_dir {
+                let f = fs::File::open(&item.path)?;
+                let len = f.metadata()?.len();
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(len);
+                hdr.set_mode(item.permissions.unwrap_or(0o644));
+                if let Some(mtime) = item.modified_unix
+                    && mtime >= 0
+                {
+                    hdr.set_mtime(mtime as u64);
+                }
+                hdr.set_cksum();
+                builder.append_data(
+                    &mut hdr,
+                    &item.vfs_path,
+                    BufReader::with_capacity(256 * 1024, f),
+                )?;
+            }
+        }
+        builder.finish()?;
+        Ok(())
+    };
 
     match format {
         PackFormat::Zipr(_) => unreachable!("PackFormat::Zipr is handled by the streaming writer above"),
         PackFormat::Zip => {
-            let packed_bytes = zip_writer::write_zip_parallel(dest, &collected, 6)?;
+            let sources: Vec<zip_writer::ZipPackSource> = walk_items
+                .iter()
+                .map(|item| zip_writer::ZipPackSource {
+                    source_path: item.path.clone(),
+                    vfs_path: item.vfs_path.clone(),
+                    is_dir: item.is_dir,
+                    size: item.size,
+                    modified_unix: item.modified_unix,
+                    permissions: item.permissions,
+                })
+                .collect();
+            let packed_bytes = zip_writer::write_zip_streaming(dest, &sources, 6)?;
             Ok(PackSummary {
                 files: file_count,
                 raw_bytes,
@@ -1901,15 +1963,20 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 codec: "7z".into(),
                 message: e.to_string(),
             })?;
-            for item in &collected {
+            for item in &walk_items {
                 if !item.is_dir {
+                    let f = fs::File::open(&item.path)?;
+                    let len = f.metadata()?.len();
                     let mut ae = sevenz_rust2::ArchiveEntry::new_file(&item.vfs_path);
-                    ae.size = item.data.len() as u64;
-                    sz.push_archive_entry(ae, Some(Cursor::new(&item.data)))
-                        .map_err(|e| ZiprError::Codec {
-                            codec: "7z".into(),
-                            message: e.to_string(),
-                        })?;
+                    ae.size = len;
+                    sz.push_archive_entry(
+                        ae,
+                        Some(BufReader::with_capacity(256 * 1024, f)),
+                    )
+                    .map_err(|e| ZiprError::Codec {
+                        codec: "7z".into(),
+                        message: e.to_string(),
+                    })?;
                 }
             }
             sz.finish().map_err(|e| ZiprError::Codec {
@@ -1924,42 +1991,54 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
         }
-        PackFormat::Tar | PackFormat::TarZstd | PackFormat::TarGz => {
-            let mut tar_buf =
-                Vec::with_capacity((raw_bytes as usize).saturating_add(file_count * 512 + 4096));
-            {
-                let mut builder = tar::Builder::new(&mut tar_buf);
-                for item in &collected {
-                    if !item.is_dir {
-                        let mut hdr = tar::Header::new_gnu();
-                        hdr.set_size(item.data.len() as u64);
-                        hdr.set_mode(item.permissions.unwrap_or(0o644));
-                        if let Some(mtime) = item.modified_unix
-                            && mtime >= 0
-                        {
-                            hdr.set_mtime(mtime as u64);
-                        }
-                        hdr.set_cksum();
-                        builder.append_data(&mut hdr, &item.vfs_path, Cursor::new(&item.data))?;
-                    }
-                }
-                builder.finish()?;
-            }
-            let out_bytes = match format {
-                PackFormat::Tar => tar_buf,
-                PackFormat::TarZstd => compress_bytes(CodecId::Zstd, &tar_buf, 3)?,
-                PackFormat::TarGz => compress_gzip(&tar_buf, 6)?,
-                _ => unreachable!(),
-            };
-            if let Some(mut f) = open_or_replace_safe_file(dest)? {
-                f.write_all(&out_bytes)?;
-            } else {
-                return Err(ZiprError::PathTraversal(dest.to_path_buf()));
-            }
+        PackFormat::Tar => {
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let mut bw = BufWriter::with_capacity(2 * 1024 * 1024, file);
+            append_tar_entries(&mut bw)?;
+            bw.flush()?;
+            let packed_bytes = fs::metadata(dest)?.len();
             Ok(PackSummary {
                 files: file_count,
                 raw_bytes,
-                packed_bytes: out_bytes.len() as u64,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        PackFormat::TarZstd => {
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let mut enc = zstd::stream::write::Encoder::new(
+                BufWriter::with_capacity(2 * 1024 * 1024, file),
+                3,
+            )?;
+            let _ = enc.multithread(rayon::current_num_threads().min(16) as u32);
+            append_tar_entries(&mut enc)?;
+            let mut bw = enc.finish()?;
+            bw.flush()?;
+            let packed_bytes = fs::metadata(dest)?.len();
+            Ok(PackSummary {
+                files: file_count,
+                raw_bytes,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        PackFormat::TarGz => {
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let mut enc = flate2::write::GzEncoder::new(
+                BufWriter::with_capacity(2 * 1024 * 1024, file),
+                flate2::Compression::new(6),
+            );
+            append_tar_entries(&mut enc)?;
+            let mut bw = enc.finish()?;
+            bw.flush()?;
+            let packed_bytes = fs::metadata(dest)?.len();
+            Ok(PackSummary {
+                files: file_count,
+                raw_bytes,
+                packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
         }
@@ -1970,6 +2049,7 @@ pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<Pac
 mod tests {
     use super::*;
     use std::fs::File;
+    use zipr_codecs::compress_gzip;
 
     #[test]
     fn pack_and_open_zip_7z_zipr_tar() {
@@ -2246,6 +2326,10 @@ mod tests {
 #[cfg(test)]
 mod chaos_and_security_tests {
     use super::*;
+    use std::fs::File;
+    use zipr_codecs::{compress_bytes, compress_gzip};
+    use zipr_core::CodecId;
+    use zipr_format::ZiprInputFile;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn make_minimal_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
@@ -2968,6 +3052,262 @@ mod chaos_and_security_tests {
             fixed.read_entry_bytes(0, None, None).unwrap(),
             payload,
             "fixed VHD must extract exact raw bytes"
+        );
+    }
+
+    #[test]
+    fn streaming_pack_and_extract_zip_tar_gz_zst_7z_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        let small = b"small streaming payload\n".repeat(100);
+        let mut big = vec![0u8; 9 * 1024 * 1024 + 123];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        fs::write(src_dir.join("sub/small.txt"), &small).unwrap();
+        fs::write(src_dir.join("big.bin"), &big).unwrap();
+
+        let reg = ZiprRegistry;
+        let formats = [
+            ("zipr", PackFormat::Zipr(ZiprPackOptions::default())),
+            ("zip", PackFormat::Zip),
+            ("7z", PackFormat::SevenZ),
+            ("tar", PackFormat::Tar),
+            ("tar.zst", PackFormat::TarZstd),
+            ("tar.gz", PackFormat::TarGz),
+        ];
+        for (ext, fmt) in formats {
+            let archive = tmp.path().join(format!("bundle.{ext}"));
+            let summary = pack_directory(&src_dir, &archive, fmt).unwrap();
+            assert!(
+                summary.raw_bytes >= big.len() as u64,
+                "raw_bytes mismatch on .{ext}"
+            );
+            let out_dir = tmp.path().join(format!("out_{}", ext.replace('.', "_")));
+            if ext == "tar.gz" || ext == "tar.zst" {
+                let container = reg.open_path(&archive, None).unwrap();
+                let stream_out = tmp
+                    .path()
+                    .join(format!("stream_{}", ext.replace('.', "_")));
+                container
+                    .extract_to(&ExtractOptions::new(&stream_out), None)
+                    .unwrap();
+                let tar_path = stream_out.join("bundle.tar");
+                assert!(tar_path.exists(), "missing streamed tar for .{ext}");
+                let tar_c = reg.open_path(&tar_path, None).unwrap();
+                tar_c
+                    .extract_to(&ExtractOptions::new(&out_dir), None)
+                    .unwrap();
+            } else {
+                let container = reg.open_path(&archive, None).unwrap();
+                container
+                    .extract_to(&ExtractOptions::new(&out_dir), None)
+                    .unwrap();
+            }
+            assert_eq!(
+                fs::read(out_dir.join("sub/small.txt")).unwrap(),
+                small,
+                "small mismatch on .{ext}"
+            );
+            assert_eq!(
+                fs::read(out_dir.join("big.bin")).unwrap(),
+                big,
+                "big mismatch on .{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_overlap_bomb_rejected_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let payload = b"hello";
+        let crc = crc32_hash(payload);
+        let name1 = b"a.txt";
+        let name2 = b"b.txt";
+
+        let mut z = Vec::new();
+        // Local file header at offset 0.
+        z.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name1);
+        z.extend_from_slice(payload);
+        let cd_start = z.len() as u32;
+        for name in [name1.as_slice(), name2.as_slice()] {
+            z.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            z.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+            z.extend_from_slice(&20u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&crc.to_le_bytes());
+            z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(name);
+        }
+        let cd_size = z.len() as u32 - cd_start;
+        z.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&2u16.to_le_bytes());
+        z.extend_from_slice(&2u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+
+        let archive = tmp.path().join("overlap.zip");
+        fs::write(&archive, &z).unwrap();
+        let container = reg.open_path(&archive, None).unwrap();
+        let out_dir = tmp.path().join("out");
+        let err = container
+            .extract_to(&ExtractOptions::new(&out_dir), None)
+            .unwrap_err();
+        match err {
+            ZiprError::CorruptHeader(msg) => assert_eq!(
+                msg,
+                "ZIP archive contains overlapping compressed entry spans (zip bomb detected)"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+        assert!(!out_dir.join("a.txt").exists());
+        assert!(!out_dir.join("b.txt").exists());
+    }
+
+    #[test]
+    fn decompression_ratio_bomb_killed_mid_stream_without_leaving_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let limits = BombLimits {
+            max_compression_ratio: Some(100.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..BombLimits::default()
+        };
+
+        // Gzip single-stream bomb: 2 MiB zeros compressed into a few KiB.
+        let gz_path = tmp.path().join("zeros.gz");
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        fs::write(&gz_path, compress_gzip(&zeros, 6).unwrap()).unwrap();
+        let gz_c = reg.open_path(&gz_path, None).unwrap();
+        let gz_out = tmp.path().join("gz_out");
+        let mut opts = ExtractOptions::new(&gz_out);
+        opts.bomb_limits = limits;
+        let err = gz_c.extract_to(&opts, None).unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+        assert!(!gz_out.join("zeros").exists());
+
+        // ZIP Deflate bomb >2 MiB forces the streaming large-entry path and
+        // must clean up the partially written output file on abort.
+        let zip_path = tmp.path().join("bomb.zip");
+        let packed = zip_writer::write_zip_parallel(
+            &zip_path,
+            &[ZiprInputFile {
+                vfs_path: "zeros.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: vec![0u8; 3 * 1024 * 1024],
+            }],
+            6,
+        )
+        .unwrap();
+        assert!(packed < 256 * 1024, "expected tiny deflate payload, got {packed}");
+        let zip_c = reg.open_path(&zip_path, None).unwrap();
+        let zip_out = tmp.path().join("zip_out");
+        let mut zopts = ExtractOptions::new(&zip_out);
+        zopts.bomb_limits = limits;
+        let err = zip_c.extract_to(&zopts, None).unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+        assert!(!zip_out.join("zeros.bin").exists());
+    }
+
+    #[test]
+    fn extract_recursive_depth0_flat_files_not_charged_against_nested_guard() {
+        // The legacy 8 GiB / 250k caps apply only to nested depths (depth > 0).
+        let flat = RecursiveGuard::default();
+        flat.reserve_files_and_bytes(
+            0,
+            MAX_RECURSIVE_TOTAL_FILES + 1,
+            MAX_RECURSIVE_TOTAL_BYTES + 1,
+        )
+        .unwrap();
+        let nested_bytes = RecursiveGuard::default();
+        assert!(
+            nested_bytes
+                .reserve_files_and_bytes(1, 1, MAX_RECURSIVE_TOTAL_BYTES + 1)
+                .is_err()
+        );
+        let nested_files = RecursiveGuard::default();
+        assert!(
+            nested_files
+                .reserve_files_and_bytes(1, MAX_RECURSIVE_TOTAL_FILES + 1, 0)
+                .is_err()
+        );
+
+        // User-configured BombLimits apply at every depth, including depth 0.
+        let user = RecursiveGuard::new(BombLimits {
+            max_total_files: Some(2),
+            max_total_bytes: Some(1024),
+            ..BombLimits::default()
+        });
+        user.reserve_files_and_bytes(0, 2, 1024).unwrap();
+        assert!(user.reserve_files_and_bytes(0, 1, 0).is_err());
+        let user_bytes = RecursiveGuard::new(BombLimits {
+            max_total_bytes: Some(1024),
+            ..BombLimits::default()
+        });
+        assert!(user_bytes.reserve_files_and_bytes(0, 1, 1025).is_err());
+
+        // Real recursive extraction with flat depth-0 files plus a nested archive succeeds.
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let outer_path = tmp.path().join("outer.zip");
+        {
+            let f = File::create(&outer_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let store = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("flat.bin", store).unwrap();
+            zw.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+            zw.start_file("inner.zip", store).unwrap();
+            zw.write_all(&make_minimal_zip("inside.txt", b"nested"))
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let out_dir = tmp.path().join("out");
+        let sum = reg
+            .extract_recursive(
+                ArchiveSource::open_file(&outer_path).unwrap(),
+                &ExtractOptions::new(&out_dir),
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum.files_extracted, 2);
+        assert_eq!(
+            fs::read(out_dir.join("flat.bin")).unwrap().len(),
+            1024 * 1024
+        );
+        assert_eq!(
+            fs::read(out_dir.join("inner/inside.txt")).unwrap(),
+            b"nested"
         );
     }
 }
