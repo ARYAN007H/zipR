@@ -8207,9 +8207,13 @@ name = "zipr-formats"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "brotli",
+ "bzip2",
  "crc32fast",
  "flate2",
  "flume",
+ "lz4_flex",
+ "lzma-rust2 0.26.1",
  "rayon",
  "sevenz-rust2",
  "tar",
@@ -8220,6 +8224,7 @@ dependencies = [
  "zipr-core",
  "zipr-format",
  "zipr-rar",
+ "zstd",
 ]
 
 [[package]]

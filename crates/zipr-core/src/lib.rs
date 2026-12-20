@@ -7,18 +7,20 @@ pub use error::{Result, ZiprError};
 pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId, FormatSupport};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
-    ArchiveContainer, ArchiveSource, ArchiveStats, ConflictPolicy, ExtractOptions, ExtractSummary,
-    ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack, has_duplicate_target_paths,
-    has_unsafe_path_chars, human_size, is_clean_rel_vfs, is_windows_reserved_segment,
-    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, prepare_extract_targets,
-    read_to_end_capped, sanitize_extract_path, sanitize_extract_path_with_windows_rules,
-    set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
-    write_archive_slice_to_file, write_safe_file,
+    ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy,
+    ExtractOptions, ExtractSummary, ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack,
+    has_duplicate_target_paths, has_unsafe_path_chars, human_size, is_clean_rel_vfs,
+    is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
+    open_target_for_policy, prepare_extract_targets, read_to_end_capped, sanitize_extract_path,
+    sanitize_extract_path_with_windows_rules, set_file_permissions_safe, stream_copy_guarded,
+    unique_rename_path, verify_existing_dir_not_symlink, write_archive_slice_to_file,
+    write_safe_file,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::path::Path;
 
     #[test]
@@ -205,5 +207,93 @@ mod tests {
             "overwriting pre-existing symlink file must fail"
         );
         assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"top-secret");
+    }
+
+    #[test]
+    fn bomb_guard_and_stream_copy_guarded_enforce_limits() {
+        // Ratio bomb killed mid-stream while computing incremental CRC32.
+        let guard = BombGuard::new(BombLimits {
+            max_compression_ratio: Some(100.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..BombLimits::default()
+        });
+        let mut out = Vec::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let err = stream_copy_guarded(
+            std::io::repeat(0u8).take(2 * 1024 * 1024),
+            &mut out,
+            "zeros.bin",
+            1024,
+            None,
+            true,
+            &cancel,
+            &guard,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+        assert!(out.len() < 2 * 1024 * 1024, "must stop before full expansion");
+
+        // No 2 GiB-style cap: a 3 MiB stream copies fully with exact CRC32.
+        let payload = vec![0xA5u8; 3 * 1024 * 1024];
+        let guard = BombGuard::new(BombLimits {
+            max_compression_ratio: None,
+            ..BombLimits::default()
+        });
+        let mut out = Vec::new();
+        let (written, crc) = stream_copy_guarded(
+            std::io::Cursor::new(payload.as_slice()),
+            &mut out,
+            "ok.bin",
+            payload.len() as u64,
+            Some(payload.len() as u64),
+            true,
+            &cancel,
+            &guard,
+        )
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(out, payload);
+        assert_eq!(crc, Some(crc32fast::hash(&payload)));
+
+        // User-configured total byte & file caps and declared entry ceiling.
+        let guard = BombGuard::new(BombLimits {
+            max_total_bytes: Some(10),
+            max_total_files: Some(1),
+            ..BombLimits::default()
+        });
+        guard.record_file().unwrap();
+        assert!(guard.record_file().is_err());
+        assert!(guard.record_bytes(11).is_err());
+
+        let guard = BombGuard::new(BombLimits::default());
+        let mut out = Vec::new();
+        let err = stream_copy_guarded(
+            std::io::Cursor::new([1u8; 64].as_slice()),
+            &mut out,
+            "capped.bin",
+            64,
+            Some(32),
+            false,
+            &cancel,
+            &guard,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        // Cancellation check.
+        let guard = BombGuard::new(BombLimits::default());
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let err = stream_copy_guarded(
+            std::io::Cursor::new([1u8; 8].as_slice()),
+            &mut Vec::new(),
+            "c.bin",
+            8,
+            None,
+            false,
+            &cancelled,
+            &guard,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::Cancelled));
     }
 }

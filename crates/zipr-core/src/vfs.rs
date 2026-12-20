@@ -193,6 +193,158 @@ pub enum ConflictPolicy {
     Rename,
 }
 
+/// Configurable decompression-bomb & resource-exhaustion limits for extraction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BombLimits {
+    /// Optional cap on total extracted bytes across the operation (`None` = unlimited for flat archives).
+    pub max_total_bytes: Option<u64>,
+    /// Optional cap on total extracted files across the operation (`None` = unlimited for flat archives).
+    pub max_total_files: Option<u64>,
+    /// Maximum allowed expansion ratio (`uncompressed / compressed`) enforced once an entry
+    /// exceeds `ratio_check_min_bytes` (`None` disables ratio check). Default: `Some(250.0)`.
+    pub max_compression_ratio: Option<f64>,
+    /// Minimum bytes written for a single entry before `max_compression_ratio` is enforced.
+    /// Default: 32 MiB (prevents false positives on small highly-compressible files).
+    pub ratio_check_min_bytes: u64,
+    /// Reject ZIP archives containing overlapping local-file compressed spans (Fifield zip bombs).
+    /// Default: `true`.
+    pub reject_overlapping_entries: bool,
+}
+
+impl Default for BombLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: None,
+            max_total_files: None,
+            max_compression_ratio: Some(250.0),
+            ratio_check_min_bytes: 32 * 1024 * 1024,
+            reject_overlapping_entries: true,
+        }
+    }
+}
+
+/// Thread-safe decompression-bomb & resource-exhaustion guard shared across extraction workers.
+#[derive(Debug, Default)]
+pub struct BombGuard {
+    limits: BombLimits,
+    total_bytes: AtomicU64,
+    total_files: AtomicU64,
+}
+
+impl BombGuard {
+    pub fn new(limits: BombLimits) -> Self {
+        Self {
+            limits,
+            total_bytes: AtomicU64::new(0),
+            total_files: AtomicU64::new(0),
+        }
+    }
+
+    pub fn limits(&self) -> BombLimits {
+        self.limits
+    }
+
+    pub fn record_file(&self) -> Result<()> {
+        let count = self.total_files.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if let Some(max_files) = self.limits.max_total_files
+            && count > max_files
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: file count {count} > max {max_files}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn record_bytes(&self, added: u64) -> Result<()> {
+        if added == 0 {
+            return Ok(());
+        }
+        let total = self.total_bytes.fetch_add(added, Ordering::Relaxed).saturating_add(added);
+        if let Some(max_bytes) = self.limits.max_total_bytes
+            && total > max_bytes
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: total bytes {total} > max {max_bytes}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_ratio(&self, entry_name: &str, written: u64, compressed_size: u64) -> Result<()> {
+        let Some(max_ratio) = self.limits.max_compression_ratio else {
+            return Ok(());
+        };
+        if written < self.limits.ratio_check_min_bytes {
+            return Ok(());
+        }
+        let denom = compressed_size.max(1) as f64;
+        let ratio = (written as f64) / denom;
+        if ratio > max_ratio {
+            return Err(ZiprError::CorruptHeader(format!(
+                "decompression bomb detected on '{entry_name}': expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({written} bytes from {compressed_size} compressed bytes)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Streams bytes from `reader` into `writer` with bounded memory (128 KiB buffer),
+/// no 2 GiB size cap, live cancellation checks, decompression-bomb enforcement,
+/// and optional incremental CRC32 computation.
+///
+/// Returns `(bytes_written, crc32_if_computed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_copy_guarded<R: Read, W: io::Write>(
+    mut reader: R,
+    mut writer: W,
+    entry_name: &str,
+    compressed_size: u64,
+    max_entry_bytes: Option<u64>,
+    compute_crc32: bool,
+    cancel_flag: &AtomicBool,
+    guard: &BombGuard,
+) -> Result<(u64, Option<u32>)> {
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut hasher = if compute_crc32 {
+        Some(crc32fast::Hasher::new())
+    } else {
+        None
+    };
+    let mut total_written = 0u64;
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let chunk = &buf[..n];
+        let next_total = total_written.saturating_add(n as u64);
+        if let Some(limit) = max_entry_bytes
+            && next_total > limit
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "entry '{entry_name}' decompressed size exceeds declared/configured limit ({limit} bytes)"
+            )));
+        }
+        guard.record_bytes(n as u64)?;
+        guard.check_ratio(entry_name, next_total, compressed_size)?;
+        if let Some(h) = hasher.as_mut() {
+            h.update(chunk);
+        }
+        writer.write_all(chunk)?;
+        total_written = next_total;
+    }
+
+    Ok((total_written, hasher.map(|h| h.finalize())))
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub dest_dir: PathBuf,
@@ -202,6 +354,7 @@ pub struct ExtractOptions {
     pub preserve_permissions: bool,
     pub selected_ids: Option<Vec<u64>>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub bomb_limits: BombLimits,
 }
 
 impl ExtractOptions {
@@ -214,6 +367,7 @@ impl ExtractOptions {
             preserve_permissions: false,
             selected_ids: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            bomb_limits: BombLimits::default(),
         }
     }
 }

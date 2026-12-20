@@ -114,6 +114,16 @@ enum Commands {
         max_depth: usize,
         #[arg(long, help = "Skip CRC32/BLAKE3 verification for maximum raw throughput")]
         no_verify: bool,
+        #[arg(long, help = "Maximum total uncompressed bytes to extract")]
+        max_bytes: Option<u64>,
+        #[arg(long, help = "Maximum total files to extract")]
+        max_files: Option<u64>,
+        #[arg(
+            long,
+            default_value_t = 250.0,
+            help = "Maximum allowed expansion ratio (uncompressed/compressed); <= 0 disables"
+        )]
+        max_ratio: f64,
     },
     /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, or .tar.gz
     Pack {
@@ -260,11 +270,21 @@ fn main() -> Result<()> {
             recursive,
             max_depth,
             no_verify,
+            max_bytes,
+            max_files,
+            max_ratio,
         } => {
             let mut opts = ExtractOptions::new(&dest);
             opts.password = password;
             opts.conflict = ConflictPolicy::Overwrite;
             opts.verify_checksums = !no_verify;
+            opts.bomb_limits.max_total_bytes = max_bytes;
+            opts.bomb_limits.max_total_files = max_files;
+            opts.bomb_limits.max_compression_ratio = if max_ratio > 0.0 {
+                Some(max_ratio)
+            } else {
+                None
+            };
 
             let summary = if recursive {
                 let src = ArchiveSource::open_file(&archive)?;
