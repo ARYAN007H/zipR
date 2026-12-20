@@ -1,15 +1,13 @@
 use std::collections::HashSet;
 
-use zipr_codecs::{decompress_bytes, decompress_zlib};
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, VfsEntry, ZiprError,
+    ArchiveContainer, ArchiveSource, CodecId, FormatId, FormatSupport, Result, VfsEntry, ZiprError,
 };
 
 #[derive(Debug, Clone)]
 enum DiskSpan {
     Raw { offset: usize, len: usize },
     Extents(Vec<(usize, usize)>),
-    ZlibBlocks { blocks: Vec<(usize, usize)>, size: usize },
     Synthetic(Vec<u8>),
 }
 
@@ -25,27 +23,22 @@ pub struct DiskImageContainer {
 
 impl DiskImageContainer {
     pub fn open(format: FormatId, source: ArchiveSource) -> Result<Self> {
+        if format.support() == FormatSupport::IdentifyOnly {
+            return Err(ZiprError::UnsupportedFormat(format!(
+                "{} is currently identify-only; extraction is not yet implemented",
+                format.descriptor().name
+            )));
+        }
         let bytes = source.as_bytes();
         let (entries, spans) = match format {
             FormatId::Iso => parse_iso9660(bytes)?,
-            FormatId::Udf => parse_udf_summary(bytes)?,
             FormatId::Gpt => parse_gpt(bytes)?,
             FormatId::Mbr => parse_mbr(bytes)?,
             FormatId::Apm => parse_apm(bytes)?,
             FormatId::Fat => parse_fat(bytes)?,
             FormatId::Ntfs => parse_ntfs(bytes)?,
-            FormatId::Ext => parse_ext(bytes)?,
-            FormatId::SquashFs => parse_squashfs_meta(bytes)?,
-            FormatId::CramFs => parse_cramfs_meta(bytes)?,
-            FormatId::Dmg => parse_dmg(bytes)?,
             FormatId::Sparse => parse_android_sparse(bytes)?,
             FormatId::Vhd => parse_vhd(bytes)?,
-            FormatId::Vhdx | FormatId::Vdi | FormatId::Vmdk | FormatId::Qcow2 => {
-                parse_vm_disk_meta(format, bytes)?
-            }
-            FormatId::Hfs | FormatId::Apfs | FormatId::Uefi | FormatId::Avb | FormatId::Lvm | FormatId::Lp => {
-                parse_generic_fs_meta(format, bytes)?
-            }
             _ => return Err(ZiprError::UnsupportedFormat(format!("{format:?}"))),
         };
         Ok(Self {
@@ -101,23 +94,6 @@ impl ArchiveContainer for DiskImageContainer {
                         acc.extend_from_slice(&bytes[off..end]);
                     }
                 }
-                acc
-            }
-            DiskSpan::ZlibBlocks { blocks, size } => {
-                let mut acc = Vec::with_capacity((*size).min(64 * 1024 * 1024));
-                for &(off, len) in blocks {
-                    let end = off.saturating_add(len).min(bytes.len());
-                    if off < bytes.len() {
-                        acc.extend_from_slice(&decompress_zlib(&bytes[off..end])?);
-                        if acc.len() > 512 * 1024 * 1024 {
-                            return Err(ZiprError::Codec {
-                                codec: "DMG-Zlib".into(),
-                                message: "decompressed DMG extent exceeds 512 MiB limit".into(),
-                            });
-                        }
-                    }
-                }
-                acc.truncate(*size);
                 acc
             }
             DiskSpan::Synthetic(v) => v.clone(),
@@ -633,105 +609,6 @@ fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)
     out
 }
 
-fn parse_ext(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    if bytes.len() < 2048 || bytes[1080] != 0x53 || bytes[1081] != 0xEF {
-        return Err(ZiprError::CorruptHeader("missing EXT2/3/4 0xEF53 magic".into()));
-    }
-    let inodes_count = u32::from_le_bytes(bytes[1024..1028].try_into().expect("4"));
-    let blocks_count = u32::from_le_bytes(bytes[1028..1032].try_into().expect("4"));
-    let log_block_size = u32::from_le_bytes(bytes[1048..1052].try_into().expect("4"));
-    let block_size = 1024usize << log_block_size.min(6);
-    let vol_name = String::from_utf8_lossy(&bytes[1144..1160])
-        .trim_end_matches('\0')
-        .to_string();
-
-    let report = format!(
-        "EXT2/3/4 Superblock\nVolume: {}\nBlock Size: {} bytes\nBlocks: {}\nInodes: {}\n",
-        if vol_name.is_empty() { "<unnamed>" } else { &vol_name },
-        block_size,
-        blocks_count,
-        inodes_count
-    );
-    let mut e = VfsEntry::from_raw_path(0, "ext_superblock.txt", false);
-    e.size = report.len() as u64;
-    e.packed_size = e.size;
-    e.codec = CodecId::Filesystem;
-    Ok((vec![e], vec![DiskSpan::Synthetic(report.into_bytes())]))
-}
-
-fn parse_squashfs_meta(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    if bytes.len() < 96 {
-        return Err(ZiprError::CorruptHeader("SquashFS header too small".into()));
-    }
-    let inodes = u32::from_le_bytes(bytes[4..8].try_into().expect("4"));
-    let block_size = u32::from_le_bytes(bytes[12..16].try_into().expect("4"));
-    let comp_id = u16::from_le_bytes([bytes[20], bytes[21]]);
-    let comp_name = match comp_id {
-        1 => "GZIP",
-        2 => "LZMA",
-        3 => "LZO",
-        4 => "XZ",
-        5 => "LZ4",
-        6 => "ZSTD",
-        _ => "Unknown",
-    };
-    let info = format!(
-        "SquashFS v4.0\nInodes: {inodes}\nBlock Size: {block_size}\nCompressor: {comp_name}\n"
-    );
-    let mut e = VfsEntry::from_raw_path(0, "squashfs_superblock.txt", false);
-    e.size = info.len() as u64;
-    e.packed_size = e.size;
-    e.codec = CodecId::Filesystem;
-    Ok((vec![e], vec![DiskSpan::Synthetic(info.into_bytes())]))
-}
-
-fn parse_cramfs_meta(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    if bytes.len() < 64 {
-        return Err(ZiprError::CorruptHeader("CramFS truncated".into()));
-    }
-    let size = u32::from_le_bytes(bytes[4..8].try_into().expect("4"));
-    let name = String::from_utf8_lossy(&bytes[48..64])
-        .trim_end_matches('\0')
-        .to_string();
-    let info = format!("CramFS Image\nName: {name}\nSize: {size} bytes\n");
-    let mut e = VfsEntry::from_raw_path(0, "cramfs_info.txt", false);
-    e.size = info.len() as u64;
-    e.packed_size = info.len() as u64;
-    Ok((vec![e], vec![DiskSpan::Synthetic(info.into_bytes())]))
-}
-
-fn parse_dmg(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    if bytes.len() < 512 {
-        return Err(ZiprError::CorruptHeader("DMG too small".into()));
-    }
-    let koly = &bytes[bytes.len() - 512..];
-    if &koly[0..4] != b"koly" {
-        return Err(ZiprError::CorruptHeader("missing DMG koly trailer".into()));
-    }
-    let Ok(xml_off) = usize::try_from(u64::from_be_bytes(koly[216..224].try_into().expect("8")))
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let Ok(xml_len) = usize::try_from(u64::from_be_bytes(koly[224..232].try_into().expect("8")))
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut entries = Vec::new();
-    let mut spans = Vec::new();
-    if xml_off.checked_add(xml_len).is_some_and(|end| end <= bytes.len()) && xml_len > 0 {
-        let mut e = VfsEntry::from_raw_path(0, "blkx_plist.xml", false);
-        e.size = xml_len as u64;
-        e.packed_size = xml_len as u64;
-        e.codec = CodecId::Filesystem;
-        entries.push(e);
-        spans.push(DiskSpan::Raw {
-            offset: xml_off,
-            len: xml_len,
-        });
-    }
-    Ok((entries, spans))
-}
-
 fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 28 || &bytes[0..4] != b"\x3A\xFF\x26\xED" {
         return Err(ZiprError::CorruptHeader("missing Android sparse magic".into()));
@@ -778,52 +655,17 @@ fn parse_vhd(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     }
     let cur_size = u64::from_be_bytes(f[48..56].try_into().expect("8"));
     let disk_type = u32::from_be_bytes(f[60..64].try_into().expect("4"));
+    if disk_type != 2 {
+        return Err(ZiprError::UnsupportedFormat(format!(
+            "VHD disk type {disk_type} (dynamic/differencing) is not yet supported; only fixed VHD images can be extracted"
+        )));
+    }
     let mut e = VfsEntry::from_raw_path(0, "disk0.img", false);
     e.size = cur_size;
     e.packed_size = bytes.len() as u64;
-    let span = if disk_type == 2 {
-        DiskSpan::Raw {
-            offset: 0,
-            len: bytes.len() - 512,
-        }
-    } else {
-        DiskSpan::Synthetic(format!("VHD Dynamic Disk\nVirtual Size: {cur_size} bytes\n").into_bytes())
+    let span = DiskSpan::Raw {
+        offset: 0,
+        len: bytes.len() - 512,
     };
     Ok((vec![e], vec![span]))
-}
-
-fn parse_vm_disk_meta(format: FormatId, bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    let summary = format!(
-        "Virtual Disk Container ({:?})\nBacking Size: {} bytes\n",
-        format,
-        bytes.len()
-    );
-    let _ = decompress_bytes;
-    let mut e = VfsEntry::from_raw_path(0, "virtual_disk_info.txt", false);
-    e.size = summary.len() as u64;
-    e.packed_size = bytes.len() as u64;
-    e.codec = CodecId::Filesystem;
-    Ok((vec![e], vec![DiskSpan::Synthetic(summary.into_bytes())]))
-}
-
-fn parse_generic_fs_meta(format: FormatId, bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    let summary = format!(
-        "Disk/Firmware Container ({})\nSize: {} bytes\n",
-        format.descriptor().name,
-        bytes.len()
-    );
-    let mut e = VfsEntry::from_raw_path(0, "volume_metadata.txt", false);
-    e.size = summary.len() as u64;
-    e.packed_size = bytes.len() as u64;
-    e.codec = CodecId::Filesystem;
-    Ok((vec![e], vec![DiskSpan::Synthetic(summary.into_bytes())]))
-}
-
-fn parse_udf_summary(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
-    let summary = format!("UDF (ECMA-167) Optical Disc Image\nSize: {} bytes\n", bytes.len());
-    let mut e = VfsEntry::from_raw_path(0, "udf_descriptor.txt", false);
-    e.size = summary.len() as u64;
-    e.packed_size = e.size;
-    e.codec = CodecId::Filesystem;
-    Ok((vec![e], vec![DiskSpan::Synthetic(summary.into_bytes())]))
 }

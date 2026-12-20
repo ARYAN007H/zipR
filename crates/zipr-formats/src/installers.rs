@@ -3,18 +3,13 @@ use std::sync::Arc;
 use flate2::{Decompress, FlushDecompress, Status};
 use zipr_codecs::{decode_ms_szdd, decompress_bytes, decompress_zlib};
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, VfsEntry, ZiprError,
+    ArchiveContainer, ArchiveSource, CodecId, FormatId, FormatSupport, Result, VfsEntry, ZiprError,
     inspect_executable,
 };
 
 #[derive(Debug, Clone)]
 enum SpanKind {
     Raw {
-        offset: usize,
-        len: usize,
-    },
-    #[allow(dead_code)]
-    Zlib {
         offset: usize,
         len: usize,
     },
@@ -53,17 +48,19 @@ pub struct InstallerContainer {
 
 impl InstallerContainer {
     pub fn open(format: FormatId, source: ArchiveSource) -> Result<Self> {
+        if format.support() == FormatSupport::IdentifyOnly {
+            return Err(ZiprError::UnsupportedFormat(format!(
+                "{} is currently identify-only; extraction is not yet implemented",
+                format.descriptor().name
+            )));
+        }
         let bytes = source.as_bytes();
         let (entries, spans) = match format {
             FormatId::Ar | FormatId::Deb => parse_ar_or_deb(bytes)?,
             FormatId::Cpio => parse_cpio(bytes)?,
             FormatId::Cab => parse_cab(bytes)?,
-            FormatId::Xar => parse_xar(bytes)?,
             FormatId::Rpm => parse_rpm(bytes)?,
-            FormatId::Wim => parse_wim(bytes)?,
-            FormatId::Chm => parse_chm(bytes)?,
             FormatId::MsiCom => parse_cfb(bytes)?,
-            FormatId::Nsis => parse_nsis(bytes)?,
             FormatId::Arj => parse_arj(bytes)?,
             FormatId::Lzh => parse_lzh(bytes)?,
             FormatId::Mslz => parse_szdd(source.name(), bytes)?,
@@ -119,13 +116,6 @@ impl ArchiveContainer for InstallerContainer {
                     .filter(|&e| e <= bytes.len())
                     .ok_or_else(|| ZiprError::CorruptHeader("span out of bounds".into()))?;
                 bytes[*offset..end].to_vec()
-            }
-            SpanKind::Zlib { offset, len } => {
-                let end = offset
-                    .checked_add(*len)
-                    .filter(|&e| e <= bytes.len())
-                    .ok_or_else(|| ZiprError::CorruptHeader("span out of bounds".into()))?;
-                decompress_zlib(&bytes[*offset..end])?
             }
             SpanKind::CabStore {
                 chunks,
@@ -644,31 +634,6 @@ fn parse_cab(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     Ok((entries, spans))
 }
 
-fn parse_xar(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    if bytes.len() < 28 || &bytes[0..4] != b"xar!" {
-        return Err(ZiprError::CorruptHeader("missing xar! magic".into()));
-    }
-    let hdr_size = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    let toc_comp_len = usize::try_from(u64::from_be_bytes(bytes[8..16].try_into().expect("8")))
-        .map_err(|_| ZiprError::CorruptHeader("XAR TOC length overflow".into()))?;
-    let heap_start = hdr_size
-        .checked_add(toc_comp_len)
-        .ok_or_else(|| ZiprError::CorruptHeader("XAR TOC offset overflow".into()))?;
-    if hdr_size > bytes.len() || heap_start > bytes.len() {
-        return Err(ZiprError::CorruptHeader("XAR TOC truncated".into()));
-    }
-    let toc_xml = decompress_zlib(&bytes[hdr_size..heap_start])?;
-    let mut entries = Vec::new();
-    let mut spans = Vec::new();
-    let mut e = VfsEntry::from_raw_path(0, "toc.xml", false);
-    e.size = toc_xml.len() as u64;
-    e.packed_size = toc_comp_len as u64;
-    e.codec = CodecId::Deflate;
-    entries.push(e);
-    spans.push(SpanKind::SyntheticText(toc_xml));
-    Ok((entries, spans))
-}
-
 fn parse_rpm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     if bytes.len() < 96 || &bytes[0..4] != b"\xED\xAB\xEE\xDB" {
         return Err(ZiprError::CorruptHeader("missing RPM lead magic".into()));
@@ -705,54 +670,6 @@ fn parse_rpm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         len: payload_len,
     });
     Ok((entries, spans))
-}
-
-fn parse_wim(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    if bytes.len() < 208 || &bytes[0..8] != b"MSWIM\0\0\0" {
-        return Err(ZiprError::CorruptHeader("missing MSWIM header".into()));
-    }
-    let flags = u32::from_le_bytes(bytes[16..20].try_into().expect("4"));
-    let image_count = u32::from_le_bytes(bytes[44..48].try_into().expect("4"));
-    let xml_size = usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().expect("8")))
-        .unwrap_or(0);
-    let xml_offset = usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().expect("8")))
-        .unwrap_or(0);
-
-    let mut entries = Vec::new();
-    let mut spans = Vec::new();
-    if xml_offset.checked_add(xml_size).is_some_and(|end| end <= bytes.len()) && xml_size > 0 {
-        let mut e = VfsEntry::from_raw_path(0, "[1].xml", false);
-        e.size = xml_size as u64;
-        e.packed_size = xml_size as u64;
-        entries.push(e);
-        spans.push(SpanKind::Raw {
-            offset: xml_offset,
-            len: xml_size,
-        });
-    }
-    let summary = format!(
-        "WIM Header\nImages: {image_count}\nFlags: 0x{flags:08x}\nXML Offset: 0x{xml_offset:x} ({xml_size} bytes)\n"
-    );
-    let mut info = VfsEntry::from_raw_path(entries.len() as u64, "wim_manifest.txt", false);
-    info.size = summary.len() as u64;
-    info.packed_size = info.size;
-    entries.push(info);
-    spans.push(SpanKind::SyntheticText(summary.into_bytes()));
-    Ok((entries, spans))
-}
-
-fn parse_chm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    if bytes.len() < 96 || &bytes[0..4] != b"ITSF" {
-        return Err(ZiprError::CorruptHeader("missing ITSF CHM header".into()));
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4"));
-    let total_hdr = u32::from_le_bytes(bytes[8..12].try_into().expect("4"));
-    let info = format!("CHM ITSF v{version}\nHeader Bytes: {total_hdr}\nFile Size: {}\n", bytes.len());
-    let mut e = VfsEntry::from_raw_path(0, "chm_index.txt", false);
-    e.size = info.len() as u64;
-    e.packed_size = info.len() as u64;
-    e.codec = CodecId::Lzx;
-    Ok((vec![e], vec![SpanKind::SyntheticText(info.into_bytes())]))
 }
 
 fn parse_cfb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
@@ -805,21 +722,6 @@ fn parse_cfb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         }
     }
     Ok((entries, spans))
-}
-
-fn parse_nsis(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    let off = crate::detect::find_nsis_offset(bytes)
-        .ok_or_else(|| ZiprError::CorruptHeader("NSIS overlay not found".into()))?;
-    let header_size = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().expect("4"));
-    let archive_size = u32::from_le_bytes(bytes[off + 24..off + 28].try_into().expect("4")) as usize;
-    let info = format!(
-        "NSIS Installer Overlay\nOffset: 0x{off:x}\nHeader Size: {header_size} bytes\nArchive Size: {archive_size} bytes\n"
-    );
-    let mut e = VfsEntry::from_raw_path(0, "nsis_header.txt", false);
-    e.size = info.len() as u64;
-    e.packed_size = info.len() as u64;
-    e.codec = CodecId::Lzma;
-    Ok((vec![e], vec![SpanKind::SyntheticText(info.into_bytes())]))
 }
 
 fn skip_arj_header_tail(bytes: &[u8], hdr_end: usize) -> Result<usize> {

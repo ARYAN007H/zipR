@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use zipr_codecs::run_live_benchmark;
-use zipr_core::{ArchiveSource, ExtractOptions, FormatId, human_size};
+use zipr_core::{ArchiveSource, ExtractOptions, FormatId, FormatSupport, human_size};
 
 use crate::preview_pane::{SyntaxHighlightEngine, render_preview_panel};
 use crate::state::{SortColumn, WorkbenchModel};
@@ -323,6 +323,20 @@ impl Render for ZiprWorkbench {
                     ),
             );
 
+        let all_formats = FormatId::all();
+        let full_formats = all_formats
+            .iter()
+            .filter(|f| f.support() == FormatSupport::Full)
+            .count();
+        let extract_only_formats = all_formats
+            .iter()
+            .filter(|f| f.support() == FormatSupport::ExtractOnly)
+            .count();
+        let identify_only_formats = all_formats
+            .iter()
+            .filter(|f| f.support() == FormatSupport::IdentifyOnly)
+            .count();
+
         let status_bar = div()
             .flex()
             .items_center()
@@ -335,7 +349,12 @@ impl Render for ZiprWorkbench {
             .text_xs()
             .text_color(ZiprPalette::text_muted())
             .child(self.model.status_banner.clone())
-            .child(format!("{} supported formats", FormatId::all().len()));
+            .child(format!(
+                "{} extractable ({} packable) · {} identify-only",
+                full_formats + extract_only_formats,
+                full_formats,
+                identify_only_formats
+            ));
 
         div()
             .flex()
