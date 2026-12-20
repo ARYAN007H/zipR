@@ -708,21 +708,47 @@ pub fn is_windows_reserved_segment(seg: &str) -> bool {
         return true;
     }
     let stem = trimmed.split('.').next().unwrap_or(trimmed);
-    stem.eq_ignore_ascii_case("CON")
-        || stem.eq_ignore_ascii_case("PRN")
-        || stem.eq_ignore_ascii_case("AUX")
-        || stem.eq_ignore_ascii_case("NUL")
-        || (stem.len() == 4
-            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    let b = stem.as_bytes();
+    b.eq_ignore_ascii_case(b"CON")
+        || b.eq_ignore_ascii_case(b"PRN")
+        || b.eq_ignore_ascii_case(b"AUX")
+        || b.eq_ignore_ascii_case(b"NUL")
+        || (b.len() == 4
+            && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+            && matches!(b[3], b'1'..=b'9'))
 }
 
-pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
+#[inline]
+fn is_clean_rel_vfs_inner(path: &str, enforce_windows_rules: bool) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains("//")
+        || (enforce_windows_rules && path.contains(':'))
+    {
+        return false;
+    }
+    for seg in path.split('/') {
+        if seg == "." || seg == ".." {
+            return false;
+        }
+        if enforce_windows_rules && !seg.is_empty() && is_windows_reserved_segment(seg) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sanitize_extract_path_with_windows_rules(
+    dest_dir: &Path,
+    entry_path: &str,
+    enforce_windows_rules: bool,
+) -> Result<PathBuf> {
     if has_unsafe_path_chars(entry_path) {
         return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
     }
-    // Zero-allocation fast path strictly for clean forward-slash Normal segments
-    if is_clean_rel_vfs(entry_path) {
+    // Zero-allocation fast path strictly for clean forward-slash Normal segments.
+    if is_clean_rel_vfs_inner(entry_path, enforce_windows_rules) {
         return Ok(dest_dir.join(entry_path));
     }
     let normalized = entry_path.replace('\\', "/");
@@ -731,13 +757,15 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     for comp in rel.components() {
         match comp {
             Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                let is_win_drive = s.len() >= 2
-                    && s.as_bytes()[0].is_ascii_alphabetic()
-                    && s.as_bytes()[1] == b':';
-                // Reject NTFS Alternate Data Streams / colons consistently with `is_clean_rel_vfs`.
-                if is_win_drive || s.contains(':') || is_windows_reserved_segment(&s) {
-                    return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+                if enforce_windows_rules {
+                    let s = seg.to_string_lossy();
+                    let is_win_drive = s.len() >= 2
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':';
+                    // Reject Windows drive prefixes, NTFS Alternate Data Streams / colons, and reserved device names.
+                    if is_win_drive || s.contains(':') || is_windows_reserved_segment(&s) {
+                        return Err(ZiprError::PathTraversal(PathBuf::from(entry_path)));
+                    }
                 }
                 clean.push(seg);
             }
@@ -753,28 +781,13 @@ pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBu
     Ok(dest_dir.join(clean))
 }
 
+pub fn sanitize_extract_path(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
+    sanitize_extract_path_with_windows_rules(dest_dir, entry_path, cfg!(windows))
+}
+
 #[inline]
 pub fn is_clean_rel_vfs(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.starts_with("./")
-        || path.contains('\\')
-        || path.contains("..")
-        || path.contains(':')
-        || path.contains("//")
-        || path.contains("/./")
-        || path == "."
-        || path.ends_with("/.")
-        || has_unsafe_path_chars(path)
-    {
-        return false;
-    }
-    for seg in path.split('/') {
-        if !seg.is_empty() && is_windows_reserved_segment(seg) {
-            return false;
-        }
-    }
-    true
+    !has_unsafe_path_chars(path) && is_clean_rel_vfs_inner(path, cfg!(windows))
 }
 
 pub fn prepare_extract_targets<'a>(

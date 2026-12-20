@@ -2560,15 +2560,40 @@ mod chaos_and_security_tests {
             assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_TOUCH");
         }
 
-        // 2) Windows reserved names + BiDi RTL spoof + dir/file collisions in ZIP
-        for bad_path in ["CON.txt", "nested/nul", "\u{202E}txt.exe", "../../escape.txt"] {
+        // 2) Windows reserved names (only enforced on Windows) + BiDi RTL spoof + dir/file collisions in ZIP
+        for bad_path in ["\u{202E}txt.exe", "../../escape.txt"] {
             let z = make_minimal_zip(bad_path, b"payload");
             let c = reg.open_source(ArchiveSource::from_bytes("bad.zip", z), None).unwrap();
             assert!(
                 c.extract_to(&ExtractOptions::new(tmp.path().join("bad_out")), None)
                     .is_err(),
-                "expected traversal/reserved rejection for {bad_path:?}"
+                "expected traversal/bidi rejection for {bad_path:?}"
             );
+        }
+        #[cfg(windows)]
+        for bad_path in ["CON.txt", "nested/nul"] {
+            let z = make_minimal_zip(bad_path, b"payload");
+            let c = reg.open_source(ArchiveSource::from_bytes("bad.zip", z), None).unwrap();
+            assert!(
+                c.extract_to(&ExtractOptions::new(tmp.path().join("bad_out")), None)
+                    .is_err(),
+                "expected Windows reserved-name rejection for {bad_path:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let unix_ok = tmp.path().join("windows_names_unix_ok");
+            for ok_path in ["aux.c", "src/con.h", "nested/nul"] {
+                let z = make_minimal_zip(ok_path, b"payload");
+                let c = reg
+                    .open_source(ArchiveSource::from_bytes("unix_ok.zip", z), None)
+                    .unwrap();
+                let sum = c
+                    .extract_to(&ExtractOptions::new(&unix_ok), None)
+                    .unwrap();
+                assert_eq!(sum.files_extracted, 1);
+                assert_eq!(fs::read(unix_ok.join(ok_path)).unwrap(), b"payload");
+            }
         }
 
         // 3) Benign weird paths: spaces, deep nesting, Unicode emoji, 0-byte files must succeed!
@@ -2784,7 +2809,14 @@ mod chaos_and_security_tests {
         .unwrap();
         assert!(fat_c.entries().is_empty());
 
-        // 8) NTFS ADS colon rejected in sanitize_extract_path
-        assert!(sanitize_extract_path(tmp.path(), "report.txt:hidden_stream").is_err());
+        // 8) NTFS ADS colon rejected by Windows path rules (enforced on every OS)
+        assert!(
+            zipr_core::sanitize_extract_path_with_windows_rules(
+                tmp.path(),
+                "report.txt:hidden_stream",
+                true
+            )
+            .is_err()
+        );
     }
 }
