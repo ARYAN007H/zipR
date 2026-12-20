@@ -11,16 +11,19 @@ pub use codecs::{
 };
 pub use crypto::{
     blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad,
-    decrypt_xchacha20, derive_key_argon2id, derive_rar5_keys, encrypt_xchacha20, sha256_hash,
+    decrypt_xchacha20, derive_key_argon2id, derive_rar5_keys, encrypt_aes256_cbc_nopad,
+    encrypt_xchacha20, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32, sha256_hash,
 };
 pub use filters::{
     decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta, decode_ms_szdd,
-    decode_unix_compress_z,
+    decode_rar5_arm, decode_rar5_delta, decode_rar5_e8, decode_unix_compress_z,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
     use zipr_core::CodecId;
 
     #[test]
@@ -75,6 +78,112 @@ mod tests {
     }
 
     #[test]
+    fn rar5_filters_match_spec() {
+        let mut one_channel = vec![0xF6, 0xFE, 0xFD, 0x01];
+        decode_rar5_delta(&mut one_channel, 1);
+        assert_eq!(one_channel, vec![10, 12, 15, 14]);
+
+        let mut rgb_planar = vec![
+            0xFF, 0xFD, 0xFD, 0xFD, 0xFD, // channel 0
+            0xFE, 0xFD, 0xFD, 0xFD, 0xFD, // channel 1
+            0xFD, 0xFD, 0xFD, 0xFD, 0xFD, // channel 2
+        ];
+        decode_rar5_delta(&mut rgb_planar, 3);
+        assert_eq!(rgb_planar, (1u8..=15).collect::<Vec<_>>());
+
+        fn instruction(opcode: u8, address: u32) -> [u8; 5] {
+            let mut bytes = [0u8; 5];
+            bytes[0] = opcode;
+            bytes[1..].copy_from_slice(&address.to_le_bytes());
+            bytes
+        }
+
+        let original = [
+            instruction(0xE8, 0xFFFF_F000), // negative address that wraps into the file
+            instruction(0xE8, 0x00FF_F000), // positive address near the 16 MiB boundary
+            instruction(0xE8, 0xF000_0000), // negative address outside the file range
+            instruction(0xE8, 0x0100_1000), // positive address at or above 16 MiB
+            instruction(0xE9, 0x0000_2000), // decoded only by E8E9
+        ]
+        .concat();
+
+        let mut e8_only = original.clone();
+        decode_rar5_e8(&mut e8_only, 0x1000, false);
+        let expected_e8_only = [
+            instruction(0xE8, 0x00FF_F000),
+            instruction(0xE8, 0x00FF_DFFA),
+            instruction(0xE8, 0xF000_0000),
+            instruction(0xE8, 0x0100_1000),
+            instruction(0xE9, 0x0000_2000),
+        ]
+        .concat();
+        assert_eq!(e8_only, expected_e8_only);
+
+        let mut e8e9 = original;
+        decode_rar5_e8(&mut e8e9, 0x1000, true);
+        let expected_e8e9 = [
+            instruction(0xE8, 0x00FF_F000),
+            instruction(0xE8, 0x00FF_DFFA),
+            instruction(0xE8, 0xF000_0000),
+            instruction(0xE8, 0x0100_1000),
+            instruction(0xE9, 0x0000_0FEB),
+        ]
+        .concat();
+        assert_eq!(e8e9, expected_e8e9);
+
+        let mut arm = vec![
+            0x56, 0x35, 0x12, 0xEB, // original immediate 0x123456, encoded with +0x100
+            0x22, 0x44, 0x65, 0xEB, // original immediate 0x654321, encoded with +0x101
+            0x01, 0x02, 0x03, 0xEA, // non-BL instruction
+            0x99, 0x88, // trailing unaligned bytes
+        ];
+        decode_rar5_arm(&mut arm, 0x400);
+        assert_eq!(
+            arm,
+            vec![
+                0x56, 0x34, 0x12, 0xEB, 0x21, 0x43, 0x65, 0xEB, 0x01, 0x02, 0x03, 0xEA, 0x99, 0x88,
+            ]
+        );
+    }
+
+    #[test]
+    fn rar5_hash_mac_conversions_match_hmac_sha256() {
+        let hash_key = [0x31; 32];
+        let other_hash_key = [0x72; 32];
+        let digest = [0xA5; 32];
+        let crc32: u32 = 0x1234_5678;
+
+        let blake_mac = rar5_hash_mac_blake2sp(&hash_key, &digest);
+        let mut expected_blake_mac = <Hmac<Sha256> as Mac>::new_from_slice(&hash_key).unwrap();
+        expected_blake_mac.update(&digest);
+        let expected_blake_mac: [u8; 32] = expected_blake_mac.finalize().into_bytes().into();
+        assert_eq!(blake_mac, expected_blake_mac);
+        assert_ne!(blake_mac, digest);
+        assert_ne!(blake_mac, rar5_hash_mac_blake2sp(&other_hash_key, &digest));
+
+        let crc_mac = rar5_hash_mac_crc32(&hash_key, crc32);
+        let mut expected_crc_mac = <Hmac<Sha256> as Mac>::new_from_slice(&hash_key).unwrap();
+        expected_crc_mac.update(&crc32.to_le_bytes());
+        let expected_crc_digest: [u8; 32] = expected_crc_mac.finalize().into_bytes().into();
+        let mut expected_folded = [0u8; 4];
+        for (i, &byte) in expected_crc_digest.iter().enumerate() {
+            expected_folded[i & 3] ^= byte;
+        }
+        assert_eq!(crc_mac, u32::from_le_bytes(expected_folded));
+        assert_ne!(crc_mac, crc32);
+        assert_ne!(crc_mac, rar5_hash_mac_crc32(&other_hash_key, crc32));
+
+        let aes_key = [0x3C; 32];
+        let iv = [0xC7; 16];
+        let plaintext = [0x5A; 32];
+        let ciphertext = encrypt_aes256_cbc_nopad(&aes_key, &iv, &plaintext).unwrap();
+        assert_eq!(
+            decrypt_aes256_cbc_nopad(&aes_key, &iv, &ciphertext).unwrap(),
+            plaintext
+        );
+    }
+
+    #[test]
     fn gzip_single_fname_and_multimember_roundtrip() {
         use flate2::{Compression, GzBuilder};
         use std::io::Write;
@@ -119,8 +228,8 @@ mod tests {
         ] {
             for payload in [&[][..], b"x", &random_bytes[..]] {
                 let packed = compress_bytes(codec, payload, 3).expect("compress");
-                let unpacked = decompress_bytes(codec, &packed, Some(payload.len()))
-                    .expect("decompress");
+                let unpacked =
+                    decompress_bytes(codec, &packed, Some(payload.len())).expect("decompress");
                 assert_eq!(unpacked, payload, "edge-case mismatch on {codec:?}");
             }
         }
@@ -150,7 +259,12 @@ mod tests {
                 &mut ref_out,
             )
             .expect("DeflateDecoder ref");
-            assert_eq!(&ref_out, s, "compress_raw_deflate_into corrupted sample len={}", s.len());
+            assert_eq!(
+                &ref_out,
+                s,
+                "compress_raw_deflate_into corrupted sample len={}",
+                s.len()
+            );
             decompress_raw_deflate_into(&comp_buf, Some(s.len()), &mut deflate_dec, &mut dec_buf)
                 .unwrap();
             assert_eq!(&dec_buf, s, "deflate reuse mismatch");

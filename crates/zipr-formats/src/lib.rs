@@ -23,7 +23,7 @@ use zipr_core::{
     set_file_permissions_safe, unique_rename_path, verify_existing_dir_not_symlink,
 };
 use zipr_format::{ZiprContainer, ZiprInputFile, ZiprPackOptions, ZiprPackStats};
-use zipr_rar::open_rar;
+use zipr_rar::open_rar_with_password;
 
 pub use detect::{detect_format, is_extractable_nested_archive};
 
@@ -49,7 +49,9 @@ impl ZiprRegistry {
                 source, password,
             )?)),
             FormatId::Tar => Ok(Arc::new(core_archives::TarContainer::open(source)?)),
-            FormatId::Rar4 | FormatId::Rar5 => Ok(Arc::from(open_rar(source)?)),
+            FormatId::Rar4 | FormatId::Rar5 => {
+                Ok(Arc::from(open_rar_with_password(source, password)?))
+            }
             FormatId::Xz
             | FormatId::Lzma
             | FormatId::Gzip
