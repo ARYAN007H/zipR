@@ -216,6 +216,15 @@ fn try_fast_open_zip(bytes: &[u8]) -> Option<(Vec<VfsEntry>, Vec<ZipEntryMeta>)>
 /// High-throughput ZIP container:
 /// Parses central directory ONCE on `open()` without seeking Local File Headers,
 /// enabling lock-free O(1) parallel slice decompression across Rayon threads via SIMD `zlib-rs`.
+struct SourceBytes(ArchiveSource);
+
+impl AsRef<[u8]> for SourceBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 pub struct ZipContainer {
     source: ArchiveSource,
     entries: Vec<VfsEntry>,
@@ -453,7 +462,9 @@ impl ArchiveContainer for ZipContainer {
         }
 
         let extract_one =
-            |(dec, scratch, zip_cache): &mut (Decompress, Vec<u8>, Option<ZipArchive<Cursor<&[u8]>>>),
+            |dec: &mut Decompress,
+             scratch: &mut Vec<u8>,
+             zip_cache: &mut Option<ZipArchive<Cursor<SourceBytes>>>,
              (entry, target_ref): &(&VfsEntry, PathBuf)|
              -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
@@ -649,7 +660,7 @@ impl ArchiveContainer for ZipContainer {
                         let archive = match zip_cache {
                             Some(a) => a,
                             None => {
-                                let opened = ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
+                                let opened = ZipArchive::new(Cursor::new(SourceBytes(self.source.clone()))).map_err(|e| {
                                     ZiprError::CorruptHeader(format!("ZIP open error: {e}"))
                                 })?;
                                 zip_cache.insert(opened)
@@ -722,24 +733,16 @@ impl ArchiveContainer for ZipContainer {
             };
 
         if has_dups {
-            let mut state = (
-                Decompress::new(false),
-                Vec::<u8>::with_capacity(128 * 1024),
-                None,
-            );
+            let mut dec = Decompress::new(false);
+            let mut scratch = Vec::<u8>::with_capacity(128 * 1024);
+            let mut zip_cache = None;
             for item in &file_targets {
-                extract_one(&mut state, item)?;
+                extract_one(&mut dec, &mut scratch, &mut zip_cache, item)?;
             }
         } else {
             file_targets.par_iter().try_for_each_init(
-                || {
-                    (
-                        Decompress::new(false),
-                        Vec::<u8>::with_capacity(128 * 1024),
-                        None,
-                    )
-                },
-                |state, item| extract_one(state, item),
+                || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024), None),
+                |(dec, scratch, zip_cache), item| extract_one(dec, scratch, zip_cache, item),
             )?;
         }
 

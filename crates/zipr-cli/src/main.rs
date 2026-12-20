@@ -30,8 +30,7 @@ fn resolve_password(password: Option<String>, password_stdin: bool) -> Result<Op
     }
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    while line.ends_with('
-') || line.ends_with('') {
+    while line.ends_with(['\n', '\r']) {
         line.pop();
     }
     Ok(Some(line))
