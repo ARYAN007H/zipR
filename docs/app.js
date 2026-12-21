@@ -68,6 +68,38 @@ async function copyText(text, statusEl, message) {
   }, 2400);
 }
 
+/* Constant Full-Page Theme Toggle (light top-to-bottom OR dark top-to-bottom) */
+function effectiveTheme() {
+  const explicit = document.documentElement.getAttribute('data-theme');
+  if (explicit === 'light' || explicit === 'dark') return explicit;
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light';
+}
+
+function initThemeToggle() {
+  const btn = getEl('themeToggle');
+  if (!btn) return;
+  const syncLabel = () => {
+    const cur = effectiveTheme();
+    const next = cur === 'dark' ? 'light' : 'dark';
+    btn.textContent = cur === 'dark' ? 'Light' : 'Dark';
+    btn.setAttribute('aria-label', `Switch to ${next} mode`);
+    btn.setAttribute('aria-pressed', String(cur === 'dark'));
+  };
+  syncLabel();
+  btn.addEventListener('click', () => {
+    const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try {
+      localStorage.setItem('zipr-theme', next);
+    } catch {
+      // Ignore storage errors in private browsing
+    }
+    syncLabel();
+  });
+}
+
 function initCopyButtons() {
   const cmdEl = getEl('installCmd');
   const fb = getEl('copyFeedback');
@@ -95,7 +127,10 @@ function hydrateHero() {
   const ciUrl = b.ci_url || 'https://github.com/ARYAN007H/zipR/actions';
 
   const artRun = getEl('artRunLabel');
-  if (artRun) artRun.textContent = `CI Run #${runId}`;
+  if (artRun) {
+    artRun.textContent = `CI Run #${runId} ↗`;
+    if (artRun.tagName === 'A') artRun.href = ciUrl;
+  }
   const ciLink = getEl('ciReceiptLink');
   if (ciLink) ciLink.href = ciUrl;
 
@@ -275,7 +310,10 @@ function renderPerfPanel() {
         </table>
       </div>
       <p class="panel-note">
-        <strong>Physical limits:</strong> On this ${hp.logical_cores || 4}-vCPU runner, OS process startup takes ${hp.process_spawn_min_ms ?? '—'} ms minimum and kernel page-cache writes cap sustained <code>.tar</code> throughput near 5.20 GiB/s. Single-stream gzip (RFC 1952) cannot be split across cores.
+        <strong>Physical limits:</strong> On this ${esc(b.environment?.cpu_model || 'Linux x86_64')} (${hp.logical_cores || 4}-vCPU) runner, OS process startup takes ${hp.process_spawn_min_ms ?? '—'} ms minimum and measured 1.00 GiB <code>.tar</code> throughput reached <strong>${(() => {
+          const w = (b.sustained_1gb?.workloads || []).find((x) => x.id === 'tar_1gib_extract');
+          return w ? `${(w.zipr_mb_s / 1024).toFixed(2)} GiB/s` : '—';
+        })()}</strong>. Single-stream gzip (RFC 1952) cannot be split across cores.
       </p>`;
   }
 }
@@ -315,6 +353,7 @@ function initDemoTabs() {
   const tabs = Array.from(bar.querySelectorAll('.tab-btn'));
   const seek = getEl('demoSeek');
   const cmds = getEl('demoCommands');
+  const eng = getEl('demoEngineering');
 
   const activate = (btn) => {
     state.demoTab = btn.dataset.demo;
@@ -323,8 +362,9 @@ function initDemoTabs() {
       t.classList.toggle('is-active', on);
       t.setAttribute('aria-selected', String(on));
     });
-    seek.hidden = state.demoTab !== 'seek';
-    cmds.hidden = state.demoTab !== 'commands';
+    if (seek) seek.hidden = state.demoTab !== 'seek';
+    if (cmds) cmds.hidden = state.demoTab !== 'commands';
+    if (eng) eng.hidden = state.demoTab !== 'engineering';
   };
 
   tabs.forEach((btn, idx) => {
@@ -472,6 +512,7 @@ function initFormatSearch() {
 }
 
 async function boot() {
+  initThemeToggle();
   initMobileNav();
   initCopyButtons();
   initPerfTabs();
