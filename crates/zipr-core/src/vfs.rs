@@ -533,14 +533,12 @@ pub trait ArchiveContainer: Send + Sync {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            bomb_guard.record_file()?;
+            let req_mode = if options.preserve_permissions {
+                entry.permissions
+            } else {
+                None
+            };
             let data = self.read_entry_bytes(entry.id, options.password.as_deref(), None)?;
-            bomb_guard.record_bytes(data.len() as u64)?;
-            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
             if options.verify_checksums {
                 if let Some(expected_crc) = entry.crc32 {
                     let actual_crc = crc32fast::hash(&data);
@@ -564,24 +562,31 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
-            let Some((mut target_file, opened_path)) =
-                open_target_for_policy_with_path(target_ref, options.conflict)?
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let Some((mut target_file, opened_path, needs_fchmod)) =
+                open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            if let Err(err) = std::io::Write::write_all(&mut target_file, &data) {
+            if let Err(err) = (|| -> Result<()> {
+                bomb_guard.record_file()?;
+                bomb_guard.record_bytes(data.len() as u64)?;
+                bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
+                std::io::Write::write_all(&mut target_file, &data)?;
+                Ok(())
+            })() {
                 drop(target_file);
                 if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
                     let _ = fs::remove_file(&opened_path);
                 }
-                return Err(ZiprError::Io(err));
+                return Err(err);
             }
             #[cfg(unix)]
-            if options.preserve_permissions {
-                if let Some(mode) = entry.permissions {
-                    set_file_permissions_safe(&target_file, mode);
-                }
+            if needs_fchmod
+                && let Some(mode) = req_mode
+            {
+                set_file_permissions_safe(&target_file, mode);
             }
             set_file_mtime_safe(&target_file, entry.modified_unix);
 
@@ -664,28 +669,102 @@ pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
 /// handle and the exact path opened (which differs from `target` under `ConflictPolicy::Rename`).
 /// Callers can safely unlink the returned path on mid-stream write/checksum errors.
 #[inline]
-pub fn open_target_for_policy_with_path(
+/// Returns the process umask on Linux without mutating process state (thread-safe).
+#[cfg(target_os = "linux")]
+#[inline]
+fn process_umask() -> u32 {
+    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UMASK.get_or_init(|| {
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return 0o777;
+        };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Umask:")
+                && let Ok(val) = u32::from_str_radix(rest.trim(), 8)
+            {
+                return val & 0o777;
+            }
+        }
+        0o777
+    })
+}
+
+#[inline]
+fn make_create_new_opts(safe_mode: u32) -> (fs::OpenOptions, bool) {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        if safe_mode != 0 {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(safe_mode);
+            #[cfg(target_os = "linux")]
+            let needs_fchmod = (safe_mode & process_umask()) != 0;
+            #[cfg(not(target_os = "linux"))]
+            let needs_fchmod = true;
+            return (opts, needs_fchmod);
+        }
+        (opts, false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = safe_mode;
+        (opts, false)
+    }
+}
+
+/// Atomically opens a destination file according to `ConflictPolicy`, applying `mode` directly
+/// inside `openat(O_CREAT | O_EXCL, mode)` on Unix when creating a fresh file.
+/// Returns `(file, opened_path, needs_fchmod)` where `needs_fchmod` is `false` when every
+/// requested permission bit is already satisfied (eliminating a separate `fchmod` syscall).
+#[inline]
+pub fn open_target_for_policy_with_mode(
     target: &Path,
     conflict: ConflictPolicy,
-) -> Result<Option<(File, PathBuf)>> {
+    mode: Option<u32>,
+) -> Result<Option<(File, PathBuf, bool)>> {
+    let safe_mode = mode.map(|m| m & 0o777).unwrap_or(0);
     match conflict {
-        ConflictPolicy::Overwrite => Ok(open_or_replace_safe_file(target)?.map(|f| (f, target.to_path_buf()))),
-        ConflictPolicy::Skip => match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-        {
-            Ok(f) => Ok(Some((f, target.to_path_buf()))),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(ZiprError::Io(e)),
-        },
+        ConflictPolicy::Overwrite => {
+            let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
+            match opts.open(target) {
+                Ok(f) => Ok(Some((f, target.to_path_buf(), needs_fchmod))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(target)?;
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(ZiprError::PathTraversal(target.to_path_buf()));
+                    }
+                    let mut rep = fs::OpenOptions::new();
+                    rep.write(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        rep.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    match rep.open(target) {
+                        Ok(f) => Ok(Some((f, target.to_path_buf(), safe_mode != 0))),
+                        #[cfg(unix)]
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                            Err(ZiprError::PathTraversal(target.to_path_buf()))
+                        }
+                        Err(err) => Err(ZiprError::Io(err)),
+                    }
+                }
+                Err(e) => Err(ZiprError::Io(e)),
+            }
+        }
+        ConflictPolicy::Skip => {
+            let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
+            match opts.open(target) {
+                Ok(f) => Ok(Some((f, target.to_path_buf(), needs_fchmod))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(ZiprError::Io(e)),
+            }
+        }
         ConflictPolicy::Rename => {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)
-            {
-                Ok(f) => return Ok(Some((f, target.to_path_buf()))),
+            let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
+            match opts.open(target) {
+                Ok(f) => return Ok(Some((f, target.to_path_buf(), needs_fchmod))),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(ZiprError::Io(e)),
             }
@@ -700,12 +779,9 @@ pub fn open_target_for_policy_with_path(
             let parent = target.parent().unwrap_or_else(|| Path::new("."));
             for idx in 1..100_000u32 {
                 let candidate = parent.join(format!("{stem} ({idx}){ext}"));
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
-                {
-                    Ok(f) => return Ok(Some((f, candidate))),
+                let (cand_opts, cand_needs_fchmod) = make_create_new_opts(safe_mode);
+                match cand_opts.open(&candidate) {
+                    Ok(f) => return Ok(Some((f, candidate, cand_needs_fchmod))),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(ZiprError::Io(e)),
                 }
@@ -716,6 +792,13 @@ pub fn open_target_for_policy_with_path(
             )))
         }
     }
+}
+
+pub fn open_target_for_policy_with_path(
+    target: &Path,
+    conflict: ConflictPolicy,
+) -> Result<Option<(File, PathBuf)>> {
+    Ok(open_target_for_policy_with_mode(target, conflict, None)?.map(|(f, p, _)| (f, p)))
 }
 
 /// Atomically opens a destination file according to `ConflictPolicy`, eliminating TOCTOU races
@@ -1150,7 +1233,7 @@ pub fn prepare_extract_targets<'a>(
     let mut clean_dirs: HashSet<String> = HashSet::new();
     let mut fallback_dirs: HashSet<PathBuf> = HashSet::new();
     let mut file_targets: Vec<(&VfsEntry, PathBuf)> = Vec::with_capacity(entries.len());
-    let mut file_rel_paths: Vec<String> = Vec::with_capacity(entries.len());
+    let mut file_rel_paths: Vec<std::borrow::Cow<'a, str>> = Vec::with_capacity(entries.len());
 
     for entry in entries {
         if let Some(set) = &filter_set
@@ -1197,8 +1280,18 @@ pub fn prepare_extract_targets<'a>(
                         }
                     }
                 }
-                file_rel_paths.push(eff_path.trim_end_matches('/').to_string());
-                file_targets.push((entry, options.dest_dir.join(eff_path)));
+                let target_path = options.dest_dir.join(eff_path);
+                let rel_cow = match eff_path_cow {
+                    std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('/')),
+                    std::borrow::Cow::Owned(s) => {
+                        let trimmed_len = s.trim_end_matches('/').len();
+                        let mut owned = s;
+                        owned.truncate(trimmed_len);
+                        std::borrow::Cow::Owned(owned)
+                    }
+                };
+                file_rel_paths.push(rel_cow);
+                file_targets.push((entry, target_path));
             }
         } else {
             let target = sanitize_extract_path(&options.dest_dir, eff_path)?;
@@ -1208,7 +1301,16 @@ pub fn prepare_extract_targets<'a>(
                 if let Some(parent) = target.parent() {
                     fallback_dirs.insert(parent.to_path_buf());
                 }
-                file_rel_paths.push(eff_path.trim_end_matches('/').to_string());
+                let rel_cow = match eff_path_cow {
+                    std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('/')),
+                    std::borrow::Cow::Owned(s) => {
+                        let trimmed_len = s.trim_end_matches('/').len();
+                        let mut owned = s;
+                        owned.truncate(trimmed_len);
+                        std::borrow::Cow::Owned(owned)
+                    }
+                };
+                file_rel_paths.push(rel_cow);
                 file_targets.push((entry, target));
             }
         }
@@ -1216,7 +1318,7 @@ pub fn prepare_extract_targets<'a>(
 
     // Reject intra-archive directory/file path collisions cleanly instead of hitting EISDIR mid-write.
     for ((entry, target), rel) in file_targets.iter().zip(file_rel_paths.iter()) {
-        if clean_dirs.contains(rel.as_str()) || fallback_dirs.contains(target) {
+        if clean_dirs.contains(rel.as_ref()) || fallback_dirs.contains(target) {
             return Err(ZiprError::CorruptHeader(format!(
                 "conflicting file and directory path in archive: {}",
                 entry.path

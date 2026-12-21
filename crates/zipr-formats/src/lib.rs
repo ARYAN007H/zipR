@@ -19,7 +19,7 @@ use zipr_codecs::{crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombLimits, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, FormatSupport, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs,
-    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, read_to_end_capped,
+    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, open_target_for_policy_with_mode, read_to_end_capped,
     sanitize_extract_path, set_file_permissions_safe, unique_rename_path,
     verify_existing_dir_not_symlink,
 };
@@ -1751,11 +1751,6 @@ fn try_fast_unwrap_nested_zip(
         path_buf.push(nested_dest);
         path_buf.push(rel_path);
 
-        if options.conflict == ConflictPolicy::Skip && path_buf.exists() {
-            skipped += 1;
-            continue;
-        }
-
         let payload: &[u8] = if rec.method == 0 {
             if options.verify_checksums {
                 let actual = crc32_hash(raw_slice);
@@ -1783,13 +1778,22 @@ fn try_fast_unwrap_nested_zip(
             scratch.as_slice()
         };
 
-        let Some(mut f) = open_target_for_policy(path_buf, options.conflict)? else {
+        let req_mode = if options.preserve_permissions && rec.mode != 0 {
+            Some(rec.mode)
+        } else {
+            None
+        };
+        let Some((mut f, _opened_path, needs_fchmod)) =
+            open_target_for_policy_with_mode(path_buf, options.conflict, req_mode)?
+        else {
             skipped += 1;
             continue;
         };
         f.write_all(payload)?;
-        if options.preserve_permissions && rec.mode != 0 {
-            set_file_permissions_safe(&f, rec.mode);
+        if needs_fchmod
+            && let Some(mode) = req_mode
+        {
+            set_file_permissions_safe(&f, mode);
         }
 
         files_extracted += 1;
@@ -1810,9 +1814,6 @@ fn write_fast_file_with_policy(
     data: &[u8],
     conflict: ConflictPolicy,
 ) -> Result<bool> {
-    if conflict == ConflictPolicy::Skip && path.exists() {
-        return Ok(false);
-    }
     match open_target_for_policy(path, conflict) {
         Ok(Some(mut f)) => {
             f.write_all(data)?;

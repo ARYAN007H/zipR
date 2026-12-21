@@ -20,7 +20,7 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_path, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
+    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_mode, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -845,7 +845,193 @@ pub fn write_zipr_archive_streaming(
     let mut raw_bytes = 0u64;
     let mut file_count = 0usize;
 
-    for src in sources {
+    struct SmallPackItem {
+        entry_idx: usize,
+        source_idx: usize,
+        file_len: usize,
+    }
+    let mut small_batch: Vec<SmallPackItem> = Vec::new();
+    let mut small_batch_bytes: usize = 0;
+    let empty_hash = digest.hash(&[]);
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_small_file_batch(
+        writer: &mut BufWriter<fs::File>,
+        pos: &mut u64,
+        small_batch: &mut Vec<SmallPackItem>,
+        sources: &[ZiprPackSource],
+        chunk_map: &mut HashMap<[u8; 32], u32>,
+        chunk_descs: &mut Vec<ZiprChunkDesc>,
+        entries: &mut [ZiprEntryMeta],
+        opts: &ZiprPackOptions,
+        crypto: Option<&ZiprV2Crypto>,
+        digest: ZiprDigest<'_>,
+        chunk_size: usize,
+        empty_hash: [u8; 32],
+    ) -> Result<(u64, usize)> {
+        if small_batch.is_empty() {
+            return Ok((0, 0));
+        }
+        let results: Vec<Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId)>)>> = small_batch
+            .par_iter()
+            .map_init(
+                || {
+                    (
+                        ZstdBulkCompressor::new(opts.level),
+                        Vec::<u8>::with_capacity(chunk_size.min(64 * 1024)),
+                        Vec::<u8>::with_capacity(chunk_size.min(64 * 1024)),
+                    )
+                },
+                |(zstd_comp, read_buf, comp_scratch), item| -> Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId)>)> {
+                    read_buf.clear();
+                    let mut f = fs::File::open(&sources[item.source_idx].source_path)?;
+                    if item.file_len > 0 {
+                        read_buf.reserve(item.file_len);
+                    }
+                    f.read_to_end(read_buf)?;
+                    if read_buf.is_empty() {
+                        return Ok((0, empty_hash, None));
+                    }
+                    let size = read_buf.len() as u64;
+                    let hash = digest.hash(read_buf);
+                    if read_buf.len() > chunk_size {
+                        // File grew past chunk_size after metadata; return sentinel payload None + size > chunk_size
+                        return Ok((size, hash, None));
+                    }
+                    let (chosen_codec, payload) = if opts.codec == CodecId::Zstd {
+                        compress_zstd_into(zstd_comp, read_buf, comp_scratch)?;
+                        if comp_scratch.len() < read_buf.len() {
+                            (CodecId::Zstd, comp_scratch.clone())
+                        } else {
+                            (CodecId::Store, read_buf.clone())
+                        }
+                    } else {
+                        let compressed = compress_bytes(opts.codec, read_buf, opts.level)?;
+                        if compressed.len() < read_buf.len() {
+                            (opts.codec, compressed)
+                        } else {
+                            (CodecId::Store, read_buf.clone())
+                        }
+                    };
+                    Ok((size, hash, Some((payload, chosen_codec))))
+                },
+            )
+            .collect();
+
+        let mut added_raw = 0u64;
+        let mut added_chunks = 0usize;
+        for (item, result) in small_batch.iter().zip(results) {
+            let (size, hash, maybe_chunk) = result?;
+            if size == 0 {
+                entries[item.entry_idx].size = 0;
+                entries[item.entry_idx].file_blake3 = empty_hash;
+                continue;
+            }
+            if let Some((payload, chosen_codec)) = maybe_chunk {
+                added_raw += size;
+                added_chunks += 1;
+                let existing = if opts.deduplicate {
+                    chunk_map.get(&hash).copied()
+                } else {
+                    None
+                };
+                let uid = if let Some(existing) = existing {
+                    existing
+                } else {
+                    let idx = u32::try_from(chunk_descs.len()).map_err(|_| {
+                        ZiprError::CorruptHeader("zipR chunk count exceeds u32::MAX".into())
+                    })?;
+                    let raw_len = u32::try_from(size).map_err(|_| {
+                        ZiprError::CorruptHeader("zipR chunk raw_len overflow".into())
+                    })?;
+                    let mut nonce = [0u8; 24];
+                    let (final_bytes, encrypted): (Vec<u8>, bool) = if let Some(c) = crypto {
+                        fill_csprng(&mut nonce)?;
+                        let aad = build_v2_chunk_aad(&c.salt, idx, raw_len, chosen_codec, true);
+                        (
+                            encrypt_xchacha20_aad(&c.subkeys.chunk_key, &nonce, &payload, &aad)?,
+                            true,
+                        )
+                    } else {
+                        (payload, false)
+                    };
+                    let packed_len = u32::try_from(final_bytes.len()).map_err(|_| {
+                        ZiprError::CorruptHeader("zipR chunk packed_len overflow".into())
+                    })?;
+                    let desc = ZiprChunkDesc {
+                        blake3: hash,
+                        offset: *pos,
+                        packed_len,
+                        raw_len,
+                        codec: chosen_codec,
+                        encrypted,
+                        nonce,
+                    };
+                    writer.write_all(&final_bytes)?;
+                    *pos += final_bytes.len() as u64;
+                    chunk_descs.push(desc);
+                    if opts.deduplicate {
+                        chunk_map.insert(hash, idx);
+                    }
+                    idx
+                };
+                entries[item.entry_idx].size = size;
+                entries[item.entry_idx].file_blake3 = hash;
+                entries[item.entry_idx].chunk_indices.push(uid);
+            } else {
+                // Rare race where file grew past chunk_size between metadata and read.
+                let mut input = fs::File::open(&sources[item.source_idx].source_path)?;
+                let mut file_hasher = digest.hasher();
+                let mut grown_size: u64 = 0;
+                let mut tmp_buf = Vec::new();
+                let mut tmp_pending = Vec::new();
+                loop {
+                    let start = tmp_buf.len();
+                    tmp_buf.resize(start + chunk_size, 0);
+                    let mut got = 0usize;
+                    while got < chunk_size {
+                        match input.read(&mut tmp_buf[start + got..start + chunk_size]) {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    tmp_buf.truncate(start + got);
+                    if got == 0 {
+                        break;
+                    }
+                    file_hasher.update(&tmp_buf[start..start + got]);
+                    grown_size += got as u64;
+                    tmp_pending.push(PendingChunk {
+                        start,
+                        len: got,
+                        entry_idx: item.entry_idx,
+                    });
+                    added_chunks += 1;
+                }
+                flush_chunk_batch(
+                    writer,
+                    pos,
+                    &mut tmp_buf,
+                    &mut tmp_pending,
+                    chunk_map,
+                    chunk_descs,
+                    entries,
+                    opts,
+                    crypto,
+                    digest,
+                )?;
+                added_raw += grown_size;
+                entries[item.entry_idx].size = grown_size;
+                entries[item.entry_idx].file_blake3 = file_hasher.finalize().into();
+            }
+        }
+        small_batch.clear();
+        Ok((added_raw, added_chunks))
+    }
+
+    for (source_idx, src) in sources.iter().enumerate() {
         let entry_idx = entries.len();
         if src.is_dir {
             entries.push(ZiprEntryMeta {
@@ -855,7 +1041,7 @@ pub fn write_zipr_archive_streaming(
                 size: 0,
                 modified_unix: src.modified_unix,
                 permissions: src.permissions,
-                file_blake3: digest.hash(&[]),
+                file_blake3: empty_hash,
                 chunk_indices: Vec::new(),
             });
             continue;
@@ -873,15 +1059,71 @@ pub fn write_zipr_archive_streaming(
             chunk_indices: Vec::new(),
         });
 
+        let hinted_len = fs::metadata(&src.source_path).map(|m| m.len()).ok();
+        if let Some(len) = hinted_len
+            && len <= chunk_size as u64
+        {
+            let file_len = len as usize;
+            small_batch.push(SmallPackItem {
+                entry_idx,
+                source_idx,
+                file_len,
+            });
+            small_batch_bytes = small_batch_bytes.saturating_add(file_len);
+            if small_batch_bytes >= BATCH_TARGET_BYTES {
+                let (r, c) = flush_small_file_batch(
+                    &mut writer,
+                    &mut pos,
+                    &mut small_batch,
+                    sources,
+                    &mut chunk_map,
+                    &mut chunk_descs,
+                    &mut entries,
+                    opts,
+                    crypto.as_ref(),
+                    digest,
+                    chunk_size,
+                    empty_hash,
+                )?;
+                raw_bytes += r;
+                total_chunks += c;
+                small_batch_bytes = 0;
+            }
+            continue;
+        }
+
+        // Preserve exact entry order before switching to large-file chunk streaming.
+        let (r, c) = flush_small_file_batch(
+            &mut writer,
+            &mut pos,
+            &mut small_batch,
+            sources,
+            &mut chunk_map,
+            &mut chunk_descs,
+            &mut entries,
+            opts,
+            crypto.as_ref(),
+            digest,
+            chunk_size,
+            empty_hash,
+        )?;
+        raw_bytes += r;
+        total_chunks += c;
+        small_batch_bytes = 0;
+
         let mut input = fs::File::open(&src.source_path)?;
         let mut file_hasher = digest.hasher();
         let mut size: u64 = 0;
         loop {
+            let to_read = hinted_len
+                .map(|l| l.saturating_sub(size).min(chunk_size as u64) as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or(chunk_size);
             let start = batch_bytes.len();
-            batch_bytes.resize(start + chunk_size, 0);
+            batch_bytes.resize(start + to_read, 0);
             let mut got = 0usize;
-            while got < chunk_size {
-                match input.read(&mut batch_bytes[start + got..start + chunk_size]) {
+            while got < to_read {
+                match input.read(&mut batch_bytes[start + got..start + to_read]) {
                     Ok(0) => break,
                     Ok(n) => got += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -919,6 +1161,23 @@ pub fn write_zipr_archive_streaming(
         entries[entry_idx].size = size;
         entries[entry_idx].file_blake3 = file_hasher.finalize().into();
     }
+
+    let (r, c) = flush_small_file_batch(
+        &mut writer,
+        &mut pos,
+        &mut small_batch,
+        sources,
+        &mut chunk_map,
+        &mut chunk_descs,
+        &mut entries,
+        opts,
+        crypto.as_ref(),
+        digest,
+        chunk_size,
+        empty_hash,
+    )?;
+    raw_bytes += r;
+    total_chunks += c;
 
     flush_chunk_batch(
         &mut writer,
@@ -1171,13 +1430,14 @@ impl ZiprContainer {
         }
     }
 
-    fn decode_chunk_with(
+    fn decode_chunk_into(
         &self,
         chunk_idx: u32,
         v1_key: Option<&[u8; 32]>,
         verify: bool,
         zstd_dec: &mut ZstdBulkDecompressor,
-    ) -> Result<Vec<u8>> {
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let desc = self
             .dir
             .chunks
@@ -1195,7 +1455,7 @@ impl ZiprContainer {
         }
         let raw_slice = &bytes[start..end];
 
-        let decoded = if desc.encrypted {
+        if desc.encrypted {
             let decrypted = if let Some(subkeys) = self.v2_subkeys.as_ref() {
                 let aad =
                     build_v2_chunk_aad(&self.salt, chunk_idx, desc.raw_len, desc.codec, true);
@@ -1213,28 +1473,39 @@ impl ZiprContainer {
                 decrypt_xchacha20(k, &desc.nonce, raw_slice)?
             };
             if desc.codec == CodecId::Zstd {
-                let mut out = Vec::new();
-                decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), &mut out)?;
-                out
+                decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), out)?;
             } else {
-                decompress_bytes(desc.codec, &decrypted, Some(desc.raw_len as usize))?
+                *out = decompress_bytes(desc.codec, &decrypted, Some(desc.raw_len as usize))?;
             }
         } else if desc.codec == CodecId::Zstd {
-            let mut out = Vec::new();
-            decompress_zstd_into(zstd_dec, raw_slice, Some(desc.raw_len as usize), &mut out)?;
-            out
+            decompress_zstd_into(zstd_dec, raw_slice, Some(desc.raw_len as usize), out)?;
+        } else if desc.codec == CodecId::Store {
+            out.clear();
+            out.extend_from_slice(raw_slice);
         } else {
-            decompress_bytes(desc.codec, raw_slice, Some(desc.raw_len as usize))?
-        };
+            *out = decompress_bytes(desc.codec, raw_slice, Some(desc.raw_len as usize))?;
+        }
 
-        if verify && self.content_mac(&decoded) != desc.blake3 {
+        if verify && self.content_mac(out) != desc.blake3 {
             return Err(ZiprError::ChecksumMismatch {
                 entry: format!("chunk#{chunk_idx}"),
                 expected: "blake3".into(),
                 actual: "mismatch".into(),
             });
         }
-        Ok(decoded)
+        Ok(())
+    }
+
+    fn decode_chunk_with(
+        &self,
+        chunk_idx: u32,
+        v1_key: Option<&[u8; 32]>,
+        verify: bool,
+        zstd_dec: &mut ZstdBulkDecompressor,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decode_chunk_into(chunk_idx, v1_key, verify, zstd_dec, &mut out)?;
+        Ok(out)
     }
 
     fn decode_chunk_uncached(
@@ -1471,6 +1742,7 @@ impl ArchiveContainer for ZiprContainer {
         // Files are decoded and written chunk-by-chunk with per-worker decompressor state, so
         // extraction memory stays bounded regardless of archive or entry size.
         let write_one = |zstd_dec: &mut ZstdBulkDecompressor,
+                         dec_scratch: &mut Vec<u8>,
                          entry: &VfsEntry,
                          target_ref: &Path|
          -> Result<()> {
@@ -1482,13 +1754,6 @@ impl ArchiveContainer for ZiprContainer {
                 .entries
                 .get(entry.id as usize)
                 .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
-
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            bomb_guard.record_file()?;
-            bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
 
             if options.verify_checksums {
                 let mut total_avail = 0u64;
@@ -1508,57 +1773,109 @@ impl ArchiveContainer for ZiprContainer {
                 }
             }
 
-            let Some((mut f, opened_path)) =
-                open_target_for_policy_with_path(target_ref, options.conflict)?
+            let req_mode = if options.preserve_permissions {
+                entry.permissions
+            } else {
+                None
+            };
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let Some((mut f, opened_path, needs_fchmod)) =
+                open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
 
+            let single_chunk_exact = meta.chunk_indices.len() == 1
+                && self
+                    .dir
+                    .chunks
+                    .get(meta.chunk_indices[0] as usize)
+                    .is_some_and(|d| d.raw_len as u64 == meta.size);
+
             let mut rem = meta.size;
             let mut written_total = 0u64;
-            let mut hasher = self.file_hasher();
             let stream_result: Result<()> = (|| {
-                for &cidx in &meta.chunk_indices {
-                    if rem == 0 {
-                        break;
-                    }
-                    if options.cancel_flag.load(Ordering::Relaxed) {
-                        return Err(ZiprError::Cancelled);
-                    }
-                    let chunk = self.decode_chunk_with(
-                        cidx,
-                        v1_key.as_ref(),
-                        options.verify_checksums,
-                        zstd_dec,
-                    )?;
-                    let take = rem.min(chunk.len() as u64) as usize;
-                    if options.verify_checksums {
-                        hasher.update(&chunk[..take]);
-                    }
-                    bomb_guard.record_bytes(take as u64)?;
-                    f.write_all(&chunk[..take])?;
-                    rem -= take as u64;
-                    written_total += take as u64;
-                }
+                bomb_guard.record_file()?;
+                bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
 
-                if options.verify_checksums {
-                    if rem > 0 {
-                        return Err(ZiprError::CorruptHeader(format!(
-                            "zipR entry '{}' truncated: expected {} bytes, got {}",
-                            entry.path,
-                            meta.size,
-                            meta.size - rem
-                        )));
-                    }
-                    if !meta.chunk_indices.is_empty()
-                        && *hasher.finalize().as_bytes() != meta.file_blake3
-                    {
+                if single_chunk_exact {
+                    let cidx = meta.chunk_indices[0];
+                    if options.verify_checksums && self.dir.chunks[cidx as usize].blake3 != meta.file_blake3 {
                         return Err(ZiprError::ChecksumMismatch {
                             entry: entry.path.clone(),
                             expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
                             actual: "mismatch".into(),
                         });
+                    }
+                    // decode_chunk_into already verifies desc.blake3 == content_mac(dec_scratch),
+                    // so checking desc.blake3 == meta.file_blake3 avoids double-hashing every byte.
+                    self.decode_chunk_into(
+                        cidx,
+                        v1_key.as_ref(),
+                        options.verify_checksums,
+                        zstd_dec,
+                        dec_scratch,
+                    )?;
+                    let take = rem.min(dec_scratch.len() as u64) as usize;
+                    if options.verify_checksums && take as u64 != meta.size {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "zipR entry '{}' truncated: expected {} bytes, got {}",
+                            entry.path, meta.size, take
+                        )));
+                    }
+                    bomb_guard.record_bytes(take as u64)?;
+                    f.write_all(&dec_scratch[..take])?;
+                    written_total = take as u64;
+                } else {
+                    let mut hasher = if options.verify_checksums {
+                        Some(self.file_hasher())
+                    } else {
+                        None
+                    };
+                    for &cidx in &meta.chunk_indices {
+                        if rem == 0 {
+                            break;
+                        }
+                        if options.cancel_flag.load(Ordering::Relaxed) {
+                            return Err(ZiprError::Cancelled);
+                        }
+                        self.decode_chunk_into(
+                            cidx,
+                            v1_key.as_ref(),
+                            options.verify_checksums,
+                            zstd_dec,
+                            dec_scratch,
+                        )?;
+                        let take = rem.min(dec_scratch.len() as u64) as usize;
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(&dec_scratch[..take]);
+                        }
+                        bomb_guard.record_bytes(take as u64)?;
+                        f.write_all(&dec_scratch[..take])?;
+                        rem -= take as u64;
+                        written_total += take as u64;
+                    }
+
+                    if options.verify_checksums {
+                        if rem > 0 {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                                entry.path,
+                                meta.size,
+                                meta.size - rem
+                            )));
+                        }
+                        if let Some(h) = hasher
+                            && !meta.chunk_indices.is_empty()
+                            && *h.finalize().as_bytes() != meta.file_blake3
+                        {
+                            return Err(ZiprError::ChecksumMismatch {
+                                entry: entry.path.clone(),
+                                expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                                actual: "mismatch".into(),
+                            });
+                        }
                     }
                 }
                 Ok(())
@@ -1573,10 +1890,10 @@ impl ArchiveContainer for ZiprContainer {
             }
 
             #[cfg(unix)]
-            if options.preserve_permissions {
-                if let Some(mode) = entry.permissions {
-                    set_file_permissions_safe(&f, mode);
-                }
+            if needs_fchmod
+                && let Some(mode) = req_mode
+            {
+                set_file_permissions_safe(&f, mode);
             }
             set_file_mtime_safe(&f, entry.modified_unix);
 
@@ -1600,15 +1917,19 @@ impl ArchiveContainer for ZiprContainer {
 
         if has_duplicate_target_paths(&file_targets) {
             let mut zstd_dec = ZstdBulkDecompressor::new();
+            let mut dec_scratch = Vec::with_capacity(256 * 1024);
             for (entry, target_ref) in &file_targets {
-                write_one(&mut zstd_dec, entry, target_ref)?;
+                write_one(&mut zstd_dec, &mut dec_scratch, entry, target_ref)?;
             }
         } else {
             file_targets
                 .par_iter()
-                .map_init(ZstdBulkDecompressor::new, |zstd_dec, (entry, target_ref)| {
-                    write_one(zstd_dec, entry, target_ref)
-                })
+                .map_init(
+                    || (ZstdBulkDecompressor::new(), Vec::with_capacity(256 * 1024)),
+                    |(zstd_dec, dec_scratch), (entry, target_ref)| {
+                        write_one(zstd_dec, dec_scratch, entry, target_ref)
+                    },
+                )
                 .collect::<Result<Vec<()>>>()?;
         }
 
