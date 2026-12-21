@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zipr_codecs::{
     ZIPR_V2_ARGON2_M_COST_KIB, ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys,
-    ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_zstd_into,
+    ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_lz4_block_into, compress_zstd_into,
     decrypt_xchacha20, decrypt_xchacha20_aad, decompress_bytes, decompress_lz4_into, decompress_zstd_into,
     derive_key_argon2id, derive_key_argon2id_params, derive_zipr_v2_subkeys,
     encrypt_xchacha20_aad, fill_csprng,
@@ -568,6 +568,13 @@ pub fn encode_zipr_bytes_with_stats(
                     } else {
                         (CodecId::Store, slice.to_vec())
                     }
+                } else if opts.codec == CodecId::Lz4 {
+                    compress_lz4_block_into(slice, comp_scratch)?;
+                    if comp_scratch.len() < slice.len() {
+                        (CodecId::Lz4, comp_scratch.clone())
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
                 } else {
                     let compressed = compress_bytes(opts.codec, slice, opts.level)?;
                     if compressed.len() < slice.len() {
@@ -742,6 +749,13 @@ fn flush_chunk_batch(
                     compress_zstd_into(zstd_comp, slice, comp_scratch)?;
                     if comp_scratch.len() < slice.len() {
                         (CodecId::Zstd, comp_scratch.clone())
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
+                } else if opts.codec == CodecId::Lz4 {
+                    compress_lz4_block_into(slice, comp_scratch)?;
+                    if comp_scratch.len() < slice.len() {
+                        (CodecId::Lz4, comp_scratch.clone())
                     } else {
                         (CodecId::Store, slice.to_vec())
                     }
@@ -925,6 +939,13 @@ pub fn write_zipr_archive_streaming(
                             (CodecId::Zstd, comp_scratch.to_vec())
                         } else {
                             (CodecId::Store, read_buf.to_vec())
+                        }
+                    } else if opts.codec == CodecId::Lz4 {
+                        compress_lz4_block_into(read_buf, comp_scratch)?;
+                        if comp_scratch.len() < read_buf.len() {
+                            (CodecId::Lz4, comp_scratch.to_vec())
+                        } else {
+                            (CodecId::Store, read_buf.clone())
                         }
                     } else {
                         let compressed = compress_bytes(opts.codec, read_buf, opts.level)?;
