@@ -3,9 +3,9 @@ pub mod crypto;
 pub mod filters;
 
 pub use codecs::{
-    CodecBenchRow, ZstdBulkCompressor, ZstdBulkDecompressor, compress_bytes, compress_gzip,
+    CodecBenchRow, ZstdBulkCompressor, ZstdBulkDecompressor, compress_bytes, compress_gzip, compress_lz4_block_into,
     compress_raw_deflate, compress_raw_deflate_into, compress_zstd_into, compress_zstd_with,
-    decompress_bytes, decompress_gzip, decompress_raw_deflate, decompress_raw_deflate_into,
+    decompress_bytes, decompress_gzip, decompress_lz4_into, decompress_raw_deflate, decompress_raw_deflate_into,
     decompress_raw_lzma2, decompress_zlib, decompress_zstd_into, decompress_zstd_with,
     run_live_benchmark,
 };

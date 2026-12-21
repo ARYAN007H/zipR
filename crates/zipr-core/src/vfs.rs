@@ -283,7 +283,7 @@ impl BombGuard {
         let ratio = (written as f64) / denom;
         if ratio > max_ratio {
             return Err(ZiprError::CorruptHeader(format!(
-                "decompression bomb detected on '{entry_name}': expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({written} bytes from {compressed_size} compressed bytes)"
+                "decompression bomb detected on '{entry_name}': expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({written} bytes from {compressed_size} compressed bytes; pass --max-ratio 0 to disable for trusted archives)"
             )));
         }
         Ok(())
@@ -562,9 +562,10 @@ pub trait ArchiveContainer: Send + Sync {
                 }
             }
 
+            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
             #[cfg_attr(not(unix), allow(unused_variables))]
-            let Some((mut target_file, opened_path, needs_fchmod)) =
-                open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
+            let Some(mut opened) =
+                open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -572,16 +573,20 @@ pub trait ArchiveContainer: Send + Sync {
             if let Err(err) = (|| -> Result<()> {
                 bomb_guard.record_file()?;
                 bomb_guard.record_bytes(data.len() as u64)?;
-                bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
-                std::io::Write::write_all(&mut target_file, &data)?;
+                std::io::Write::write_all(&mut opened.file, &data)?;
                 Ok(())
             })() {
-                drop(target_file);
-                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                let created_new = opened.created_new;
+                let opened_path = opened.path;
+                drop(opened.file);
+                if created_new {
                     let _ = fs::remove_file(&opened_path);
                 }
                 return Err(err);
             }
+            let target_file = opened.file;
+            #[cfg(unix)]
+            let needs_fchmod = opened.needs_fchmod;
             #[cfg(unix)]
             if needs_fchmod
                 && let Some(mode) = req_mode
@@ -717,18 +722,35 @@ fn make_create_new_opts(safe_mode: u32) -> (fs::OpenOptions, bool) {
 /// inside `openat(O_CREAT | O_EXCL, mode)` on Unix when creating a fresh file.
 /// Returns `(file, opened_path, needs_fchmod)` where `needs_fchmod` is `false` when every
 /// requested permission bit is already satisfied (eliminating a separate `fchmod` syscall).
+/// Result of atomically opening an extraction target path.
+/// `created_new` is `true` iff this call created the inode (`create_new(true)`), so callers can
+/// unconditionally remove newly created partial files on error even under `ConflictPolicy::Overwrite`
+/// without deleting pre-existing user files.
+#[derive(Debug)]
+pub struct OpenedTarget {
+    pub file: File,
+    pub path: PathBuf,
+    pub needs_fchmod: bool,
+    pub created_new: bool,
+}
+
 #[inline]
-pub fn open_target_for_policy_with_mode(
+pub fn open_target_for_policy_checked(
     target: &Path,
     conflict: ConflictPolicy,
     mode: Option<u32>,
-) -> Result<Option<(File, PathBuf, bool)>> {
+) -> Result<Option<OpenedTarget>> {
     let safe_mode = mode.map(|m| m & 0o777).unwrap_or(0);
     match conflict {
         ConflictPolicy::Overwrite => {
             let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
             match opts.open(target) {
-                Ok(f) => Ok(Some((f, target.to_path_buf(), needs_fchmod))),
+                Ok(file) => Ok(Some(OpenedTarget {
+                    file,
+                    path: target.to_path_buf(),
+                    needs_fchmod,
+                    created_new: true,
+                })),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     let meta = fs::symlink_metadata(target)?;
                     if meta.file_type().is_symlink() || meta.is_dir() {
@@ -742,7 +764,12 @@ pub fn open_target_for_policy_with_mode(
                         rep.custom_flags(libc::O_NOFOLLOW);
                     }
                     match rep.open(target) {
-                        Ok(f) => Ok(Some((f, target.to_path_buf(), safe_mode != 0))),
+                        Ok(file) => Ok(Some(OpenedTarget {
+                            file,
+                            path: target.to_path_buf(),
+                            needs_fchmod: safe_mode != 0,
+                            created_new: false,
+                        })),
                         #[cfg(unix)]
                         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
                             Err(ZiprError::PathTraversal(target.to_path_buf()))
@@ -756,7 +783,12 @@ pub fn open_target_for_policy_with_mode(
         ConflictPolicy::Skip => {
             let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
             match opts.open(target) {
-                Ok(f) => Ok(Some((f, target.to_path_buf(), needs_fchmod))),
+                Ok(file) => Ok(Some(OpenedTarget {
+                    file,
+                    path: target.to_path_buf(),
+                    needs_fchmod,
+                    created_new: true,
+                })),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
                 Err(e) => Err(ZiprError::Io(e)),
             }
@@ -764,7 +796,14 @@ pub fn open_target_for_policy_with_mode(
         ConflictPolicy::Rename => {
             let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
             match opts.open(target) {
-                Ok(f) => return Ok(Some((f, target.to_path_buf(), needs_fchmod))),
+                Ok(file) => {
+                    return Ok(Some(OpenedTarget {
+                        file,
+                        path: target.to_path_buf(),
+                        needs_fchmod,
+                        created_new: true,
+                    }));
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(ZiprError::Io(e)),
             }
@@ -781,7 +820,14 @@ pub fn open_target_for_policy_with_mode(
                 let candidate = parent.join(format!("{stem} ({idx}){ext}"));
                 let (cand_opts, cand_needs_fchmod) = make_create_new_opts(safe_mode);
                 match cand_opts.open(&candidate) {
-                    Ok(f) => return Ok(Some((f, candidate, cand_needs_fchmod))),
+                    Ok(file) => {
+                        return Ok(Some(OpenedTarget {
+                            file,
+                            path: candidate,
+                            needs_fchmod: cand_needs_fchmod,
+                            created_new: true,
+                        }));
+                    }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(ZiprError::Io(e)),
                 }
@@ -792,6 +838,16 @@ pub fn open_target_for_policy_with_mode(
             )))
         }
     }
+}
+
+#[inline]
+pub fn open_target_for_policy_with_mode(
+    target: &Path,
+    conflict: ConflictPolicy,
+    mode: Option<u32>,
+) -> Result<Option<(File, PathBuf, bool)>> {
+    Ok(open_target_for_policy_checked(target, conflict, mode)?
+        .map(|o| (o.file, o.path, o.needs_fchmod)))
 }
 
 pub fn open_target_for_policy_with_path(

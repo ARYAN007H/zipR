@@ -263,6 +263,126 @@ pub fn compress_zstd_into(
     Ok(())
 }
 
+/// Non-frame magic prefix for raw LZ4 blocks stored inside `.zipr` chunks.
+/// Standard LZ4 frames start with `0x04 0x22 0x4D 0x18`, so decoders remain 100%
+/// backwards compatible with legacy `.zipr` archives and `.tar.lz4` streams.
+pub const ZIPR_LZ4_BLOCK_MAGIC: &[u8; 4] = b"ZRL4";
+
+/// Fast LZ4 raw-block compression into a caller-owned reusable buffer, prefixed
+/// with `ZIPR_LZ4_BLOCK_MAGIC`. Eliminates frame headers, linked-block history buffers,
+/// and redundant XXH32 hashing for `.zipr` chunks (already authenticated by BLAKE3).
+#[inline]
+pub fn compress_lz4_block_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let max_len = lz4_flex::block::get_maximum_output_size(input.len());
+    let needed = 4usize.checked_add(max_len).ok_or_else(|| ZiprError::Codec {
+        codec: "LZ4".into(),
+        message: "input too large for LZ4 block compression".into(),
+    })?;
+    if out.len() < needed {
+        out.resize(needed, 0);
+    }
+    out[..4].copy_from_slice(ZIPR_LZ4_BLOCK_MAGIC);
+    let written = lz4_flex::block::compress_into(input, &mut out[4..needed]).map_err(|e| {
+        ZiprError::Codec {
+            codec: "LZ4".into(),
+            message: e.to_string(),
+        }
+    })?;
+    out.truncate(4 + written);
+    Ok(())
+}
+
+/// Fast bounded LZ4 decompression directly into a caller-owned reusable buffer.
+/// Uses single-call `lz4_flex::block::decompress_into` for `ZIPR_LZ4_BLOCK_MAGIC`
+/// chunks and falls back cleanly to `lz4_flex::frame::FrameDecoder` for standard
+/// LZ4 frames while strictly enforcing `MAX_DECOMPRESS_LIMIT` and `expected_size`.
+#[inline]
+pub fn decompress_lz4_into(
+    input: &[u8],
+    expected_size: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if expected_size == Some(0) {
+        out.clear();
+        return Ok(());
+    }
+    if let Some(block_input) = input.strip_prefix(ZIPR_LZ4_BLOCK_MAGIC) {
+        let exp = expected_size.ok_or_else(|| ZiprError::Codec {
+            codec: "LZ4".into(),
+            message: "raw LZ4 block requires known uncompressed length".into(),
+        })?;
+        if exp > MAX_DECOMPRESS_LIMIT {
+            return Err(ZiprError::Codec {
+                codec: "LZ4".into(),
+                message: format!("decompressed output exceeds safety limit ({MAX_DECOMPRESS_LIMIT} bytes)"),
+            });
+        }
+        if out.len() < exp {
+            out.resize(exp, 0);
+        }
+        let written = lz4_flex::block::decompress_into(block_input, &mut out[..exp]).map_err(|e| {
+            ZiprError::Codec {
+                codec: "LZ4".into(),
+                message: e.to_string(),
+            }
+        })?;
+        out.truncate(written);
+        return Ok(());
+    }
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let prealloc = bounded_prealloc(input.len(), expected_size);
+    let initial_cap = match expected_size {
+        Some(exp) if exp <= 2 * 1024 * 1024 => exp.min(prealloc.max(out.capacity().min(2 * 1024 * 1024))),
+        _ => prealloc,
+    };
+    let mut dec = lz4_flex::frame::FrameDecoder::new(input);
+    let mut pos = 0usize;
+    let mut target = initial_cap.clamp(64 * 1024, limit.saturating_add(1).max(64 * 1024));
+    if out.len() < target {
+        out.resize(target, 0);
+    }
+    loop {
+        if pos == out.len() {
+            if pos > limit {
+                out.clear();
+                return Err(ZiprError::Codec {
+                    codec: "LZ4".into(),
+                    message: format!("decompressed output exceeds safety limit ({limit} bytes)"),
+                });
+            }
+            let next = target.saturating_mul(2).min(limit.saturating_add(1));
+            target = if next <= pos { pos.saturating_add(1) } else { next };
+            out.resize(target, 0);
+        }
+        match dec.read(&mut out[pos..]) {
+            Ok(0) => {
+                out.truncate(pos);
+                return Ok(());
+            }
+            Ok(n) => {
+                pos += n;
+                if pos > limit {
+                    out.clear();
+                    return Err(ZiprError::Codec {
+                        codec: "LZ4".into(),
+                        message: format!("decompressed output exceeds safety limit ({limit} bytes)"),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                out.clear();
+                return Err(ZiprError::Codec {
+                    codec: "LZ4".into(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
 /// Reusable Zstd decompression backed by caller-owned `ZstdBulkDecompressor`.
 /// Decompresses directly into `out` (zero scratch-to-out memcpy) and safely retries with a
 /// bounded cap up to 2 MiB when a legitimate frame compresses beyond 256:1.
@@ -479,8 +599,7 @@ pub fn decompress_bytes(
         }
         CodecId::Lz4 => {
             let mut out = Vec::with_capacity(cap);
-            let dec = lz4_flex::frame::FrameDecoder::new(input);
-            read_to_end_bounded(dec, &mut out, "LZ4", limit)?;
+            decompress_lz4_into(input, expected_size, &mut out)?;
             Ok(out)
         }
         CodecId::Brotli => {
@@ -664,6 +783,40 @@ pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn lz4_into_reuses_buffer_and_enforces_limit() {
+        let mut payload = Vec::with_capacity(8 * 1024 * 1024);
+        let mut i = 0u64;
+        while payload.len() < 8 * 1024 * 1024 {
+            let line = format!(
+                r#"{{"k":"val_{}","num":{},"msg":"hello world zipR benchmark {}"}}"#,
+                i % 997,
+                i,
+                i % 53
+            );
+            payload.extend_from_slice(line.as_bytes());
+            payload.push(b'\n');
+            i += 1;
+        }
+        payload.truncate(8 * 1024 * 1024);
+
+        // 1. Standard LZ4 frame backward compatibility + limit enforcement.
+        let packed_frame = compress_bytes(CodecId::Lz4, &payload, 1).unwrap();
+        let mut out = Vec::with_capacity(1024 * 1024);
+        decompress_lz4_into(&packed_frame, Some(payload.len()), &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert!(decompress_lz4_into(&packed_frame, Some(1024), &mut out).is_err());
+
+        // 2. Fast ZRL4 raw-block path + limit enforcement.
+        let mut packed_block = Vec::new();
+        compress_lz4_block_into(&payload, &mut packed_block).unwrap();
+        assert!(packed_block.starts_with(ZIPR_LZ4_BLOCK_MAGIC));
+        decompress_lz4_into(&packed_block, Some(payload.len()), &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert!(decompress_lz4_into(&packed_block, Some(1024), &mut out).is_err());
+        assert!(decompress_lz4_into(&packed_block, None, &mut out).is_err());
+    }
 
     #[test]
     fn high_ratio_streams_decode_via_reusable_contexts() {

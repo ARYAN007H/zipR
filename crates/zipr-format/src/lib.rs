@@ -12,15 +12,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zipr_codecs::{
     ZIPR_V2_ARGON2_M_COST_KIB, ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys,
-    ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_zstd_into,
-    decrypt_xchacha20, decrypt_xchacha20_aad, decompress_bytes, decompress_zstd_into,
+    ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_lz4_block_into, compress_zstd_into,
+    decrypt_xchacha20, decrypt_xchacha20_aad, decompress_bytes, decompress_lz4_into, decompress_zstd_into,
     derive_key_argon2id, derive_key_argon2id_params, derive_zipr_v2_subkeys,
     encrypt_xchacha20_aad, fill_csprng,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
+    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_mode, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
+    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -568,6 +568,13 @@ pub fn encode_zipr_bytes_with_stats(
                     } else {
                         (CodecId::Store, slice.to_vec())
                     }
+                } else if opts.codec == CodecId::Lz4 {
+                    compress_lz4_block_into(slice, comp_scratch)?;
+                    if comp_scratch.len() < slice.len() {
+                        (CodecId::Lz4, comp_scratch.clone())
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
                 } else {
                     let compressed = compress_bytes(opts.codec, slice, opts.level)?;
                     if compressed.len() < slice.len() {
@@ -742,6 +749,13 @@ fn flush_chunk_batch(
                     compress_zstd_into(zstd_comp, slice, comp_scratch)?;
                     if comp_scratch.len() < slice.len() {
                         (CodecId::Zstd, comp_scratch.clone())
+                    } else {
+                        (CodecId::Store, slice.to_vec())
+                    }
+                } else if opts.codec == CodecId::Lz4 {
+                    compress_lz4_block_into(slice, comp_scratch)?;
+                    if comp_scratch.len() < slice.len() {
+                        (CodecId::Lz4, comp_scratch.clone())
                     } else {
                         (CodecId::Store, slice.to_vec())
                     }
@@ -925,6 +939,13 @@ pub fn write_zipr_archive_streaming(
                             (CodecId::Zstd, comp_scratch.to_vec())
                         } else {
                             (CodecId::Store, read_buf.to_vec())
+                        }
+                    } else if opts.codec == CodecId::Lz4 {
+                        compress_lz4_block_into(read_buf, comp_scratch)?;
+                        if comp_scratch.len() < read_buf.len() {
+                            (CodecId::Lz4, comp_scratch.to_vec())
+                        } else {
+                            (CodecId::Store, read_buf.clone())
                         }
                     } else {
                         let compressed = compress_bytes(opts.codec, read_buf, opts.level)?;
@@ -1493,13 +1514,25 @@ impl ZiprContainer {
                 let k = v1_key.ok_or(ZiprError::PasswordRequired)?;
                 decrypt_xchacha20(k, &desc.nonce, raw_slice)?
             };
-            if desc.codec == CodecId::Zstd {
-                decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), out)?;
-            } else {
-                *out = decompress_bytes(desc.codec, &decrypted, Some(desc.raw_len as usize))?;
+            match desc.codec {
+                CodecId::Zstd => {
+                    decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), out)?;
+                }
+                CodecId::Lz4 => {
+                    decompress_lz4_into(&decrypted, Some(desc.raw_len as usize), out)?;
+                }
+                CodecId::Store => {
+                    out.clear();
+                    out.extend_from_slice(&decrypted);
+                }
+                other => {
+                    *out = decompress_bytes(other, &decrypted, Some(desc.raw_len as usize))?;
+                }
             }
         } else if desc.codec == CodecId::Zstd {
             decompress_zstd_into(zstd_dec, raw_slice, Some(desc.raw_len as usize), out)?;
+        } else if desc.codec == CodecId::Lz4 {
+            decompress_lz4_into(raw_slice, Some(desc.raw_len as usize), out)?;
         } else if desc.codec == CodecId::Store {
             out.clear();
             out.extend_from_slice(raw_slice);
@@ -1851,13 +1884,20 @@ impl ArchiveContainer for ZiprContainer {
             } else {
                 None
             };
+            // Pre-check expansion ratio before opening any destination file so bomb entries leave 0 files.
+            bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
             #[cfg_attr(not(unix), allow(unused_variables))]
-            let Some((mut f, opened_path, needs_fchmod)) =
-                open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
+            let Some(opened) =
+                open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
+            let mut f = opened.file;
+            let opened_path = opened.path;
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let needs_fchmod = opened.needs_fchmod;
+            let created_new = opened.created_new;
 
             let single_chunk_exact = meta.chunk_indices.len() == 1
                 && self
@@ -1870,7 +1910,6 @@ impl ArchiveContainer for ZiprContainer {
             let mut written_total = 0u64;
             let stream_result: Result<()> = (|| {
                 bomb_guard.record_file()?;
-                bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
 
                 if single_chunk_exact {
                     let cidx = meta.chunk_indices[0];
@@ -1986,7 +2025,7 @@ impl ArchiveContainer for ZiprContainer {
 
             if let Err(error) = stream_result {
                 drop(f);
-                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                if created_new {
                     let _ = fs::remove_file(&opened_path);
                 }
                 return Err(error);
@@ -2050,6 +2089,7 @@ impl ArchiveContainer for ZiprContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zipr_core::ConflictPolicy;
 
     fn fast_kdf_opts(password: &str) -> ZiprPackOptions {
         ZiprPackOptions {
