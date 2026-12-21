@@ -35,7 +35,7 @@ jobs:
       - name: Install 7-Zip, unrar & strace baselines
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full unrar rar strace || sudo apt-get install -y p7zip-full strace
+          sudo apt-get install -y p7zip-full unrar rar strace zip unzip xz-utils zstd bzip2 || sudo apt-get install -y p7zip-full strace zip unzip xz-utils zstd bzip2
 
       - name: Check formatting (advisory)
         run: cargo fmt --all -- --check || true
@@ -48,6 +48,8 @@ jobs:
 
       - name: Build release CLI binary
         run: cargo build --release -p zipr-cli
+      - name: Run real-tool end-to-end interop suite
+        run: bash scripts/interop_test.sh ./target/release/zipr
 
       - name: Run Multi-Domain Benchmark Suite (7z vs zipR)
         run: python3 benchmarks/run_suite.py --zipr ./target/release/zipr --json-out benchmarks/ci-results.json
