@@ -1,18 +1,23 @@
 # zipR
 
-High-speed, parallel archive manager built in **Rust + GPUI**, designed as a modern replacement for legacy archive tools.
+High-speed, parallel archive engine and desktop workbench built in **Rust + GPUI** by **ARYAN007H**.
 
 ## Architecture
 
 zipR is organized as a 7-crate Rust workspace:
 
-- `zipr-core`: Lock-free `ArchiveSource` (memory-mapped I/O), `VfsEntry`, `ArchiveContainer`, parallel `extract_to` with pre-deduplicated directory creation, `SolidBlockCache`, Zip-Slip path sanitization, and preview classification.
-- `zipr-codecs`: SIMD `zlib-rs` (via `flate2`), `zstd`, `lzma-rust2`, `bzip2`, `brotli`, `lz4_flex`, BCJ/Delta/LZW/SZDD filters, BLAKE3, ECMA-182 CRC64, RFC 7693 BLAKE2sp, Argon2id, and XChaCha20-Poly1305.
-- `zipr-format`: Native `.zipr` chunk-indexed container format featuring an O(1) tail directory (`RPIZ\x01\x00`), parallel chunk compression, BLAKE3 chunk deduplication and verification, and Argon2id + XChaCha20-Poly1305 encryption.
-- `zipr-rar`: Clean-room **RAR4** and **RAR5** parser/extractor written strictly from public format specifications (independent of UnRAR licensing).
-- `zipr-formats`: Multi-layer detector plus container implementations recognizing **59 formats: 40 extractable (6 packable) and 19 identify-only** (ZIP with O(1) pre-indexed offset table, 7z with solid-block cache, TAR, XZ/LZMA/GZ/BZ2/ZSTD/BR/LZ4/.Z, CAB/MSI/AR/DEB/RPM/CPIO/ARJ/LZH/MSLZ, ELF/PE/Mach-O/MUB/IHEX/SWF/FLV, ISO-9660+Joliet/Sparse/VHD, while WIM/CHM/NSIS/XAR/DMG/UDF/EXT/HFS+/APFS/SquashFS/CramFS/VHDX/VDI/VMDK/QCOW2/UEFI/AVB/LVM/LP are identify-only) plus in-memory parallel recursive nested extraction (`extract -r`).
+- `zipr-core`: Memory-mapped `ArchiveSource`, `VfsEntry`, `ArchiveContainer` (including zero-disk `verify_all`), parallel `extract_to` with symlink-safe pre-deduplicated directory creation, `SolidBlockCache`, `BombGuard`, Zip-Slip/BiDi/ADS/reserved-name path sanitization, OS-gated metadata restoration (including reverse-depth directory `mtime`s), and preview classification.
+- `zipr-codecs`: SIMD `zlib-rs` (via `flate2`), `zstd`, `lzma-rust2`, `bzip2`, `brotli`, `lz4_flex`, BCJ/Delta/LZW/SZDD filters, BLAKE3 (plain and keyed), ECMA-182 CRC64, RFC 7693 BLAKE2sp, Argon2id (bounded 1–256 MiB), and XChaCha20-Poly1305 AEAD.
+- `zipr-format`: Native `.zipr` chunk-indexed container format with an O(1) tail directory (`ZIPR\x01\x00`/`RPIZ\x01\x00` plaintext v1, and `ZIPR\x02\x00`/`RPIZ\x02\x00` authenticated v2 using Argon2id subkeys, keyed BLAKE3, and XChaCha20-Poly1305 AAD), parallel chunk compression, deduplication, and zero-disk unique-chunk verification.
+- `zipr-rar`: Clean-room **RAR4** (Store `m0`; compressed `m1..m5` currently return an explicit error) and **RAR5** parser/extractor written strictly from public format specifications.
+- `zipr-formats`: Multi-layer format detector and container implementations recognizing **59 formats** (40 extractable, 19 identify-only), including:
+  - ZIP (O(1) pre-indexed offset table + parallel Rayon `verify_all`), 7z (solid-block cache, single-pass `verify_all`, `NtTime` & Unix mode bits), TAR, and single-pass pipelined `CompoundTarContainer` (`.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, bounded background decode thread for streams >= 2 MiB).
+  - Single-stream codecs (`XZ`/multi-stream, `LZMA`, `GZ`, `BZ2`, `ZSTD`, `BR`, `LZ4`, `.Z`).
+  - Installers & packages (`CAB`, `CFB`/`MSI` with full DIFAT + FAT + mini-FAT traversal and 64-bit v4 sizes, `AR`/`DEB`, `RPM`, `CPIO`, `ARJ`, `LZH`, `MSLZ`).
+  - Disk images & binaries (`ISO-9660+Joliet`, `Android Sparse`, `VHD`, `NTFS` with USA fixups and Win32/POSIX names, `ELF`, `PE`, `Mach-O`, `MUB`, `IHEX`, `SWF`, `FLV`).
+  - Identify-only: `WIM`, `CHM`, `NSIS`, `XAR`, `DMG`, `UDF`, `EXT`, `HFS+`, `APFS`, `SquashFS`, `CramFS`, `VHDX`, `VDI`, `VMDK`, `QCOW2`, `UEFI`, `AVB`, `LVM`, `LP`.
 - `zipr-cli`: High-throughput CLI (`list`, `extract`, `pack`, `preview`, `verify`, `bench`, `formats`).
-- `zipr-app`: Zed-inspired dark Obsidian **GPUI** workbench (`gpui` + `gpui-component`) with virtualized file table (`uniform_list`), recursive VFS mount breadcrumbs, and split-pane instant previews.
+- `zipr-app`: Dark Obsidian **GPUI** desktop workbench (`zipr-gui`) with off-thread `cx.spawn` + `background_executor` extraction, zero-disk `verify_all`, preview (with stale-selection guard), nested archive diving, default sibling extract dir (`<parent>/<stem>`), conflict toggle (`Skip`/`Overwrite`/`Rename`), live `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette.
 
 ## CLI Usage
 
@@ -20,59 +25,73 @@ zipR is organized as a 7-crate Rust workspace:
 # List archive or disk image contents
 zipr list archive.zip
 
-# Parallel extraction (with recursive in-memory nested archive unwrap)
-zipr extract -r -o ./out huge_nested.zip
+# Parallel extraction (safe Skip default; interactive [y/n/A/N/r/R] on TTY)
+zipr extract -o ./out archive.zip
 
-# Pack into .zipr with Zstd + BLAKE3 deduplication
-zipr pack ./folder out.zipr --format zipr
+# Extract with recursive unwrap, path stripping, or entry filters
+zipr extract -r --strip-components 1 -o ./out release.tar.gz src/ docs/
 
-# Inspect recognized formats (59 total: 40 extractable / 6 packable, 19 identify-only)
+# Keep compound compressed tar (.tar.gz / .tar.xz / etc.) as a single member
+zipr extract --no-unwrap-tar -o ./out release.tar.gz
+
+# Limit worker threads on low-RAM / low-end devices
+zipr --threads 2 extract -o ./out archive.7z
+
+# Pack into .zipr, .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2
+zipr pack ./folder out.zipr --format zipr --codec zstd
+zipr pack ./folder out.tar.xz --format tar.xz --level 6
+
+# Pass secrets safely via stdin (avoids leaking passwords in process args)
+printf '%s' "$ARCHIVE_PW" | zipr verify --password-stdin secret.zipr
+
+# Zero-disk integrity verification (streams straight to checksum sink)
+zipr verify archive.zip
+
+# Inspect all recognized formats (59 total)
 zipr formats
 ```
 
-## Verified Multi-Domain Benchmarks (`zipR 0.1.0` vs Baselines)
+## Verified Multi-Domain Benchmarks (`zipR 0.1.0`)
 
-Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 9V74`, 4 logical cores — Run [`#50375641984`](https://github.com/ARYAN007H/zipR/actions/runs/50375641984)) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 9V45`, 4 logical cores — Run [`#50701470139`](https://github.com/ARYAN007H/zipR/actions/runs/50701470139), commit `111bdaa`) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
 
-| Domain | Workload | Baseline | Baseline Time | zipR (`#50375641984`) | Speedup | Floor $T_{\min}$ | Ceiling $S_{\max}$ | Verification |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Solid Tail Seek (`>100×`)** | 2,800 unique files (350.1 MiB, `-ms=4g`) | `7-Zip 26.00` | `1.8499s` | **`0.0042s`** | **441.75×** | `0.0009s` | `2,144.97×` | 131,107 B byte-exact |
-| **1.00 GiB `.zip` Endurance** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `3.375s` (`303.4 MiB/s`) | **`0.614s`** (**`1,668.1 MiB/s`**) | **5.50×** | `0.193s` | `17.46×` | 1 GiB + CRC32 verified |
-| **1.00 GiB `.tar` Endurance** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.312s` (`3,278.9 MiB/s`) | **`0.192s`** (**`5,320.3 MiB/s`**) | **1.62×** | `0.192s` | `1.62×` | Kernel `copy_file_range` |
-| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.610s` | **`0.073s`** | **8.35×** | `0.056s` | `10.91×` | 76.6% of hardware floor |
-| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.454s` | **`0.099s`** | **14.65×** | `0.030s` | `48.42×` | Passed `7z t` |
-| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar (RARLAB)` | `0.332s` | **`0.048s`** | **6.87×** | `0.040s` | `8.23×` | 84.1% of hardware floor |
-| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.266s` | **`0.084s`** | **3.15×** | `0.050s` | `5.38×` | RFC 1952 sequential floor |
-| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `15.749s` | **`2.411s`** | **6.53×** | `0.079s` | `199.95×` | Byte-for-byte |
-| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.052s` | **`0.003s`** | **15.35×** | `0.0008s` | `61.36×` | Process spawn floor |
-| `.zipr` Dedup Packing | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.611s` | **`0.069s`** | **8.89×** | `0.017s` | `36.06×` | `.zipr` 209.2 KiB |
-| `.zipr` Full Extraction | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.205s` | **`0.151s`** | **1.36×** | `0.017s` | `12.10×` | Single-chunk transitive BLAKE3 |
-| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.262s` | **`0.121s`** | **2.17×** | `0.030s` | `8.73×` | 4.7× fewer syscalls |
+| Domain | Workload | Baseline | Baseline Time | zipR (`#50701470139`) | Speedup | Verification |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Solid Tail Seek** | 2,800 unique files (350.1 MiB, `-ms=4g`) | `7-Zip 26.00` | `1.5316s` | **`0.0033s`** | **460.42×** | 131,107 B byte-exact |
+| **1.00 GiB `.zip` Sustained** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `2.962s` (`345.7 MiB/s`) | **`0.397s`** (**`2,577.5 MiB/s`**) | **7.46×** | 16 files + CRC32 verified |
+| **1.00 GiB `.tar` Sustained** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.270s` (`3,789.8 MiB/s`) | **`0.131s`** (**`7,820.7 MiB/s`**) | **2.06×** | 16 files / 1,073,741,824 B |
+| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.248s` | **`0.057s`** | **4.32×** | 400 files + CRC32 verified |
+| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.047s` | **`0.076s`** | **13.71×** | Passed `7z t` (1.96 MiB) |
+| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.285s` | **`0.048s`** | **5.99×** | 300 files + CRC32/BLAKE2sp |
+| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.236s` | **`0.068s`** | **3.46×** | 1,500 files extracted |
+| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `13.047s` | **`1.456s`** | **8.96×** | Byte-for-byte match |
+| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.045s` | **`0.003s`** | **14.26×** | Single chunk tail seek |
+| `.zipr` Dedup Pack | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.399s` | **`0.110s`** | **3.63×** | `.zipr` 209.6 KiB vs `.7z` 30.8 KiB |
+| `.zipr` Full Extract | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.183s` | **`0.140s`** | **1.30×** | 2,000 files + BLAKE3 verified |
+| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.181s` | **`0.127s`** | **1.42×** | 2.43× fewer syscalls |
 
-### Empirical Hardware Ceilings & Mathematical Proof (`#50375641984`)
+*Runner note:* Earlier published numbers (`#50375641984`) ran on `AMD EPYC 9V74`, whereas `#50701470139` ran on `AMD EPYC 9V45`. Always compare absolute elapsed times alongside same-run baseline numbers. Note also that `.zipr` v2 packing (`0.110s` vs earlier `0.069s`) reflects stronger authenticated metadata handling / runner variance, and `.7z` remains smaller on highly compressible corpora (`30.8 KiB` vs `209.6 KiB`).
 
-Measured directly on the 4-core AMD EPYC 9V74 CI runner via `zipr bench --mb 16`, `strace -f -c`, and kernel I/O probes:
+### Hardware Measurements & Syscall Profile (`#50701470139`)
 
-- **Process spawn floor:** `0.838 ms` min / `0.856 ms` median (`zipr --version ×10`).
-- **Native SIMD codec ceilings (1 core):** `Deflate (zlib-rs)` `15,381.1 MB/s` dec / `3,996.2 MB/s` enc · `Zstd` `1,395.3 MB/s` dec / `3,854.5 MB/s` enc · `CRC32` `4.11 GiB/s`.
-- **Kernel VFS & write ceiling:** `copy_file_range` / page-cache write `5,320.3 MiB/s` (`5.20 GiB/s`), empty-file create+close `31.17 µs` 1-core (`7.79 µs`/core amortized on 4 cores).
-- **Syscall reduction (`strace -f -c`):** `1,925` vs `16,284` calls on 400 `.zip` files (**8.46× fewer**); `9,639` vs `45,293` calls on 3,000 `.tar` files (**4.70× fewer**).
-- **Why `>100×` IS Real (`441.75×`):** `.zipr` uses a tail-indexed binary directory (`RPIZ\x01\x00`), collapsing **$O(N_{\text{solid}})$** stream scanning (`1.8499s`) to **$O(1)$** chunk seek (`0.0042s`).
-- **Why Streaming & Multi-File Formats Cannot Reach `100×`:** On non-solid and single-member streams, every implementation must pay $T_{\min} = T_{\text{spawn}} + \max(B/W_{\text{cache}}, N \cdot t_{\text{vfs}}/C, B/R_{\text{codec}})$. With `T_min` strictly measured, `1.00 GiB .tar` already sits at **100%** of measured `copy_file_range` bandwidth (`1.62×` max), `RAR5` at **84.1%** (`8.23×` max), and `.zip` extract at **76.6%** (`10.91×` max).
+- **Process spawn floor:** `0.825 ms` min / `0.880 ms` median (`zipr --version ×10`).
+- **Native SIMD codec ceilings (16 MiB payload):** `Deflate (zlib-rs)` `20,741.2 MB/s` dec / `5,622.3 MB/s` enc · `Zstd` `1,855.5 MB/s` dec / `5,676.0 MB/s` enc · `LZ4` `2,146.1 MB/s` dec / `3,626.1 MB/s` enc · `CRC32` `6.71 GiB/s`.
+- **Kernel VFS & write ceiling:** `page_cache_write` `4.73 GiB/s`, `memcpy` `2.63 GiB/s`, empty-file create+close `28.71 µs` 1-core.
+- **Syscall profile (`strace -f -c`):** `3,215` vs `16,284` calls on 400 `.zip` files (**5.06× fewer**); `18,642` vs `45,293` calls on 3,000 `.tar` files (**2.43× fewer**), including per-file `statx`, fd-bound `fchmod`, and `utimensat` safety/timestamp restoration.
 
 Reproduce locally:
 
 ```bash
 cargo build --release -p zipr-cli
 python3 benchmarks/run_suite.py --zipr ./target/release/zipr
+bash scripts/interop_test.sh ./target/release/zipr
 ```
 
-## Security, Cross-Tool Verification & Documentation
+## Documentation & Verification
 
-- **1,200+ Adversarial Chaos Cases + 9/9 Live Cross-Tool CLI Checks:** Verified against Unicode/emoji/space paths, duplicate ZIP entry names, bitflipped Central Directory CRC32 rejection (`zipr verify`), Zip Slip traversal (`../escaped.txt`), symlink directory escapes, `7z` solid + empty entries, concatenated multi-stream `.xz`, streaming `.tar.gz` with random payloads, and `.zipr` pack/verify/extract round-trips.
-- **Hardening Highlights:** `O_NOFOLLOW` safe file creation on Unix, fd-based `fchmod` permission restore, atomic `create_new` reservation for `ConflictPolicy::Skip`/`Rename`, constant-time `ct_eq` password checks, spec-accurate RAR5 single-pass PBKDF2-HMAC-SHA256 (`kdf_count <= 24`, fixed `kdf_count=0` key capture), strict raw Deflate `Status::StreamEnd` enforcement (with `zlib-rs 0.6.10` `BufError` headroom retry), RFC 1952 `FHCRC` validation, ANSI/BiDi/C0/C1 terminal neutralization, and NTFS ADS (`:`) path rejection.
+- **Real-tool interoperability (`scripts/interop_test.sh`):** Verified in CI against real `zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, and `rar` (RAR5).
 - **Project Documentation:** [`ARCHITECTURE.md`](./ARCHITECTURE.md) · [`SECURITY.md`](./SECURITY.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`CHANGELOG.md`](./CHANGELOG.md)
 
-## CI & Builds
+## License & Author
 
-GitHub Actions (`.github/workflows/ci.yml`) runs unit/chaos/security suites across core/codecs/format/clean-room RAR/formats/CLI crates, executes `benchmarks/run_suite.py` (including 1.00 GiB sustained tests, hardware roofline proofs, and 9/9 live cross-tool edge-case checks) against `p7zip-full`, `unrar`, `tar`, and `strace`, compiles release binaries (`zipr` + `zipr-gui`) for Linux, macOS, and Windows, and deploys `docs/` via `.github/workflows/pages.yml`.
+Created and maintained by **ARYAN007H**. Dual-licensed under **MIT OR Apache-2.0**.

@@ -11,8 +11,18 @@
     <meta property="og:title" content="zipR — Extract at Hardware Limits" />
     <meta
       property="og:description"
-      content="Free, open-source archive engine written in Rust. 5.20 GiB/s .tar throughput, 1.63 GiB/s .zip throughput, 4.2 ms indexed file lookup, and 59 supported formats."
+      content="Free, open-source archive engine written in Rust. 7.64 GiB/s .tar throughput, 2.52 GiB/s .zip throughput, 3.3 ms indexed file lookup, and 59 supported formats."
     />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('zipr-theme');
+          if (saved === 'light' || saved === 'dark') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta property="og:type" content="website" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -45,6 +55,15 @@
         </nav>
 
         <div class="header-right">
+          <button
+            type="button"
+            class="theme-toggle"
+            id="themeToggle"
+            aria-label="Switch color theme"
+            aria-pressed="false"
+          >
+            Theme
+          </button>
           <a
             class="btn btn-primary btn-sm"
             href="https://github.com/ARYAN007H/zipR/releases/latest"
@@ -135,7 +154,7 @@
           <div class="hero-quickstart" aria-label="Quick start commands">
             <div class="qs-head">
               <span class="qs-title">Quick start</span>
-              <span class="qs-meta" id="artRunLabel">CI Run #50375641984</span>
+              <a class="qs-meta qs-link" id="artRunLabel" href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139" target="_blank" rel="noopener noreferrer">CI Run #50701470139 ↗</a>
             </div>
             <div class="qs-step">
               <div class="qs-step-top">
@@ -153,10 +172,17 @@
             </div>
             <div class="qs-step">
               <div class="qs-step-top">
-                <span class="qs-label">3. Verify checksums</span>
+                <span class="qs-label">3. Verify without writing to disk</span>
                 <button type="button" class="btn-mini-copy" data-copy="zipr verify archive.zip">Copy</button>
               </div>
               <code>zipr verify archive.zip</code>
+            </div>
+            <div class="qs-step">
+              <div class="qs-step-top">
+                <span class="qs-label">4. Cap threads for low-RAM devices</span>
+                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 extract archive.7z -o ./out">Copy</button>
+              </div>
+              <code>zipr --threads 2 extract archive.7z -o ./out</code>
             </div>
             <div class="qs-foot">
               <span>59 formats · auto-detected from file headers</span>
@@ -169,22 +195,22 @@
         <div class="proof-strip" aria-label="Measured zipR performance">
           <div class="container proof-grid">
             <div class="proof-item">
-              <span class="proof-num" id="statTar1g">5.20 GiB/s</span>
+              <span class="proof-num" id="statTar1g">7.64 GiB/s</span>
               <span class="proof-title">1 GB .tar extraction</span>
-              <span class="proof-sub" id="statTar1gDetail">0.192s · 16 shards</span>
+              <span class="proof-sub" id="statTar1gDetail">0.131s · 16 shards</span>
             </div>
             <div class="proof-item">
-              <span class="proof-num" id="statZip1g">1.63 GiB/s</span>
+              <span class="proof-num" id="statZip1g">2.52 GiB/s</span>
               <span class="proof-title">1 GB .zip extraction</span>
-              <span class="proof-sub" id="statZip1gDetail">0.614s · CRC32 verified</span>
+              <span class="proof-sub" id="statZip1gDetail">0.397s · CRC32 verified</span>
             </div>
             <div class="proof-item">
-              <span class="proof-num" id="statPack">0.099s</span>
+              <span class="proof-num" id="statPack">0.076s</span>
               <span class="proof-title">Pack 3,000 files to .zip</span>
-              <span class="proof-sub" id="statPackDetail">155.3 MiB raw input</span>
+              <span class="proof-sub" id="statPackDetail">3,000 files · 155.3 MiB raw</span>
             </div>
             <div class="proof-item">
-              <span class="proof-num is-signal" id="statSeek">4.2 ms</span>
+              <span class="proof-num is-signal" id="statSeek">3.3 ms</span>
               <span class="proof-title">Indexed file lookup</span>
               <span class="proof-sub" id="statSeekDetail">2,800-file solid archive</span>
             </div>
@@ -205,7 +231,7 @@
             <a
               class="text-link"
               id="ciReceiptLink"
-              href="https://github.com/ARYAN007H/zipR/actions/runs/50375641984"
+              href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -253,6 +279,9 @@
             <button type="button" role="tab" class="tab-btn" aria-selected="false" data-demo="commands">
               Everyday commands
             </button>
+            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-demo="engineering">
+              Reliability &amp; desktop
+            </button>
           </div>
 
           <div id="demoSeek" role="tabpanel">
@@ -272,7 +301,7 @@
               <div class="seek-right">
                 <span class="seek-kicker">Selected entry</span>
                 <p class="seek-file" id="seekPath">pkg_27/file_2799.txt</p>
-                <p class="seek-big" id="seekTime">4.2 ms</p>
+                <p class="seek-big" id="seekTime">3.3 ms</p>
                 <p class="seek-desc" id="seekDesc">
                   zipR reads the footer index and jumps straight to <strong>chunk 27</strong> — skipping the other <strong>27 chunks (96.4%)</strong> completely.
                 </p>
@@ -325,12 +354,60 @@
               </div>
               <div class="cmd-row">
                 <div>
-                  <span class="cmd-label">Verify file checksums</span>
+                  <span class="cmd-label">Pack .tar.xz with custom compression level</span>
+                  <code>zipr pack -f tar.xz -l 6 ./folder release.tar.xz</code>
+                </div>
+                <button type="button" class="btn-mini-copy" data-copy="zipr pack -f tar.xz -l 6 ./folder release.tar.xz">Copy</button>
+              </div>
+              <div class="cmd-row">
+                <div>
+                  <span class="cmd-label">Strip top folder and keep compound .tar.gz intact</span>
+                  <code>zipr extract --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out</code>
+                </div>
+                <button type="button" class="btn-mini-copy" data-copy="zipr extract --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out">Copy</button>
+              </div>
+              <div class="cmd-row">
+                <div>
+                  <span class="cmd-label">Limit worker threads on low-RAM hardware</span>
+                  <code>zipr --threads 2 extract archive.7z -o ./out</code>
+                </div>
+                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 extract archive.7z -o ./out">Copy</button>
+              </div>
+              <div class="cmd-row">
+                <div>
+                  <span class="cmd-label">Verify checksums in memory (zero disk writes)</span>
                   <code>zipr verify archive.zip</code>
                 </div>
                 <button type="button" class="btn-mini-copy" data-copy="zipr verify archive.zip">Copy</button>
               </div>
+              <div class="cmd-row">
+                <div>
+                  <span class="cmd-label">Pass archive password safely via stdin</span>
+                  <code>printf '%s' "$PW" | zipr verify --password-stdin secret.zipr</code>
+                </div>
+                <button type="button" class="btn-mini-copy" data-copy="printf '%s' &quot;$PW&quot; | zipr verify --password-stdin secret.zipr">Copy</button>
+              </div>
               <p class="copy-status" id="cmdCopyStatus" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+
+          <div id="demoEngineering" role="tabpanel" hidden>
+            <div class="eng-ledger">
+              <div class="eng-col">
+                <h3>Real-tool interoperability</h3>
+                <p>Every CI build runs an end-to-end compatibility script against real <code>zip</code>, <code>unzip</code>, <code>tar</code>, <code>gzip</code>, <code>xz</code>, <code>zstd</code>, <code>bzip2</code>, <code>7z</code>, and <code>rar</code> (RAR5) binaries — including Unicode names, spaces, empty folders, and truncated files.</p>
+                <p class="eng-meta">scripts/interop_test.sh · Automated on every PR</p>
+              </div>
+              <div class="eng-col">
+                <h3>Built for low-RAM devices</h3>
+                <p>Compound tar streams decode through a bounded single-pass pipeline, header pre-allocations stop at 64 MiB, LZMA2 dictionaries clamp to 128 MiB, Argon2id caps at 256 MiB, and <code>--threads</code> limits CPU and memory pressure.</p>
+                <p class="eng-meta">Zero-disk verify · Streaming extract · Partial cleanup</p>
+              </div>
+              <div class="eng-col">
+                <h3>Native GPUI desktop app</h3>
+                <p><code>zipr-gui</code> keeps the UI responsive by running extract, verify, previews, and nested archive navigation off the main thread, with safe <code>Skip</code> defaults, live <code>Cmd/Ctrl+F</code> search, and a <code>Cmd/Ctrl+K</code> command palette.</p>
+                <p class="eng-meta">Linux · macOS · Windows · Author ARYAN007H</p>
+              </div>
             </div>
           </div>
         </div>
@@ -399,7 +476,8 @@
           <a href="https://github.com/ARYAN007H/zipR/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
           <a href="https://github.com/ARYAN007H/zipR/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
           <a href="https://github.com/ARYAN007H/zipR/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
-          <a href="https://github.com/ARYAN007H/zipR/actions/runs/50375641984" target="_blank" rel="noopener noreferrer">CI Run</a>
+          <a href="https://github.com/ARYAN007H/zipR/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+          <a href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139" target="_blank" rel="noopener noreferrer">CI Run</a>
           <a href="#top">Back to top ↑</a>
         </nav>
       </div>

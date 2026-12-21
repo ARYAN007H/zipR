@@ -21,20 +21,26 @@ zipR assumes every archive, disk image, installer, and executable header is host
 
 1. **Filesystem Confinement & Symlink Safety**
    - `sanitize_extract_path` and `is_clean_rel_vfs` block parent traversals (`..`), leading roots, UNC/drive prefixes, NTFS Alternate Data Stream colons (`:`), NUL/control bytes, Unicode BiDi override characters (`U+202A..U+202E`, `U+2066..U+2069`), and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
-   - Archive symlink entries are ignored during extraction and skipped during `pack_directory`.
-   - Every directory verification (`verify_existing_dir_not_symlink`) and file write (`open_or_replace_safe_file`, `open_target_for_policy`, `write_safe_file`) uses `symlink_metadata` plus Unix `O_NOFOLLOW` so pre-existing symlinks cannot divert writes outside `dest_dir`.
-   - Permissions are restored via descriptor-bound `fchmod` (`set_file_permissions_safe`) instead of path-based `chmod`, eliminating post-close symlink races.
-   - `ConflictPolicy::Skip` and `ConflictPolicy::Rename` reserve destinations atomically (`create_new(true)`), and duplicate target paths serialize safely without losing entries.
+   - Archive symlink entries are skipped during extraction and `pack_directory`; directory `fallback_dirs` and `restore_dir_mtimes` verify targets are not symlinks before mutating metadata.
+   - File writes go through `open_or_replace_safe_file`, `open_target_for_policy_with_path`, or `write_safe_file` using `symlink_metadata` plus Unix `O_NOFOLLOW`, and permissions restore via fd-bound `fchmod`.
+   - `ConflictPolicy::Skip` is the safe default; `Skip` and `Rename` reserve destinations atomically (`create_new(true)`). Partial output files are cleaned up on extraction failure.
 
-2. **Bounded Decompression, Cryptography & Header Integrity**
-   - Untrusted header sizes (`Zip`, `Zipr`, `7z`, `RAR5`, `CAB`, `MsiCom`, `Gzip`, `Zstd`, `LZMA/LZMA2`, `Bzip2`, `LZ4`, `Brotli`) are capped (`MAX_PREALLOC_CAP = 64 MiB`) prior to `Vec::with_capacity`.
-   - Stream decoders enforce `MAX_DECOMPRESS_LIMIT` (`2 GiB` per entry) using `Read::take(limit + 1)`, strict raw Deflate `Status::StreamEnd` verification, RFC 1952 `FHCRC` header CRC16 checks, and concatenated multi-stream `.xz` decoding.
-   - RAR5 password verification uses constant-time `ct_eq`, spec-accurate single-pass PBKDF2-HMAC-SHA256 key progression (including `kdf_count = 0` fix), and rejects `kdf_count > 24` to prevent KDF DoS.
-   - Checked arithmetic (`checked_add`, `checked_mul`, `saturating_add`, `usize::try_from`) prevents integer wrap-around and infinite forward loops across TAR, RAR4/RAR5, AR/DEB, CPIO, XAR, WIM, ARJ, CFB, ISO-9660, GPT, MBR, FAT, NTFS, DMG, VHD, IHEX, SWF, FLV, and Android sparse images.
+2. **Authenticated `.zipr` v2 Cryptography & KDF Bounds**
+   - Encrypted `.zipr` archives use format v2 (`ZIPR\x02\x00` / `RPIZ\x02\x00`) with Argon2id (default `64 MiB` memory cost, `t=3`, `p=1`, header parameters strictly bounded to `1 MiB..=256 MiB` to block KDF memory-exhaustion DoS).
+   - Separate subkeys are derived from the Argon2id master key for keyed BLAKE3 chunk/file digests and `XChaCha20-Poly1305` AEAD (with associated data binding header/metadata).
+   - RAR5 password checks use constant-time `ct_eq`, spec-accurate single-pass PBKDF2-HMAC-SHA256 key progression (including `kdf_count = 0`), and reject `kdf_count > 24`.
+   - CLI supports `--password-stdin` so secrets never appear in process argument lists (`ps`/shell history).
 
-3. **Recursive Bomb & Quine Protection**
-   - `extract_recursive` caps depth (`<= 64`), total extracted files (`<= 250,000`), and total expanded bytes (`<= 8 GiB`).
-   - Per-branch ancestor BLAKE3 hashing detects and rejects recursive archive loops (ZIP quines) while allowing legitimate duplicate sibling archives.
+3. **Bounded Memory, Decompression & Header Integrity**
+   - Untrusted header sizes (`Zip`, `Zipr`, `7z`, `RAR5`, `CAB`, `CFB/MSI`, `Gzip`, `Zstd`, `LZMA/LZMA2`, `Bzip2`, `LZ4`, `Brotli`) are capped (`MAX_PREALLOC_CAP = 64 MiB`) prior to `Vec::with_capacity`.
+   - In-memory single-buffer decode helpers cap outputs at `MAX_DECOMPRESS_LIMIT = 2 GiB` via `Read::take(limit + 1)`, while streaming extractors (including `CompoundTarContainer` with bounded `flume::bounded(8)` backpressure) handle large archives safely under configurable `BombGuard` byte/file limits.
+   - `LZMA` reader memory is capped at `256 MiB` and `LZMA2` dictionary size is clamped to `4 KiB..=128 MiB`.
+   - Strict raw Deflate `Status::StreamEnd` enforcement, RFC 1952 `FHCRC` checks, concatenated multi-stream `.xz` decoding, NTFS USA sector fixups, and CFB/MSI DIFAT/FAT/mini-FAT cycle detection harden parser paths against malformed inputs and infinite loops.
+   - Zero-disk `verify_all` validates CRC32 / BLAKE3 / AEAD digests straight to a sink without writing untrusted bytes to disk.
 
-4. **Terminal Escape Neutralization**
-   - `zipr list` and `zipr preview` strip ANSI ESC sequences, C0 and C1 (`U+0080..U+009F`) control codes, and BiDi directional overrides before printing entry names or file contents to stdout.
+4. **Recursive Bomb & Quine Protection**
+   - `extract_recursive` enforces aggregate depth (`<= 64`), extracted file count (`<= 250,000`), and expanded byte (`<= 8 GiB`) limits.
+   - Per-branch ancestor BLAKE3 hashing blocks recursive archive loops (ZIP quines) while permitting legitimate duplicate sibling archives.
+
+5. **Terminal Escape Neutralization**
+   - `zipr list` and `zipr preview` strip ANSI ESC sequences, C0/C1 control codes (`U+0080..U+009F`), and BiDi overrides before printing entry names or preview text.

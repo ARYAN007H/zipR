@@ -1,71 +1,41 @@
-# Security Summary
+# zipR — Production Hardening & Benchmark Walkthrough
 
-**Reviewed Files**: 14
-**Issues Resolved**: 6
+Author: **ARYAN007H**
+Latest Verified `main`: `111bdaa` (GitHub Actions Run [`#50701470139`](https://github.com/ARYAN007H/zipR/actions/runs/50701470139))
 
-### Issues Resolved
-| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
-|---|---|---|---|---|---|---|
-| Symlink & Collision Writes | `crates/zipr-core/src/vfs.rs` / `crates/zipr-formats/src/lib.rs` | 408 / 218 | Raw `File::create` and `fs::write` could follow pre-existing destination symlinks, and intra-archive file/dir collisions caused mid-extract failures. | High | Fixed | Replaced writes with `open_or_replace_safe_file` / `write_safe_file` checking `symlink_metadata`, verified ancestor dirs with `verify_existing_dir_not_symlink`, skipped archive/pack symlinks, and rejected intra-archive file/dir collisions upfront. |
-| Unsafe Path Characters & Reserved Names | `crates/zipr-core/src/vfs.rs` | 535 | Path sanitization checked traversal segments (`..`) and prefixes, leaving Windows device names (`CON`, `NUL.txt`), drive letters (`C:`) on POSIX hosts, control bytes, and BiDi directional overrides unblocked. | Medium | Fixed | Added `has_unsafe_path_chars`, `is_windows_reserved_segment`, and cross-platform drive-letter rejection (`C:`, `D:`) enforced in `sanitize_extract_path` and `is_clean_rel_vfs`. |
-| Unbounded Decompression & Header Pre-Allocation | `crates/zipr-codecs/src/codecs.rs` / `crates/zipr-format/src/lib.rs` | 15 / 195 | Untrusted archive headers could request multi-gigabyte `Vec::with_capacity` allocations or stream infinite zip-bomb outputs into memory. | High | Fixed | Clamped header pre-allocations to `64 MiB` (`bounded_prealloc`) and wrapped stream decoders with `read_to_end_bounded` (`2 GiB` cap via `Read::take`). Checked `ZDIR` entry counts against remaining buffer size. |
-| Integer Wrap-Around & Infinite Parser Loops | `crates/zipr-formats/src/disk_fs.rs` / `crates/zipr-formats/src/installers.rs` / `crates/zipr-rar/src/rar5.rs` | 389 / 110 / 285 | Corrupted lengths/offsets (`u32::MAX`, `bytes_per_sec = 0`, zero step sizes, or large bit shifts) could overflow offsets, divide by zero, or loop infinitely on malformed files. | High | Fixed | Switched offset arithmetic to `checked_add`/`checked_mul`, validated sector geometry (`512..=4096` power-of-two), bounded RAR bit shifts, guaranteed strict forward progress (`next_pos <= pos`), and fixed UTF-8 slice boundaries in Intel HEX. |
-| Recursive Quines & Archive Bomb Expansion | `crates/zipr-formats/src/lib.rs` | 133 | Recursive extraction (`extract -r`) checked nesting depth alone, leaving self-referential ancestor cycles (quines) or wide exponential fan-out archives unbounded. | High | Fixed | Added `RecursiveGuard` enforcing `<= 64` depth, `<= 8 GiB` output, and `<= 250,000` files plus per-branch `BLAKE3` ancestor cycle detection (without blocking identical sibling archives). |
-| Terminal Escape Injection | `crates/zipr-cli/src/main.rs` | 111 | Raw entry names and text previews from untrusted archives printed directly to stdout could inject ANSI escape sequences or BiDi overrides. | Low | Fixed | Added `sanitize_terminal_text` stripping ESC (`\x1b`), C0/DEL control bytes, and BiDi overrides on `list` and `preview` outputs. |
+## Summary of Engineering Waves (Waves 8–13)
 
-### Safeguards Verified
-| Area | File | How It's Protected |
-|---|---|---|
-| Preview Server Static Serving | `server.js` | Canonicalizes paths with `path.resolve` and enforces strict `resolved.startsWith(docsRoot + path.sep)` confinement with `X-Content-Type-Options: nosniff`. |
-| Website Dynamic DOM Rendering | `docs/app.js` | Escapes dynamic strings or constructs DOM nodes with `textContent` / safe attributes rather than injecting unescaped external input. |
-| Cryptographic Key Derivation | `crates/zipr-codecs/src/lib.rs` | Uses Argon2id key derivation and authenticated XChaCha20-Poly1305 AEAD for encrypted `.zipr` containers. |
-| CI & Cross-Platform Verification | `.github/workflows/ci.yml` | GitHub Actions Run `50071657736` (`1e4dc5d`) passed `32/32` workspace security/chaos tests, `1.00 GiB` `.zip`/`.tar` endurance checks, and Linux/macOS/Windows desktop builds. |
+| PR | Commit | Scope |
+| --- | --- | --- |
+| PR #33 | `4d39a94` | Symlink-safe `fallback_dirs`, `BombGuard` parity, partial-file cleanup, TAR/ZIP/pack fixes |
+| PR #34 | `8f997dd` | Zero-disk verify foundations, low-RAM caps, CLI filters/`--password-stdin`/`--threads`, O(N) `ZipArchive` cache |
+| PR #35 | `42a70fb` | `CompoundTarContainer` & `--no-unwrap-tar` |
+| PR #39 | `0cef91a` | Container-specific fast zero-disk `verify_all`, single-pass pipelined `extract_compound_tar_streaming`, `--strip-components`, working `--level` across `zip`/`tar.zst`/`tar.gz`/`tar.xz`/`tar.bz2` |
+| PR #41 | `ef7109e` | NTFS real `record_size` + USA fixups + Win32/POSIX names; LZH/ARJ/Android Sparse fixes; full CFB/MSI DIFAT+FAT+mini-FAT & `MsiMiniChain`; reverse-depth `restore_dir_mtimes` + 7z `NtTime`/Unix mode; per-file CLI conflict prompt `[y/n/A/N/r/R]` |
+| PR #42 | `9fe0000` | Async off-thread GPUI desktop workbench (`extract`, `verify_all`, benchmark, preview with stale-selection guard, nested dive), `<parent>/<stem>` default extract dir, conflict toggle, `Cmd/Ctrl+F` search, `Cmd/Ctrl+K` command palette |
+| PR #43 | `111bdaa` | Real-tool end-to-end interop suite (`scripts/interop_test.sh`) verified in CI against `zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, and `rar` (RAR5) |
 
-## PoC Verification
+## Benchmark Progression (`#50375641984` on EPYC 9V74 vs `#50701470139` on EPYC 9V45)
 
-### Symlink Directory Escape Through Nested Archive Unwrap
+*Note: CI runner CPU generation changed between runs (`EPYC 9V74` -> `EPYC 9V45`), so both raw zipR elapsed times and same-run baseline speedups are reported.*
 
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Arbitrary File Overwrite via Destination Symlink |
-| Impact | High |
-| Affected File | `crates/zipr-formats/src/lib.rs:849` |
-| Test Scenario | Pre-existing symlink `nested_sym_out/bundle/dir -> <outside_dir>` with nested archive entry `bundle.zip -> dir/outside_secret.txt` |
+| Workload | Old zipR (`#50375641984`) | New zipR (`#50701470139`) | Time / Throughput Change | Same-Run Baseline (`#50701470139`) | Speedup (`#50701470139`) |
+| --- | --- | --- | --- | --- | --- |
+| 1.00 GiB `.zip` Extract | `0.614s` (`1,668.1 MiB/s`) | **`0.397s`** (**`2,577.5 MiB/s`**) | **+54.5% MiB/s** (`-35.3%` time) | `2.962s` (`7-Zip 26.00`) | **7.46×** |
+| 1.00 GiB `.tar` Extract | `0.192s` (`5,320.3 MiB/s`) | **`0.131s`** (**`7,820.7 MiB/s`**) | **+47.0% MiB/s** (`-31.8%` time) | `0.270s` (`7-Zip 26.00`) | **2.06×** |
+| Solid Tail Seek (2,800 files) | `0.0042s` (`441.75×`) | **`0.0033s`** | `-21.4%` time | `1.5316s` (`7-Zip 26.00`) | **460.42×** |
+| Nested `.zip` Unwrap | `2.411s` (`6.53×`) | **`1.456s`** | **-39.6% time** | `13.047s` (`7-Zip 26.00`) | **8.96×** |
+| Normal `.zip` Pack (3,000) | `0.099s` (`14.65×`) | **`0.076s`** | **-23.2% time** | `1.047s` (`7-Zip 26.00`) | **13.71×** |
+| Normal `.zip` Extract (400) | `0.073s` (`8.35×`) | **`0.057s`** | **-21.9% time** | `0.248s` (`7-Zip 26.00`) | **4.32×** |
+| `.tar.gz` Extract (1,500) | `0.084s` (`3.15×`) | **`0.068s`** | **-19.0% time** | `0.236s` (`GNU tar + gzip`) | **3.46×** |
+| `.zipr` Extract (2,000) | `0.151s` (`1.36×`) | **`0.140s`** | `-7.3%` time | `0.183s` (`7-Zip 26.00`) | **1.30×** |
+| RAR5 Extract (300) | `0.048s` (`6.87×`) | **`0.048s`** | Unchanged | `0.285s` (`unrar 7.20`) | **5.99×** |
+| O(1) Tail Preview | `0.003s` (`15.35×`) | **`0.003s`** | Unchanged | `0.045s` (`7-Zip 26.00`) | **14.26×** |
+| Mmap `.tar` Extract (3,000) | `0.121s` (`2.17×`) | `0.127s` | `+5.0%` time (variance + mtime/fchmod) | `0.181s` (`7-Zip 26.00`) | **1.42×** |
+| `.zipr` Dedup Pack (2,000) | `0.069s` (`8.89×`) | `0.110s` | Regression (`+59.4%` time — v2 auth metadata / runner variance) | `0.399s` (`7-Zip 26.00`) | **3.63×** |
 
-#### How It Was Fixed
-Added `verify_existing_dir_not_symlink` checks whenever an existing directory is encountered during extraction or nested fast unwrap, combined with `open_or_replace_safe_file` checking `fs::symlink_metadata` before file creation/truncation.
+## Known Honest Scope Boundaries
 
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | `extract_recursive` unpacks outer `bundle.zip` in-memory via `try_fast_unwrap_nested_zip` | Enters nested ZIP fast path |
-| 2 | Encountering existing parent `nested_sym_out/bundle/dir` triggers `ErrorKind::AlreadyExists` branch | Invokes `verify_existing_dir_not_symlink` |
-| 3 | `fs::symlink_metadata` reports `is_symlink() == true` | Immediately returns `Err(ZiprError::PathTraversal)` |
-| 4 | File write never executes; `outside_secret.txt` stays untouched (`DO_NOT_TOUCH`) | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Verified by `blocks_tar_gz_and_zip_traversal_symlinks_reserved_names_and_collisions` in `crates/zipr-formats/src/lib.rs`, confirming symlinks outside the extraction root can never be traversed or overwritten.
-
-### Untrusted Header Allocation Bomb (`ZDIR` & RAR5 LZSS)
-
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Memory Exhaustion / Allocation Bomb from Malformed Header |
-| Impact | High |
-| Affected File | `crates/zipr-format/src/lib.rs:195` |
-| Test Scenario | Crafted `ZDIR` directory buffer declaring `chunk_count = u32::MAX` inside a <200-byte `.zipr` file |
-
-#### How It Was Fixed
-Bounded container pre-allocations against remaining compressed byte lengths (`cur.0.len() / MIN_RECORD_BYTES`) and clamped stream pre-allocation caps to `64 MiB` (`bounded_prealloc`), plus enforced a `2 GiB` decompression ceiling (`MAX_DECOMPRESS_LIMIT`).
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | `ZiprContainer::open` parses trailer and invokes `decode_binary_dir` | Enters directory decoder |
-| 2 | `chunk_count` is checked against `cur.0.len() / 74` before `Vec::with_capacity` | Overflow count exceeds physical buffer capacity |
-| 3 | Decoder returns `Err(ZiprError::CorruptHeader)` without allocating | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Verified by `rejects_truncated_or_oom_zdir_header`, `zip_bomb_bounded_decompression`, and the 1,200-case `chaos_1200_mutated_truncated_and_overflow_containers_never_panic_or_oom` test suite (`CI 50071657736`).
+- **RAR4 compressed methods (`m1..m5`)**: Store (`m0`) is supported; compressed RAR3/4 methods return explicit unsupported errors rather than faking output.
+- **Identify-only formats**: 19 of the 59 recognized formats (including `WIM`, `CHM`, `NSIS`, `DMG`, `UDF`, `EXT`, `APFS`, `SquashFS`, `QCOW2`, etc.) are detected and classified without full extraction.
+- **`.zipr` vs `.7z` size**: On repetitive text corpora, `.7z` (solid LZMA2) packs smaller (`30.8 KiB`) than chunk-indexed `.zipr` (Zstd, `209.6 KiB`) — the trade-off that gives `.zipr` O(1) tail seek and parallel random access.
