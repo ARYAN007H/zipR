@@ -166,23 +166,23 @@
             <div class="qs-step">
               <div class="qs-step-top">
                 <span class="qs-label">2. Extract any archive</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr extract archive.zip -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr x archive.zip -o ./out">Copy</button>
               </div>
-              <code>zipr extract archive.zip -o ./out</code>
+              <code>zipr x archive.zip -o ./out</code>
             </div>
             <div class="qs-step">
               <div class="qs-step-top">
                 <span class="qs-label">3. Verify without writing to disk</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr verify archive.zip">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr t archive.zip">Copy</button>
               </div>
-              <code>zipr verify archive.zip</code>
+              <code>zipr t archive.zip</code>
             </div>
             <div class="qs-step">
               <div class="qs-step-top">
                 <span class="qs-label">4. Cap threads for low-RAM devices</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 extract archive.7z -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 x archive.7z -o ./out">Copy</button>
               </div>
-              <code>zipr --threads 2 extract archive.7z -o ./out</code>
+              <code>zipr --threads 2 x archive.7z -o ./out</code>
             </div>
             <div class="qs-foot">
               <span>59 formats · auto-detected from file headers</span>
@@ -327,65 +327,65 @@
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Extract any archive</span>
-                  <code>zipr extract archive.zip -o ./out</code>
+                  <code>zipr x archive.zip -o ./out</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr extract archive.zip -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr x archive.zip -o ./out">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Create a parallel .zip archive</span>
-                  <code>zipr pack -f zip ./folder archive.zip</code>
+                  <code>zipr a ./folder archive.zip</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr pack -f zip ./folder archive.zip">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr a ./folder archive.zip">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Extract a .rar archive</span>
-                  <code>zipr extract bundle.rar -o ./out</code>
+                  <code>zipr x bundle.rar -o ./out</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr extract bundle.rar -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr x bundle.rar -o ./out">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Preview one file without unpacking</span>
-                  <code>zipr preview backup.zipr path/to/file.txt</code>
+                  <code>zipr p backup.zipr path/to/file.txt</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr preview backup.zipr path/to/file.txt">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr p backup.zipr path/to/file.txt">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Pack .tar.xz with custom compression level</span>
-                  <code>zipr pack -f tar.xz -l 6 ./folder release.tar.xz</code>
+                  <code>zipr a -l 6 ./folder release.tar.xz</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr pack -f tar.xz -l 6 ./folder release.tar.xz">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr a -l 6 ./folder release.tar.xz">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Strip top folder and keep compound .tar.gz intact</span>
-                  <code>zipr extract --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out</code>
+                  <code>zipr x --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr extract --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr x --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Limit worker threads on low-RAM hardware</span>
-                  <code>zipr --threads 2 extract archive.7z -o ./out</code>
+                  <code>zipr --threads 2 x archive.7z -o ./out</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 extract archive.7z -o ./out">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 x archive.7z -o ./out">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Verify checksums in memory (zero disk writes)</span>
-                  <code>zipr verify archive.zip</code>
+                  <code>zipr t archive.zip</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr verify archive.zip">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="zipr t archive.zip">Copy</button>
               </div>
               <div class="cmd-row">
                 <div>
                   <span class="cmd-label">Pass archive password safely via stdin</span>
-                  <code>printf '%s' "$PW" | zipr verify --password-stdin secret.zipr</code>
+                  <code>printf '%s' "$PW" | zipr t --password-stdin secret.zipr</code>
                 </div>
-                <button type="button" class="btn-mini-copy" data-copy="printf '%s' &quot;$PW&quot; | zipr verify --password-stdin secret.zipr">Copy</button>
+                <button type="button" class="btn-mini-copy" data-copy="printf '%s' &quot;$PW&quot; | zipr t --password-stdin secret.zipr">Copy</button>
               </div>
               <p class="copy-status" id="cmdCopyStatus" role="status" aria-live="polite"></p>
             </div>

@@ -15,7 +15,16 @@ use zipr_formats::{PackFormat, PackOptions, ZiprRegistry, detect_format, pack_di
 #[command(
     name = "zipr",
     version,
-    about = "zipR — Ultra-fast parallel Rust archive manager (full 7-Zip parity + clean-room RAR4/RAR5 + .zipr)"
+    about = "zipR — Ultra-fast parallel Rust archive manager (full 7-Zip parity + clean-room RAR4/RAR5 + .zipr)",
+    after_help = "Quick aliases (7-Zip style):
+  zipr x archive.zip              Extract into current directory (alias: e)
+  zipr x archive.rar -o ./out     Extract into ./out
+  zipr a ./folder backup.zip      Pack auto-detecting format from extension (aliases: add, c)
+  zipr l archive.7z               List entries (alias: ls)
+  zipr t archive.zipr             Verify integrity checksums (aliases: test, v)
+  zipr p archive.zipr path/file   Preview an entry (alias: cat)
+  zipr b                          Run codec benchmark
+  zipr f                          List all supported formats"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Limit worker threads (useful for low-RAM or low-end devices)")]
@@ -592,6 +601,15 @@ fn main() -> Result<()> {
             no_dedup,
             ignore_errors,
         } => {
+            if !source.exists() && dest.exists() {
+                anyhow::bail!(
+                    "source '{}' does not exist, but destination '{}' does. Note: zipR uses <SOURCE> <DEST>, e.g. `zipr a {} {}`",
+                    source.display(),
+                    dest.display(),
+                    dest.display(),
+                    source.display()
+                );
+            }
             let password = resolve_password(password, password_stdin)?;
             let format = format.unwrap_or_else(|| infer_out_format(&dest));
             let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
