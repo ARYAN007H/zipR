@@ -19,7 +19,7 @@ use zipr_codecs::{crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombLimits, ConflictPolicy, ExtractOptions, ExtractSummary,
     FormatId, FormatSupport, ProgressUpdate, Result, ZiprError, is_clean_rel_vfs,
-    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy, open_target_for_policy_with_mode, read_to_end_capped,
+    normalize_vfs_path, open_or_replace_safe_file, open_target_for_policy_checked, read_to_end_capped,
     sanitize_extract_path, set_file_permissions_safe, unique_rename_path,
     verify_existing_dir_not_symlink,
 };
@@ -174,7 +174,7 @@ impl ZiprRegistry {
         max_depth: usize,
         progress: Option<&flume::Sender<ProgressUpdate>>,
     ) -> Result<ExtractSummary> {
-        let guard = RecursiveGuard::new(options.bomb_limits);
+        let guard = RecursiveGuard::with_source_size(options.bomb_limits, source.len() as u64);
         let ancestors = Vec::new();
         self.extract_recursive_guarded(
             source,
@@ -1407,6 +1407,7 @@ const MAX_RECURSIVE_TOTAL_FILES: u64 = 250_000;
 
 struct RecursiveGuard {
     limits: BombLimits,
+    outer_packed_bytes: u64,
     total_bytes: AtomicU64,
     total_files: AtomicU64,
     nested_bytes: AtomicU64,
@@ -1421,13 +1422,34 @@ impl Default for RecursiveGuard {
 
 impl RecursiveGuard {
     fn new(limits: BombLimits) -> Self {
+        Self::with_source_size(limits, 0)
+    }
+
+    fn with_source_size(limits: BombLimits, outer_packed_bytes: u64) -> Self {
         Self {
             limits,
+            outer_packed_bytes,
             total_bytes: AtomicU64::new(0),
             total_files: AtomicU64::new(0),
             nested_bytes: AtomicU64::new(0),
             nested_files: AtomicU64::new(0),
         }
+    }
+
+    fn check_entry_ratio(&self, entry_name: &str, uncompressed: u64, compressed: u64) -> Result<()> {
+        let Some(max_ratio) = self.limits.max_compression_ratio else {
+            return Ok(());
+        };
+        if uncompressed < self.limits.ratio_check_min_bytes {
+            return Ok(());
+        }
+        let ratio = (uncompressed as f64) / (compressed.max(1) as f64);
+        if ratio > max_ratio {
+            return Err(ZiprError::CorruptHeader(format!(
+                "decompression bomb detected on '{entry_name}': expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({uncompressed} bytes from {compressed} compressed bytes; pass --max-ratio 0 to disable for trusted archives)"
+            )));
+        }
+        Ok(())
     }
 
     fn reserve_files_and_bytes(&self, depth: usize, files: u64, bytes: u64) -> Result<()> {
@@ -1454,6 +1476,22 @@ impl RecursiveGuard {
                 return Err(ZiprError::CorruptHeader(
                     "recursive extraction bomb safety limit exceeded".into(),
                 ));
+            }
+            // Enforce cumulative expansion ratio against the outer archive size so 42.zip-style
+            // bombs (even with many small-to-medium nested leaves) are blocked before writing bytes.
+            if self.outer_packed_bytes > 0
+                && let Some(max_ratio) = self.limits.max_compression_ratio
+            {
+                let min_bytes = self.limits.ratio_check_min_bytes.min(4 * 1024 * 1024);
+                if nb >= min_bytes {
+                    let ratio = (nb as f64) / (self.outer_packed_bytes.max(1) as f64);
+                    if ratio > max_ratio {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "recursive decompression bomb detected: cumulative expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({nb} bytes from {} outer archive bytes; pass --max-ratio 0 to disable for trusted archives)",
+                            self.outer_packed_bytes
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -1775,6 +1813,7 @@ fn try_fast_unwrap_nested_zip(
         path_buf.push(nested_dest);
         path_buf.push(rel_path);
 
+        guard.check_entry_ratio(rel_path, rec.uncomp_size as u64, rec.comp_size as u64)?;
         let payload: &[u8] = if rec.method == 0 {
             if options.verify_checksums {
                 let actual = crc32_hash(raw_slice);
@@ -1802,18 +1841,29 @@ fn try_fast_unwrap_nested_zip(
             scratch.as_slice()
         };
 
+        guard.check_entry_ratio(rel_path, payload.len() as u64, rec.comp_size as u64)?;
         let req_mode = if options.preserve_permissions && rec.mode != 0 {
             Some(rec.mode)
         } else {
             None
         };
-        let Some((mut f, _opened_path, needs_fchmod)) =
-            open_target_for_policy_with_mode(path_buf, options.conflict, req_mode)?
+        let Some(mut opened) =
+            open_target_for_policy_checked(path_buf, options.conflict, req_mode)?
         else {
             skipped += 1;
             continue;
         };
-        f.write_all(payload)?;
+        if let Err(err) = opened.file.write_all(payload) {
+            let created_new = opened.created_new;
+            let opened_path = opened.path;
+            drop(opened.file);
+            if created_new {
+                let _ = fs::remove_file(&opened_path);
+            }
+            return Err(ZiprError::Io(err));
+        }
+        let f = opened.file;
+        let needs_fchmod = opened.needs_fchmod;
         if needs_fchmod
             && let Some(mode) = req_mode
         {
@@ -1838,20 +1888,28 @@ fn write_fast_file_with_policy(
     data: &[u8],
     conflict: ConflictPolicy,
 ) -> Result<bool> {
-    match open_target_for_policy(path, conflict) {
-        Ok(Some(mut f)) => {
-            f.write_all(data)?;
-            Ok(true)
+    let write_opened = |mut opened: zipr_core::OpenedTarget| -> Result<bool> {
+        if let Err(err) = opened.file.write_all(data) {
+            let created_new = opened.created_new;
+            let opened_path = opened.path;
+            drop(opened.file);
+            if created_new {
+                let _ = fs::remove_file(&opened_path);
+            }
+            return Err(ZiprError::Io(err));
         }
+        Ok(true)
+    };
+    match open_target_for_policy_checked(path, conflict, None) {
+        Ok(Some(opened)) => write_opened(opened),
         Ok(None) => Ok(false),
         Err(ZiprError::Io(e)) if e.kind() == ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
                 verify_existing_dir_not_symlink(parent)?;
             }
-            if let Some(mut f) = open_target_for_policy(path, conflict)? {
-                f.write_all(data)?;
-                Ok(true)
+            if let Some(opened) = open_target_for_policy_checked(path, conflict, None)? {
+                write_opened(opened)
             } else {
                 Ok(false)
             }
@@ -4010,5 +4068,129 @@ mod chaos_and_security_tests {
             let c_sym = reg.open_path(&p1, None).unwrap();
             assert_eq!(c_sym.entries()[0].size, part1.len() as u64);
         }
+    }
+
+    #[test]
+    fn recursive_42zip_bomb_blocked_with_zero_bytes_written() {
+        let make_zip = |entries: &[(&str, &[u8], zip::CompressionMethod)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            {
+                let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                for (name, data, method) in entries {
+                    let opts = zip::write::SimpleFileOptions::default().compression_method(*method);
+                    zw.start_file(*name, opts).unwrap();
+                    zw.write_all(data).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            buf
+        };
+
+        // 3-layer 42.zip-style bomb: each leaf is only 2 MiB (well below 32 MiB per-entry threshold),
+        // yet total expansion across layers is 16 * 16 * 2 MiB = 512 MiB from a few KiB outer ZIP.
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        let leaf = make_zip(&[("z.bin", &zeros, zip::CompressionMethod::Deflated)]);
+        let mut l2_entries: Vec<(String, &[u8], zip::CompressionMethod)> = Vec::new();
+        for i in 0..16 {
+            l2_entries.push((format!("l{i}.zip"), &leaf, zip::CompressionMethod::Stored));
+        }
+        let l2_refs: Vec<(&str, &[u8], zip::CompressionMethod)> = l2_entries
+            .iter()
+            .map(|(n, d, m)| (n.as_str(), *d, *m))
+            .collect();
+        let l2 = make_zip(&l2_refs);
+        let l2_comp = make_zip(&[("mid.zip", &l2, zip::CompressionMethod::Deflated)]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bomb_path = tmp.path().join("mini42.zip");
+        fs::write(&bomb_path, &l2_comp).unwrap();
+
+        let reg = ZiprRegistry;
+        let out = tmp.path().join("out");
+        let opts = ExtractOptions::new(&out); // default BombLimits (max_ratio = 250x)
+        let err = reg.extract_recursive(ArchiveSource::open_file(&bomb_path).unwrap(), &opts, 8, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("decompression bomb"), "unexpected error: {msg}");
+        assert!(msg.contains("--max-ratio 0"), "missing user hint in error: {msg}");
+
+        // Verify zero payload files written to disk.
+        let mut files = 0usize;
+        if out.exists() {
+            for e in walkdir::WalkDir::new(&out) {
+                let e = e.unwrap();
+                if e.file_type().is_file() {
+                    files += 1;
+                }
+            }
+        }
+        assert_eq!(files, 0, "expected 0 extracted files for blocked 42.zip bomb");
+    }
+
+    #[test]
+    fn overwrite_mode_cleans_up_newly_created_bomb_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let limits = BombLimits {
+            max_compression_ratio: Some(100.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..BombLimits::default()
+        };
+
+        // Gzip bomb under ConflictPolicy::Overwrite MUST delete the newly created partial file,
+        // while leaving a pre-existing unrelated target file intact.
+        let gz_path = tmp.path().join("bomb.gz");
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        fs::write(&gz_path, compress_gzip(&zeros, 6).unwrap()).unwrap();
+        let gz_c = reg.open_path(&gz_path, None).unwrap();
+
+        let out_new = tmp.path().join("out_new");
+        let mut opts_new = ExtractOptions::new(&out_new);
+        opts_new.conflict = ConflictPolicy::Overwrite;
+        opts_new.bomb_limits = limits;
+        let err = gz_c.extract_to(&opts_new, None).unwrap_err();
+        assert!(err.to_string().contains("--max-ratio 0"), "{err}");
+        assert!(
+            !out_new.join("bomb").exists(),
+            "Overwrite mode must remove newly created partial bomb file"
+        );
+
+        let out_existing = tmp.path().join("out_existing");
+        fs::create_dir_all(&out_existing).unwrap();
+        let existing_file = out_existing.join("bomb");
+        fs::write(&existing_file, b"keep-me").unwrap();
+        let mut opts_existing = ExtractOptions::new(&out_existing);
+        opts_existing.conflict = ConflictPolicy::Overwrite;
+        opts_existing.bomb_limits = limits;
+        assert!(gz_c.extract_to(&opts_existing, None).is_err());
+        assert!(
+            existing_file.exists(),
+            "Overwrite mode must not delete pre-existing target file on abort"
+        );
+
+        // Flat ZIP >2 MiB bomb under Overwrite MUST also leave 0 newly created files.
+        let zip_path = tmp.path().join("flat_bomb.zip");
+        zip_writer::write_zip_parallel(
+            &zip_path,
+            &[ZiprInputFile {
+                vfs_path: "zeros.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: vec![0u8; 3 * 1024 * 1024],
+            }],
+            6,
+        )
+        .unwrap();
+        let zip_c = reg.open_path(&zip_path, None).unwrap();
+        let zip_out = tmp.path().join("zip_out_ow");
+        let mut zopts = ExtractOptions::new(&zip_out);
+        zopts.conflict = ConflictPolicy::Overwrite;
+        zopts.bomb_limits = limits;
+        let zerr = zip_c.extract_to(&zopts, None).unwrap_err();
+        assert!(zerr.to_string().contains("--max-ratio 0"), "{zerr}");
+        assert!(
+            !zip_out.join("zeros.bin").exists(),
+            "Overwrite mode must remove newly created ZIP bomb file"
+        );
     }
 }

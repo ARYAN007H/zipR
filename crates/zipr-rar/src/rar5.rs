@@ -12,9 +12,9 @@ use zipr_codecs::{
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
+    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_target_for_policy_with_path, prepare_extract_targets,
+    has_duplicate_target_paths, open_target_for_policy_checked, prepare_extract_targets,
     set_file_mtime_safe,
 };
 
@@ -748,19 +748,22 @@ impl ArchiveContainer for Rar5Container {
             bomb_guard.record_file()?;
             bomb_guard.record_bytes(data.len() as u64)?;
             bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
-            let Some((mut f, opened_path)) =
-                open_target_for_policy_with_path(target_ref, options.conflict)?
+            let Some(mut opened) =
+                open_target_for_policy_checked(target_ref, options.conflict, None)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            if let Err(err) = f.write_all(data) {
-                drop(f);
-                if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+            if let Err(err) = opened.file.write_all(data) {
+                let created_new = opened.created_new;
+                let opened_path = opened.path;
+                drop(opened.file);
+                if created_new {
                     let _ = std::fs::remove_file(&opened_path);
                 }
                 return Err(ZiprError::Io(err));
             }
+            let f = opened.file;
             #[cfg(unix)]
             if options.preserve_permissions
                 && let Some(mode) = entry.permissions

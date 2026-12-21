@@ -263,6 +263,74 @@ pub fn compress_zstd_into(
     Ok(())
 }
 
+/// Fast bounded LZ4 frame decompression directly into a caller-owned reusable buffer.
+/// Avoids `std::io::Take::read_to_end`'s small incremental read slices by reading full
+/// output windows directly from `lz4_flex::frame::FrameDecoder` while strictly enforcing
+/// `MAX_DECOMPRESS_LIMIT` and `expected_size`.
+#[inline]
+pub fn decompress_lz4_into(
+    input: &[u8],
+    expected_size: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if expected_size == Some(0) {
+        out.clear();
+        return Ok(());
+    }
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let prealloc = bounded_prealloc(input.len(), expected_size);
+    let initial_cap = match expected_size {
+        Some(exp) if exp <= 2 * 1024 * 1024 => exp.min(prealloc.max(out.capacity().min(2 * 1024 * 1024))),
+        _ => prealloc,
+    };
+    let mut dec = lz4_flex::frame::FrameDecoder::new(input);
+    let mut pos = 0usize;
+    let mut target = initial_cap.clamp(64 * 1024, limit.saturating_add(1).max(64 * 1024));
+    if out.len() < target {
+        out.resize(target, 0);
+    }
+    loop {
+        if pos == out.len() {
+            if pos > limit {
+                out.clear();
+                return Err(ZiprError::Codec {
+                    codec: "LZ4".into(),
+                    message: format!("decompressed output exceeds safety limit ({limit} bytes)"),
+                });
+            }
+            let next = target.saturating_mul(2).min(limit.saturating_add(1));
+            target = if next <= pos { pos.saturating_add(1) } else { next };
+            out.resize(target, 0);
+        }
+        match dec.read(&mut out[pos..]) {
+            Ok(0) => {
+                out.truncate(pos);
+                return Ok(());
+            }
+            Ok(n) => {
+                pos += n;
+                if pos > limit {
+                    out.clear();
+                    return Err(ZiprError::Codec {
+                        codec: "LZ4".into(),
+                        message: format!("decompressed output exceeds safety limit ({limit} bytes)"),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                out.clear();
+                return Err(ZiprError::Codec {
+                    codec: "LZ4".into(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
 /// Reusable Zstd decompression backed by caller-owned `ZstdBulkDecompressor`.
 /// Decompresses directly into `out` (zero scratch-to-out memcpy) and safely retries with a
 /// bounded cap up to 2 MiB when a legitimate frame compresses beyond 256:1.
@@ -479,8 +547,7 @@ pub fn decompress_bytes(
         }
         CodecId::Lz4 => {
             let mut out = Vec::with_capacity(cap);
-            let dec = lz4_flex::frame::FrameDecoder::new(input);
-            read_to_end_bounded(dec, &mut out, "LZ4", limit)?;
+            decompress_lz4_into(input, expected_size, &mut out)?;
             Ok(out)
         }
         CodecId::Brotli => {
@@ -664,6 +731,39 @@ pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn lz4_into_reuses_buffer_and_enforces_limit() {
+        let mut payload = Vec::with_capacity(8 * 1024 * 1024);
+        let mut i = 0u64;
+        while payload.len() < 8 * 1024 * 1024 {
+            let line = format!(
+                "{{"k":"val_{}","num":{},"msg":"hello world zipR benchmark {}"}}\n",
+                i % 997,
+                i,
+                i % 53
+            );
+            payload.extend_from_slice(line.as_bytes());
+            i += 1;
+        }
+        payload.truncate(8 * 1024 * 1024);
+        let t0 = std::time::Instant::now();
+        let packed = compress_bytes(CodecId::Lz4, &payload, 1).unwrap();
+        let tp = t0.elapsed().as_secs_f64();
+        let mut out = Vec::with_capacity(1024 * 1024);
+        let t1 = std::time::Instant::now();
+        decompress_lz4_into(&packed, Some(payload.len()), &mut out).unwrap();
+        let td = t1.elapsed().as_secs_f64();
+        assert_eq!(out, payload);
+        eprintln!(
+            "LZ4 8 MiB JSON: packed={} B, comp={:.1} MiB/s, dec={:.1} MiB/s",
+            packed.len(),
+            8.0 / tp.max(1e-6),
+            8.0 / td.max(1e-6)
+        );
+        // Oversized stream rejected cleanly without panic.
+        assert!(decompress_lz4_into(&packed, Some(1024), &mut out).is_err());
+    }
 
     #[test]
     fn high_ratio_streams_decode_via_reusable_contexts() {
