@@ -2193,6 +2193,253 @@ impl ArchiveContainer for TarContainer {
     }
 }
 
+
+/// Lazily streams consecutive split volume files (`.001`, `.002`, `.003`, ...)
+/// keeping at most one file descriptor open at a time (constant O(1) RAM & FDs).
+struct SplitVolumeReader {
+    volumes: Vec<PathBuf>,
+    next_idx: usize,
+    current: Option<BufReader<fs::File>>,
+}
+
+impl SplitVolumeReader {
+    fn new(volumes: Vec<PathBuf>) -> Self {
+        Self {
+            volumes,
+            next_idx: 0,
+            current: None,
+        }
+    }
+}
+
+impl Read for SplitVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(reader) = self.current.as_mut() {
+                match reader.read(buf) {
+                    Ok(0) => {
+                        self.current = None;
+                        continue;
+                    }
+                    other => return other,
+                }
+            }
+            if self.next_idx >= self.volumes.len() {
+                return Ok(0);
+            }
+            let path = &self.volumes[self.next_idx];
+            self.next_idx += 1;
+            let file = fs::File::open(path)?;
+            self.current = Some(BufReader::with_capacity(128 * 1024, file));
+        }
+    }
+}
+
+/// Parses a first split volume filename such as `archive.tar.001` or `dump.bin.0001`.
+/// Returns `(base_name, suffix_width)` when the suffix is 3+ digits representing volume `1`.
+fn parse_first_split_name(file_name: &str) -> Option<(String, usize)> {
+    let (base, ext) = file_name.rsplit_once('.')?;
+    if base.is_empty() || ext.len() < 3 || !ext.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = ext.as_bytes();
+    if bytes[..bytes.len() - 1].iter().all(|&b| b == b'0') && bytes[bytes.len() - 1] == b'1' {
+        Some((base.to_string(), ext.len()))
+    } else {
+        None
+    }
+}
+
+/// Discovers consecutive non-symlink split volume parts in the same parent directory.
+fn discover_split_volumes(first_path: &Path) -> Result<(String, Vec<PathBuf>, u64)> {
+    const MAX_SPLIT_VOLUMES: usize = 9_999;
+
+    let file_name = first_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| ZiprError::CorruptHeader("invalid split volume filename".into()))?;
+    let (base, width) = parse_first_split_name(file_name).ok_or_else(|| {
+        ZiprError::CorruptHeader(format!("not a first split volume (.001): {file_name}"))
+    })?;
+    let parent = first_path.parent().unwrap_or_else(|| Path::new("."));
+    let first_meta = fs::symlink_metadata(first_path)?;
+    if first_meta.file_type().is_symlink() || !first_meta.is_file() {
+        return Err(ZiprError::PathTraversal(first_path.to_path_buf()));
+    }
+
+    let mut volumes = vec![first_path.to_path_buf()];
+    let mut total_size = first_meta.len();
+
+    for idx in 2..=MAX_SPLIT_VOLUMES {
+        let part_name = format!("{base}.{idx:0width$}");
+        let part_path = parent.join(&part_name);
+        let meta = match fs::symlink_metadata(&part_path) {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            // Stop safely rather than following a symlinked volume outside the directory.
+            break;
+        }
+        total_size = total_size
+            .checked_add(meta.len())
+            .ok_or_else(|| ZiprError::CorruptHeader("split volume total size overflow".into()))?;
+        volumes.push(part_path);
+    }
+
+    Ok((base, volumes, total_size))
+}
+
+/// Multi-volume streaming container for `.001`, `.002`, `.003`, ... split files.
+/// Reassembles volumes sequentially with constant O(1) memory and at most 1 open fd.
+pub struct SplitVolumeContainer {
+    source_name: String,
+    inner_name: String,
+    volumes: Vec<PathBuf>,
+    total_size: u64,
+    entries: Vec<VfsEntry>,
+}
+
+impl SplitVolumeContainer {
+    /// Returns `true` when `path` matches the naming pattern of a first split volume (`.001`).
+    pub fn is_first_volume_path(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_first_split_name)
+            .is_some()
+    }
+
+    pub fn open_path(first_path: &Path) -> Result<Self> {
+        let (inner_name, volumes, total_size) = discover_split_volumes(first_path)?;
+        let source_name = first_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive.001")
+            .to_string();
+        let mut entry = VfsEntry::from_raw_path(0, &inner_name, false);
+        entry.size = total_size;
+        entry.packed_size = total_size;
+        entry.codec = CodecId::Store;
+        Ok(Self {
+            source_name,
+            inner_name,
+            volumes,
+            total_size,
+            entries: vec![entry],
+        })
+    }
+
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+}
+
+impl ArchiveContainer for SplitVolumeContainer {
+    fn format(&self) -> FormatId {
+        FormatId::Split
+    }
+
+    fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
+        let reader = SplitVolumeReader::new(self.volumes.clone());
+        let (written, _crc) = stream_to_sink_crc32(reader)?;
+        if written != self.total_size {
+            return Err(ZiprError::CorruptHeader(format!(
+                "split volume byte count mismatch: expected {}, read {}",
+                self.total_size, written
+            )));
+        }
+        Ok((1, written))
+    }
+
+    fn source_name(&self) -> &str {
+        &self.source_name
+    }
+
+    fn entries(&self) -> &[VfsEntry] {
+        &self.entries
+    }
+
+    fn read_entry_bytes(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        if entry_id != 0 {
+            return Err(ZiprError::EntryNotFound(entry_id.to_string()));
+        }
+        let reader = SplitVolumeReader::new(self.volumes.clone());
+        let cap = max_bytes.or(Some(zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT));
+        Ok(read_to_end_capped(reader, cap)?)
+    }
+
+    fn extract_to(
+        &self,
+        options: &ExtractOptions,
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+    ) -> Result<ExtractSummary> {
+        let start = Instant::now();
+        let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
+        let total_files = file_targets.len() as u64;
+        let mut files_extracted = 0u64;
+        let mut bytes_written = 0u64;
+        let mut skipped = 0u64;
+        let bomb_guard = BombGuard::new(options.bomb_limits);
+
+        for (entry, target_ref) in &file_targets {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
+                skipped += 1;
+                continue;
+            }
+            bomb_guard.record_file()?;
+            let reader = SplitVolumeReader::new(self.volumes.clone());
+            match stream_to_target_with_guard(
+                reader,
+                target_ref,
+                &entry.path,
+                entry.permissions,
+                entry.modified_unix,
+                self.total_size,
+                None,
+                None,
+                None,
+                options,
+                &bomb_guard,
+            )? {
+                Some(written) => {
+                    bytes_written = bytes_written.saturating_add(written);
+                    files_extracted += 1;
+                }
+                None => {
+                    skipped += 1;
+                }
+            }
+        }
+
+        if let Some(tx) = progress {
+            let _ = tx.try_send(ProgressUpdate {
+                completed_files: files_extracted + skipped,
+                total_files,
+                processed_bytes: bytes_written,
+                total_bytes: self.total_size,
+                current_entry: self.inner_name.clone(),
+            });
+        }
+
+        restore_dir_mtimes(self.entries(), options);
+        Ok(ExtractSummary {
+            files_extracted,
+            dirs_created,
+            bytes_written,
+            skipped,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
 /// Single-stream decompression container (XZ, LZMA, GZIP, BZip2, Zstd, Brotli, LZ4, .Z, Base64, Split).
 pub struct SingleStreamContainer {
     format: FormatId,

@@ -9,6 +9,7 @@ members = [
     "crates/zipr-cli",
     "crates/zipr-app",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

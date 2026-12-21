@@ -233,9 +233,13 @@ impl ArchiveContainer for Rar4Container {
             return Ok(out);
         }
 
+        let level = meta.method.checked_sub(0x30).unwrap_or(meta.method);
         Err(ZiprError::Codec {
-            codec: format!("RAR4-m0x{:02x}", meta.method),
-            message: "RAR4 compressed entry indexed cleanly; Store (m0) and RAR5 streams are directly extractable".into(),
+            codec: format!("RAR4-m{level}"),
+            message: format!(
+                "RAR4/RAR3 compressed method m{level} (0x{:02x}) is not supported yet; zipR supports RAR4 Store (m0) and RAR5 decompression",
+                meta.method
+            ),
         })
     }
 }

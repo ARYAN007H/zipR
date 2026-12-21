@@ -203,4 +203,36 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
+
+    #[test]
+    fn rar4_compressed_method_returns_honest_error() {
+        let name = b"comp.txt";
+        let payload = b"FAKE-COMPRESSED-BYTES";
+        let mut hdr = Vec::new();
+        hdr.push(0x74); // HEAD_FILE
+        hdr.extend_from_slice(&0x8000u16.to_le_bytes()); // LHD_ADD_SIZE
+        let total_hdr_len = (32 + name.len()) as u16;
+        hdr.extend_from_slice(&total_hdr_len.to_le_bytes());
+        hdr.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&(100u32).to_le_bytes());
+        hdr.push(3); // host os
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.push(29);
+        hdr.push(0x33); // m3 (Normal compression)
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0x20u32.to_le_bytes());
+        hdr.extend_from_slice(name);
+        let crc16 = (crc32_hash(&hdr) & 0xFFFF) as u16;
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        archive.extend_from_slice(&crc16.to_le_bytes());
+        archive.extend_from_slice(&hdr);
+        archive.extend_from_slice(payload);
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("m3.rar", archive)).unwrap();
+        let err = c.read_entry_bytes(0, None, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("m3") && msg.contains("not supported"), "unexpected error: {msg}");
+    }
 }

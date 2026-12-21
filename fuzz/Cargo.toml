@@ -1,0 +1,50 @@
+[package]
+name = "zipr-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zipr-core = { path = "../crates/zipr-core" }
+zipr-format = { path = "../crates/zipr-format" }
+zipr-rar = { path = "../crates/zipr-rar" }
+zipr-formats = { path = "../crates/zipr-formats" }
+
+[[bin]]
+name = "fuzz_detect"
+path = "fuzz_targets/fuzz_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_zipr"
+path = "fuzz_targets/fuzz_zipr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rar5"
+path = "fuzz_targets/fuzz_rar5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_installers"
+path = "fuzz_targets/fuzz_installers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_disk_fs"
+path = "fuzz_targets/fuzz_disk_fs.rs"
+test = false
+doc = false
+bench = false
