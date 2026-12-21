@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use zipr_codecs::CodecBenchRow;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, FormatId, PreviewKind, VfsEntry, VfsMountStack,
-    classify_preview,
+    ArchiveContainer, ArchiveSource, ConflictPolicy, FormatId, PreviewKind, VfsEntry,
+    VfsMountStack, classify_preview,
 };
 use zipr_formats::ZiprRegistry;
 
@@ -68,6 +69,10 @@ pub struct WorkbenchModel {
     pub password: Option<String>,
     pub status_banner: String,
     pub command_palette_open: bool,
+    pub search_focused: bool,
+    pub is_busy: bool,
+    pub conflict_policy: ConflictPolicy,
+    pub source_path: Option<PathBuf>,
     pub benchmark_rows: Vec<CodecBenchRow>,
 }
 
@@ -93,6 +98,10 @@ impl WorkbenchModel {
             password: None,
             status_banner: "Ready — drop or open any archive, disk image, or installer".into(),
             command_palette_open: false,
+            search_focused: false,
+            is_busy: false,
+            conflict_policy: ConflictPolicy::Skip,
+            source_path: None,
             benchmark_rows: Vec::new(),
         }
     }
@@ -243,6 +252,65 @@ impl WorkbenchModel {
         }
     }
 
+
+    pub fn cycle_conflict_policy(&mut self) {
+        self.conflict_policy = match self.conflict_policy {
+            ConflictPolicy::Skip => ConflictPolicy::Overwrite,
+            ConflictPolicy::Overwrite => ConflictPolicy::Rename,
+            ConflictPolicy::Rename => ConflictPolicy::Skip,
+        };
+        self.status_banner = format!("Conflict policy: {}", self.conflict_policy_label());
+    }
+
+    pub fn conflict_policy_label(&self) -> &'static str {
+        match self.conflict_policy {
+            ConflictPolicy::Skip => "Skip",
+            ConflictPolicy::Overwrite => "Overwrite",
+            ConflictPolicy::Rename => "Rename",
+        }
+    }
+
+    /// Computes a safe default extraction folder adjacent to the mounted archive
+    /// (`<parent>/<stem>`) instead of a hardcoded temp directory.
+    pub fn default_extract_dir(&self) -> PathBuf {
+        if let Some(ref src) = self.source_path {
+            let parent = src
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive");
+            let lower = name.to_ascii_lowercase();
+            let stem = [
+                ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar.lz4", ".tar.lzma", ".tar.br",
+            ]
+            .iter()
+            .find(|ext| lower.ends_with(*ext))
+            .map(|ext| &name[..name.len() - ext.len()])
+            .or_else(|| src.file_stem().and_then(|st| st.to_str()))
+            .filter(|st| !st.is_empty())
+            .unwrap_or("extracted");
+            return parent.join(stem);
+        }
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("zipr_extracted")
+    }
+
+    pub fn mount_loaded_child(&mut self, child: Arc<dyn ArchiveContainer>) {
+        if let Some(stack) = &mut self.mount_stack {
+            stack.push(child);
+        }
+        self.current_dir.clear();
+        self.search_query.clear();
+        self.rebuild_virtual_dirs();
+        self.refresh_rows();
+        self.select_first_visible();
+    }
+
     pub fn visible_entries(&self) -> Vec<VfsEntry> {
         self.filtered_entries.clone()
     }
@@ -303,5 +371,28 @@ mod tests {
         assert_eq!(model.visible_entries().len(), 1);
         model.select_first_visible();
         assert!(matches!(model.preview, Some(PreviewKind::Code { .. })));
+    }
+
+    #[test]
+    fn conflict_policy_cycles_and_default_extract_dir_avoids_temp_hardcode() {
+        let mut model = WorkbenchModel::new();
+        assert_eq!(model.conflict_policy, ConflictPolicy::Skip);
+        model.cycle_conflict_policy();
+        assert_eq!(model.conflict_policy, ConflictPolicy::Overwrite);
+        model.cycle_conflict_policy();
+        assert_eq!(model.conflict_policy, ConflictPolicy::Rename);
+        model.cycle_conflict_policy();
+        assert_eq!(model.conflict_policy, ConflictPolicy::Skip);
+
+        model.source_path = Some(PathBuf::from("/tmp/samples/release.tar.gz"));
+        assert_eq!(
+            model.default_extract_dir(),
+            PathBuf::from("/tmp/samples/release")
+        );
+        model.source_path = Some(PathBuf::from("/tmp/samples/photos.zip"));
+        assert_eq!(
+            model.default_extract_dir(),
+            PathBuf::from("/tmp/samples/photos")
+        );
     }
 }

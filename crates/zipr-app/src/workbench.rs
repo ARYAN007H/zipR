@@ -6,7 +6,11 @@ use gpui::{
 };
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use zipr_codecs::run_live_benchmark;
-use zipr_core::{ArchiveSource, ExtractOptions, FormatId, FormatSupport, human_size};
+use zipr_core::{
+    ArchiveSource, ExtractOptions, FormatId, FormatSupport, PreviewKind, VfsEntry,
+    classify_preview, human_size,
+};
+use zipr_formats::ZiprRegistry;
 
 use crate::preview_pane::{SyntaxHighlightEngine, render_preview_panel};
 use crate::state::{SortColumn, WorkbenchModel};
@@ -24,7 +28,10 @@ impl ZiprWorkbench {
         if let Some(p) = initial_path {
             match ArchiveSource::open_file(&p) {
                 Ok(src) => match model.open_source(src) {
-                    Ok(()) => model.status_banner = format!("Mounted {}", p.display()),
+                    Ok(()) => {
+                        model.source_path = Some(p.clone());
+                        model.status_banner = format!("Mounted {}", p.display());
+                    }
                     Err(e) => {
                         model.status_banner = format!("Failed to mount {}: {e}", p.display())
                     }
@@ -46,57 +53,289 @@ impl ZiprWorkbench {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if key == "k" && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control) {
+        let mods = &event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        if key == "k" && cmd {
             self.model.command_palette_open = !self.model.command_palette_open;
+            if self.model.command_palette_open {
+                self.model.search_focused = false;
+            }
             cx.notify();
-        } else if key == "backspace"
-            && !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-        {
-            if !self.model.current_dir.is_empty() {
-                let parent = self
-                    .model
-                    .current_dir
-                    .rsplit_once('/')
-                    .map(|(p, _)| p.to_string())
-                    .unwrap_or_default();
-                self.model.current_dir = parent;
+            return;
+        }
+        if key == "f" && cmd {
+            self.model.search_focused = true;
+            self.model.command_palette_open = false;
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            if self.model.command_palette_open {
+                self.model.command_palette_open = false;
+                cx.notify();
+            } else if self.model.search_focused || !self.model.search_query.is_empty() {
+                self.model.search_focused = false;
+                self.model.search_query.clear();
                 self.model.refresh_rows();
-                self.model.select_first_visible();
                 cx.notify();
             }
+            return;
         }
+        if self.model.search_focused && !cmd && !mods.alt {
+            if key == "backspace" {
+                self.model.search_query.pop();
+                self.model.refresh_rows();
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                self.model.search_focused = false;
+                self.model.select_first_visible();
+                cx.notify();
+                return;
+            }
+            if let Some(ch) = event.keystroke.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.chars().any(char::is_control)
+            {
+                self.model.search_query.push_str(ch);
+                self.model.refresh_rows();
+                cx.notify();
+                return;
+            }
+        }
+        if key == "backspace"
+            && !cmd
+            && !mods.alt
+            && !self.model.command_palette_open
+            && !self.model.current_dir.is_empty()
+        {
+            let parent = self
+                .model
+                .current_dir
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            self.model.current_dir = parent;
+            self.model.refresh_rows();
+            self.model.select_first_visible();
+            cx.notify();
+        }
+    }
+
+    fn select_entry_async(&mut self, entry_id: u64, cx: &mut Context<Self>) {
+        self.model.selected_entry_id = Some(entry_id);
+        let Some(container) = self.model.active_container() else {
+            self.model.preview = None;
+            cx.notify();
+            return;
+        };
+        let entry = container
+            .entries()
+            .iter()
+            .chain(self.model.virtual_dirs.iter())
+            .find(|e| e.id == entry_id)
+            .cloned();
+        let Some(entry) = entry else {
+            self.model.preview = None;
+            cx.notify();
+            return;
+        };
+        if entry.is_dir {
+            self.model.preview = Some(PreviewKind::Directory { path: entry.path });
+            cx.notify();
+            return;
+        }
+        let password = self.model.password.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    const MAX_PREVIEW: usize = 256 * 1024;
+                    match container.read_entry_bytes(entry.id, password.as_deref(), Some(MAX_PREVIEW))
+                    {
+                        Ok(bytes) => Ok(classify_preview(&entry.name, entry.size, &bytes, MAX_PREVIEW)),
+                        Err(
+                            zipr_core::ZiprError::PasswordRequired
+                            | zipr_core::ZiprError::InvalidPassword,
+                        ) => Ok(PreviewKind::Encrypted),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.model.selected_entry_id == Some(entry_id) {
+                    match result {
+                        Ok(preview) => wb.model.preview = Some(preview),
+                        Err(msg) => {
+                            wb.model.status_banner = format!("Preview error: {msg}");
+                            wb.model.preview = None;
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dive_into_entry_async(&mut self, entry: VfsEntry, cx: &mut Context<Self>) {
+        if entry.is_dir {
+            self.model.current_dir = entry.path.trim_end_matches('/').to_string();
+            self.model.refresh_rows();
+            self.model.select_first_visible();
+            cx.notify();
+            return;
+        }
+        let Some(container) = self.model.active_container() else {
+            return;
+        };
+        let password = self.model.password.clone();
+        self.model.status_banner = format!("Opening nested archive {}…", entry.name);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = container.read_entry_bytes(entry.id, password.as_deref(), None)?;
+                    let reg = ZiprRegistry::default();
+                    reg.open_source(
+                        ArchiveSource::from_bytes(entry.name.clone(), bytes),
+                        password.as_deref(),
+                    )
+                    .map(|c| (entry.name, c))
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                match res {
+                    Ok((name, child)) => {
+                        wb.model.mount_loaded_child(child);
+                        wb.model.status_banner = format!("Mounted nested {name}");
+                    }
+                    Err(e) => {
+                        wb.model.status_banner = format!("Cannot open nested entry: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn run_quick_extract(&mut self, cx: &mut Context<Self>) {
-        if let Some(container) = self.model.active_container() {
-            let dest = std::env::temp_dir().join("zipr_extract_out");
-            let opts = ExtractOptions::new(&dest);
-            match container.extract_to(&opts, None) {
-                Ok(s) => {
-                    self.model.status_banner = format!(
-                        "Extracted {} files ({}) in {} ms to {}",
-                        s.files_extracted,
-                        human_size(s.bytes_written),
-                        s.elapsed_ms,
-                        dest.display()
-                    );
-                }
-                Err(e) => {
-                    self.model.status_banner = format!("Extract failed: {e}");
-                }
-            }
-            cx.notify();
+        if self.model.is_busy {
+            return;
         }
+        let Some(container) = self.model.active_container() else {
+            return;
+        };
+        let dest = self.model.default_extract_dir();
+        let mut opts = ExtractOptions::new(&dest);
+        opts.conflict = self.model.conflict_policy;
+        opts.password = self.model.password.clone();
+        self.model.is_busy = true;
+        self.model.status_banner = format!("Extracting to {}…", dest.display());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { container.extract_to(&opts, None).map(|s| (s, dest)) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_busy = false;
+                match result {
+                    Ok((s, out_dir)) => {
+                        wb.model.status_banner = format!(
+                            "Extracted {} files ({}, {} skipped) in {} ms to {}",
+                            s.files_extracted,
+                            human_size(s.bytes_written),
+                            s.skipped,
+                            s.elapsed_ms,
+                            out_dir.display()
+                        );
+                    }
+                    Err(e) => {
+                        wb.model.status_banner = format!("Extract failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_verify_panel(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_busy {
+            return;
+        }
+        let Some(container) = self.model.active_container() else {
+            return;
+        };
+        let password = self.model.password.clone();
+        self.model.is_busy = true;
+        self.model.status_banner = "Verifying archive integrity (zero-disk)…".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let t0 = std::time::Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    container
+                        .verify_all(password.as_deref())
+                        .map(|(f, b)| (f, b, t0.elapsed().as_millis()))
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_busy = false;
+                match result {
+                    Ok((files, bytes, ms)) => {
+                        wb.model.status_banner = format!(
+                            "Verified {files} files ({}) — 0 checksum errors in {ms} ms",
+                            human_size(bytes)
+                        );
+                    }
+                    Err(e) => {
+                        wb.model.status_banner = format!("Verification failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn run_benchmark_panel(&mut self, cx: &mut Context<Self>) {
-        if let Ok(rows) = run_live_benchmark(4 * 1024 * 1024) {
-            self.model.benchmark_rows = rows;
-            self.model.status_banner = "Live 4 MiB SIMD codec benchmark completed".into();
-            cx.notify();
+        if self.model.is_busy {
+            return;
         }
+        self.model.is_busy = true;
+        self.model.status_banner = "Running 4 MiB SIMD codec benchmark…".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_live_benchmark(4 * 1024 * 1024) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_busy = false;
+                match result {
+                    Ok(rows) => {
+                        wb.model.benchmark_rows = rows;
+                        wb.model.status_banner = "Live 4 MiB SIMD codec benchmark completed".into();
+                    }
+                    Err(e) => {
+                        wb.model.status_banner = format!("Benchmark failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -113,6 +352,16 @@ impl Render for ZiprWorkbench {
         let selected_id = self.model.selected_entry_id;
         let selected_entry = visible.iter().find(|e| Some(e.id) == selected_id).cloned();
         let breadcrumbs = self.model.breadcrumbs();
+        let search_display = if self.model.search_query.is_empty() {
+            if self.model.search_focused {
+                "Type to filter…".to_string()
+            } else {
+                "Filter entries (Cmd/Ctrl+F)".to_string()
+            }
+        } else {
+            self.model.search_query.clone()
+        };
+        let conflict_label = self.model.conflict_policy_label();
 
         let this_entity = cx.entity().clone();
         let visible_for_list = visible.clone();
@@ -128,30 +377,75 @@ impl Render for ZiprWorkbench {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py_2()
+                    .py_1p5()
                     .bg(ZiprPalette::panel_bg())
                     .border_b_1()
                     .border_color(ZiprPalette::border_subtle())
                     .text_xs()
                     .text_color(ZiprPalette::text_muted())
-                    .child("NAME")
+                    .child(
+                        div()
+                            .id("search-box")
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(ZiprPalette::canvas_bg())
+                            .border_1()
+                            .border_color(if self.model.search_focused {
+                                ZiprPalette::accent_amber()
+                            } else {
+                                ZiprPalette::border_subtle()
+                            })
+                            .text_xs()
+                            .text_color(if self.model.search_query.is_empty() {
+                                ZiprPalette::text_muted()
+                            } else {
+                                ZiprPalette::text_primary()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.search_focused = true;
+                                cx.notify();
+                            }))
+                            .child(search_display),
+                    )
                     .child(
                         div()
                             .flex()
-                            .gap_6()
+                            .items_center()
+                            .gap_4()
                             .child(
                                 div()
-                                    .id("sort-size")
+                                    .id("hdr-name")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.sort_asc = if this.model.sort_col == SortColumn::Name {
+                                            !this.model.sort_asc
+                                        } else {
+                                            true
+                                        };
+                                        this.model.sort_col = SortColumn::Name;
+                                        this.model.refresh_rows();
+                                        cx.notify();
+                                    }))
+                                    .child("NAME"),
+                            )
+                            .child(
+                                div()
+                                    .id("hdr-size")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.sort_asc = if this.model.sort_col == SortColumn::Size {
+                                            !this.model.sort_asc
+                                        } else {
+                                            false
+                                        };
                                         this.model.sort_col = SortColumn::Size;
-                                        this.model.sort_asc = !this.model.sort_asc;
                                         this.model.refresh_rows();
                                         cx.notify();
                                     }))
                                     .child("SIZE"),
                             )
-                            .child("PACKED")
                             .child("CODEC"),
                     ),
             )
@@ -185,11 +479,10 @@ impl Render for ZiprWorkbench {
                                     .on_click(move |ev, _, app| {
                                         entity_handle.update(app, |wb, cx| {
                                             if ev.click_count() >= 2 {
-                                                let _ = wb.model.dive_into_entry(&entry_click);
+                                                wb.dive_into_entry_async(entry_click.clone(), cx);
                                             } else {
-                                                wb.model.select_entry(ent_id);
+                                                wb.select_entry_async(ent_id, cx);
                                             }
-                                            cx.notify();
                                         });
                                     })
                                     .child(
@@ -201,7 +494,7 @@ impl Render for ZiprWorkbench {
                                                 ZiprPalette::text_primary()
                                             })
                                             .child(if entry.is_dir {
-                                                format!("📁 {}", entry.name)
+                                                format!("[DIR] {}", entry.name)
                                             } else {
                                                 entry.name.clone()
                                             }),
@@ -239,8 +532,7 @@ impl Render for ZiprWorkbench {
             move |entry, app| {
                 let cloned = entry.clone();
                 dive_entity.update(app, |wb, cx| {
-                    let _ = wb.model.dive_into_entry(&cloned);
-                    cx.notify();
+                    wb.dive_into_entry_async(cloned.clone(), cx);
                 });
             },
         );
@@ -295,6 +587,39 @@ impl Render for ZiprWorkbench {
                     .gap_2()
                     .child(
                         div()
+                            .id("btn-conflict")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(ZiprPalette::border_subtle())
+                            .text_xs()
+                            .text_color(ZiprPalette::text_primary())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.cycle_conflict_policy();
+                                cx.notify();
+                            }))
+                            .child(format!("Conflicts: {conflict_label}")),
+                    )
+                    .child(
+                        div()
+                            .id("btn-verify")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(ZiprPalette::border_subtle())
+                            .text_xs()
+                            .text_color(ZiprPalette::text_primary())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.run_verify_panel(cx)))
+                            .child("Verify"),
+                    )
+                    .child(
+                        div()
                             .id("btn-extract")
                             .px_3()
                             .py_1()
@@ -304,12 +629,12 @@ impl Render for ZiprWorkbench {
                             .text_color(ZiprPalette::canvas_bg())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.run_quick_extract(cx)))
-                            .child("Extract Parallel"),
+                            .child("Extract"),
                     )
                     .child(
                         div()
                             .id("btn-bench")
-                            .px_3()
+                            .px_2()
                             .py_1()
                             .rounded(px(5.0))
                             .bg(ZiprPalette::panel_bg())
@@ -319,7 +644,25 @@ impl Render for ZiprWorkbench {
                             .text_color(ZiprPalette::text_primary())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.run_benchmark_panel(cx)))
-                            .child("Run Benchmark"),
+                            .child("Benchmark"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-palette")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(ZiprPalette::border_subtle())
+                            .text_xs()
+                            .text_color(ZiprPalette::text_muted())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.command_palette_open = !this.model.command_palette_open;
+                                cx.notify();
+                            }))
+                            .child("Commands"),
                     ),
             );
 
@@ -356,7 +699,8 @@ impl Render for ZiprWorkbench {
                 identify_only_formats
             ));
 
-        div()
+        let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -371,6 +715,98 @@ impl Render for ZiprWorkbench {
                         .child(resizable_panel().size(px(460.0)).child(preview_panel)),
                 ),
             )
-            .child(status_bar)
+            .child(status_bar);
+
+        if self.model.command_palette_open {
+            let palette_item = |id: &'static str, label: String, on_click: Box<dyn Fn(&mut ZiprWorkbench, &mut Context<ZiprWorkbench>)>| {
+                div()
+                    .id(id)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(4.0))
+                    .text_xs()
+                    .text_color(ZiprPalette::text_primary())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.command_palette_open = false;
+                        on_click(this, cx);
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+            let extract_dest = self.model.default_extract_dir().display().to_string();
+            let palette_modal = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .w(px(420.0))
+                .rounded(px(8.0))
+                .bg(ZiprPalette::elevated_bg())
+                .border_1()
+                .border_color(ZiprPalette::border_subtle())
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ZiprPalette::accent_amber())
+                                .child("Command Palette (Esc to close)"),
+                        ),
+                )
+                .child(palette_item(
+                    "cmd-extract",
+                    format!("Extract archive to {extract_dest}"),
+                    Box::new(|this, cx| this.run_quick_extract(cx)),
+                ))
+                .child(palette_item(
+                    "cmd-verify",
+                    "Verify archive integrity (zero-disk)".into(),
+                    Box::new(|this, cx| this.run_verify_panel(cx)),
+                ))
+                .child(palette_item(
+                    "cmd-conflict",
+                    format!("Cycle conflict policy (current: {conflict_label})"),
+                    Box::new(|this, _cx| this.model.cycle_conflict_policy()),
+                ))
+                .child(palette_item(
+                    "cmd-search",
+                    "Filter entries (Cmd/Ctrl+F)".into(),
+                    Box::new(|this, _cx| this.model.search_focused = true),
+                ))
+                .child(palette_item(
+                    "cmd-clear-search",
+                    "Clear entry filter".into(),
+                    Box::new(|this, _cx| {
+                        this.model.search_query.clear();
+                        this.model.search_focused = false;
+                        this.model.refresh_rows();
+                    }),
+                ))
+                .child(palette_item(
+                    "cmd-bench",
+                    "Run 4 MiB SIMD codec benchmark".into(),
+                    Box::new(|this, cx| this.run_benchmark_panel(cx)),
+                ));
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(64.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(palette_modal),
+            );
+        }
+
+        root
     }
 }
