@@ -1083,6 +1083,19 @@ pub fn is_tight_memory_budget() -> bool {
             {
                 return true;
             }
+            if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+                for line in info.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:") {
+                        if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                            && kb > 0
+                            && kb <= 2 * 1024 * 1024
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
         }
         false
     })
@@ -1146,10 +1159,13 @@ impl Default for OutputCacheFlusher {
 impl OutputCacheFlusher {
     #[inline]
     pub fn new() -> Self {
+        // Only force synchronous writeback + page-cache eviction when running inside a
+        // tight cgroup v2 budget (<= 1 GiB) or low-RAM host (<= 2 GiB). On unrestricted
+        // hosts, keep writes asynchronous so NVMe page-cache bursts stay > 1 GiB/s.
         let (threshold, window) = if is_tight_memory_budget() {
             (8 * 1024 * 1024, 8 * 1024 * 1024)
         } else {
-            (256 * 1024 * 1024, 32 * 1024 * 1024)
+            (u64::MAX, 32 * 1024 * 1024)
         };
         Self {
             written: 0,
