@@ -3718,7 +3718,7 @@ mod chaos_and_security_tests {
         assert_eq!(detect_format(&lzh, Some("archive.bin")).unwrap(), FormatId::Lzh);
 
         let fake_arj = vec![0x60, 0xEA, 0x10, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
-        assert_ne!(detect_format(&fake_arj, Some("random.bin")).unwrap_or(FormatId::Unknown), FormatId::Arj);
+        assert_ne!(detect_format(&fake_arj, Some("random.bin")).ok(), Some(FormatId::Arj));
     }
 
     #[test]
