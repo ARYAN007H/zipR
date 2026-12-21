@@ -42,6 +42,9 @@ fn read_to_end_bounded<R: Read>(reader: R, out: &mut Vec<u8>, codec: &str, limit
 }
 
 /// Zero-allocation raw Deflate decompression into a caller-owned reusable scratch buffer.
+/// Starts from `bounded_prealloc` so untrusted tiny inputs cannot trigger OOM preallocation,
+/// while keeping the reusable `zlib-rs` context active even when genuine compression ratios
+/// exceed 256:1 (e.g., repetitive logs, JSON, or nested archive shards).
 #[inline]
 pub fn decompress_raw_deflate_into(
     input: &[u8],
@@ -57,9 +60,9 @@ pub fn decompress_raw_deflate_into(
     if out.capacity() < prealloc {
         out.reserve(prealloc - out.capacity());
     }
-    if let Some(cap) = expected_size
-        && cap <= prealloc
-    {
+    if let Some(cap) = expected_size {
+        let limit = cap.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT);
+        let growth_cap = cap.min(MAX_DECOMPRESS_LIMIT);
         dec.reset(false);
         let mut in_off = 0usize;
         let mut last_status = Status::Ok;
@@ -80,17 +83,28 @@ pub fn decompress_raw_deflate_into(
             if matches!(status, Status::StreamEnd) {
                 return Ok(());
             }
-            if matches!(status, Status::Ok) && out.len() < cap && (consumed > 0 || produced > 0) {
+            if matches!(status, Status::Ok) && out.len() < limit && (consumed > 0 || produced > 0) {
+                if out.len() == out.capacity() && out.len() < growth_cap {
+                    let extra = out.capacity().max(4096).min(growth_cap - out.len());
+                    out.reserve(extra);
+                }
                 continue;
             }
-            if matches!(status, Status::BufError) && !used_pad && out.len() < cap {
-                used_pad = true;
-                out.reserve(cap.saturating_sub(out.len()).saturating_add(64));
-                continue;
+            if matches!(status, Status::BufError) && out.len() < growth_cap {
+                if out.len() == out.capacity() {
+                    let extra = out.capacity().max(4096).min(growth_cap - out.len());
+                    out.reserve(extra);
+                    continue;
+                }
+                if !used_pad {
+                    used_pad = true;
+                    out.reserve(growth_cap.saturating_sub(out.len()).clamp(64, 65536));
+                    continue;
+                }
             }
             break;
         }
-        // Only fall back when output outgrew speculative prealloc; otherwise surface truncation.
+        // Only fall back when output outgrew speculative cap; otherwise surface truncation.
         if out.len() < cap {
             let got = out.len();
             let out_cap = out.capacity();
@@ -207,7 +221,6 @@ impl ZstdBulkCompressor {
 /// allocating a new `ZSTD_DCtx` or re-zeroing destination buffers per chunk.
 pub struct ZstdBulkDecompressor {
     inner: Option<zstd::bulk::Decompressor<'static>>,
-    scratch: Vec<u8>,
 }
 
 impl Default for ZstdBulkDecompressor {
@@ -220,7 +233,6 @@ impl ZstdBulkDecompressor {
     pub fn new() -> Self {
         Self {
             inner: zstd::bulk::Decompressor::new().ok(),
-            scratch: Vec::new(),
         }
     }
 }
@@ -252,6 +264,8 @@ pub fn compress_zstd_into(
 }
 
 /// Reusable Zstd decompression backed by caller-owned `ZstdBulkDecompressor`.
+/// Decompresses directly into `out` (zero scratch-to-out memcpy) and safely retries with a
+/// bounded cap up to 2 MiB when a legitimate frame compresses beyond 256:1.
 #[inline]
 pub fn decompress_zstd_into(
     dec: &mut ZstdBulkDecompressor,
@@ -259,22 +273,32 @@ pub fn decompress_zstd_into(
     expected_size: Option<usize>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    out.clear();
     if expected_size == Some(0) {
+        out.clear();
         return Ok(());
     }
+    const MAX_FAST_ZSTD_BUF: usize = 2 * 1024 * 1024;
     let prealloc = bounded_prealloc(input.len(), expected_size);
     if let Some(cap) = expected_size
-        && cap <= prealloc
+        && cap <= MAX_FAST_ZSTD_BUF
+        && let Some(d) = dec.inner.as_mut()
     {
-        if dec.scratch.len() < cap {
-            dec.scratch.resize(cap, 0);
-        }
-        if let Some(d) = dec.inner.as_mut()
-            && let Ok(written) = d.decompress_to_buffer(input, &mut dec.scratch[..cap])
-        {
-            out.extend_from_slice(&dec.scratch[..written]);
-            return Ok(());
+        let mut try_cap = cap.min(prealloc.max(out.capacity().min(MAX_FAST_ZSTD_BUF)));
+        loop {
+            if out.len() < try_cap {
+                out.resize(try_cap, 0);
+            }
+            match d.decompress_to_buffer(input, &mut out[..try_cap]) {
+                Ok(written) => {
+                    out.truncate(written);
+                    return Ok(());
+                }
+                Err(e) if try_cap < cap && e.to_string().contains("too small") => {
+                    try_cap = (try_cap.saturating_mul(4)).min(cap);
+                    continue;
+                }
+                Err(_) => break,
+            }
         }
     }
     out.clear();
@@ -322,14 +346,26 @@ pub fn decompress_zstd_with(
     if expected_size == Some(0) {
         return Ok(Vec::new());
     }
+    const MAX_FAST_ZSTD_BUF: usize = 2 * 1024 * 1024;
     let prealloc = bounded_prealloc(input.len(), expected_size);
     if let Some(cap) = expected_size
-        && cap <= prealloc
+        && cap <= MAX_FAST_ZSTD_BUF
     {
-        let mut out = vec![0u8; cap];
-        if let Ok(written) = dec.decompress_to_buffer(input, &mut out) {
-            out.truncate(written);
-            return Ok(out);
+        let mut try_cap = cap.min(prealloc);
+        let mut out = vec![0u8; try_cap];
+        loop {
+            match dec.decompress_to_buffer(input, &mut out[..try_cap]) {
+                Ok(written) => {
+                    out.truncate(written);
+                    return Ok(out);
+                }
+                Err(e) if try_cap < cap && e.to_string().contains("too small") => {
+                    try_cap = (try_cap.saturating_mul(4)).min(cap);
+                    out.resize(try_cap, 0);
+                    continue;
+                }
+                Err(_) => break,
+            }
         }
     }
     let mut out = Vec::with_capacity(prealloc);
@@ -628,6 +664,30 @@ pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn high_ratio_streams_decode_via_reusable_contexts() {
+        let payload = vec![b'A'; 128 * 1024];
+        assert!(payload.len() > 64 * 1024);
+
+        let packed_deflate = compress_bytes(CodecId::Deflate, &payload, 6).unwrap();
+        assert!(payload.len() > packed_deflate.len() * 256, "deflate ratio too low: {} / {}", payload.len(), packed_deflate.len());
+        let mut def_dec = Decompress::new(false);
+        let mut out = Vec::new();
+        decompress_raw_deflate_into(&packed_deflate, Some(payload.len()), &mut def_dec, &mut out)
+            .unwrap();
+        assert_eq!(out, payload);
+
+        let packed_zstd = compress_bytes(CodecId::Zstd, &payload, 3).unwrap();
+        assert!(payload.len() > packed_zstd.len() * 256, "zstd ratio too low: {} / {}", payload.len(), packed_zstd.len());
+        let mut zstd_dec = ZstdBulkDecompressor::new();
+        let mut zout = Vec::new();
+        decompress_zstd_into(&mut zstd_dec, &packed_zstd, Some(payload.len()), &mut zout).unwrap();
+        assert_eq!(zout, payload);
+        // Second call reuses capacity & context cleanly.
+        decompress_zstd_into(&mut zstd_dec, &packed_zstd, Some(payload.len()), &mut zout).unwrap();
+        assert_eq!(zout, payload);
+    }
 
     #[test]
     fn bounded_prealloc_blocks_tiny_input_oom_headers() {

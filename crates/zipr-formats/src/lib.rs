@@ -1548,7 +1548,12 @@ fn try_fast_unwrap_nested_zip(
     let mut cur = cd_offset;
     let cd_end = cd_offset + cd_size;
 
-    let mut dir_paths: HashSet<&str> = HashSet::new();
+    let use_dir_set = count > 32;
+    let mut dir_paths: HashSet<&str> = if use_dir_set {
+        HashSet::with_capacity(count)
+    } else {
+        HashSet::new()
+    };
     let mut planned_uncomp = 0u64;
     let mut planned_files = 0u64;
 
@@ -1610,9 +1615,13 @@ fn try_fast_unwrap_nested_zip(
         }
 
         if is_dir {
-            dir_paths.insert(rel_path);
+            if use_dir_set {
+                dir_paths.insert(rel_path);
+            }
         } else {
-            if let Some((parent, _)) = rel_path.rsplit_once('/') {
+            if use_dir_set
+                && let Some((parent, _)) = rel_path.rsplit_once('/')
+            {
                 let mut d = parent;
                 while !d.is_empty() {
                     dir_paths.insert(d);
@@ -1644,7 +1653,22 @@ fn try_fast_unwrap_nested_zip(
     for rec in recs.iter() {
         if !rec.is_dir {
             let rel = std::str::from_utf8(&bytes[rec.name_start..rec.name_end]).expect("utf8");
-            if dir_paths.contains(rel) {
+            let conflicts = if use_dir_set {
+                dir_paths.contains(rel)
+            } else {
+                recs.iter().any(|other| {
+                    let orel = std::str::from_utf8(&bytes[other.name_start..other.name_end])
+                        .expect("utf8");
+                    if other.is_dir {
+                        orel == rel
+                    } else {
+                        orel.len() > rel.len()
+                            && orel.starts_with(rel)
+                            && orel.as_bytes()[rel.len()] == b'/'
+                    }
+                })
+            };
+            if conflicts {
                 return Err(ZiprError::CorruptHeader(format!(
                     "conflicting file and directory path in nested ZIP: {rel}"
                 )));
@@ -2022,6 +2046,7 @@ pub fn pack_directory_with_options(
                 is_dir: item.is_dir,
                 modified_unix: item.modified_unix,
                 permissions: item.permissions,
+                size_hint: Some(item.size),
             })
             .collect();
         let stats: ZiprPackStats =
