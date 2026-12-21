@@ -85,8 +85,11 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
     if bytes.starts_with(b"070701") || bytes.starts_with(b"070702") || bytes.starts_with(b"070707") {
         return Ok(FormatId::Cpio);
     }
-    if bytes.starts_with(b"\x60\xEA") {
-        return Ok(FormatId::Arj);
+    if bytes.len() >= 34 && bytes.starts_with(b"\x60\xEA") {
+        let main_hdr_size = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        if main_hdr_size >= 30 && 4usize.checked_add(main_hdr_size).and_then(|v| v.checked_add(4)).is_some_and(|e| e <= bytes.len()) {
+            return Ok(FormatId::Arj);
+        }
     }
     if bytes.starts_with(b"xar!") {
         return Ok(FormatId::Xar);
@@ -149,7 +152,11 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
             return Ok(FormatId::MachO);
         }
     }
-    if bytes.len() >= 22 && &bytes[2..7] == b"-lh" {
+    if bytes.len() >= 22
+        && &bytes[2..5] == b"-lh"
+        && (bytes[5].is_ascii_digit() || matches!(bytes[5], b'd' | b's'))
+        && bytes[6] == b'-'
+    {
         return Ok(FormatId::Lzh);
     }
     // Check TAR ustar signature at offset 257, or V7 TAR via header checksum + typeflag

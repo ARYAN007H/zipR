@@ -1612,6 +1612,7 @@ impl ArchiveContainer for ZiprContainer {
                 .collect::<Result<Vec<()>>>()?;
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,

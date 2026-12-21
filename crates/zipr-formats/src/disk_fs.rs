@@ -474,10 +474,26 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         .checked_mul(cluster_size)
         .ok_or_else(|| ZiprError::CorruptHeader("NTFS MFT offset overflow".into()))?;
 
+    let raw_cpfr = bytes[64] as i8;
+    let record_size: usize = if raw_cpfr < 0 {
+        let shift = (-raw_cpfr) as u32;
+        if shift > 16 {
+            return Err(ZiprError::CorruptHeader("invalid NTFS MFT record size".into()));
+        }
+        1usize << shift
+    } else if raw_cpfr == 0 {
+        1024usize
+    } else {
+        (raw_cpfr as usize).saturating_mul(cluster_size)
+    };
+    if !(256..=65_536).contains(&record_size) {
+        return Err(ZiprError::CorruptHeader("NTFS MFT record size out of bounds".into()));
+    }
+
     let mut entries = Vec::new();
     let mut spans = Vec::new();
-    let record_size = 1024usize;
-    let max_records = 512usize;
+    let mut rec_buf = vec![0u8; record_size];
+    let max_records = 65_536usize;
 
     for idx in 0..max_records {
         let Some(rec_off) = idx.checked_mul(record_size).and_then(|v| mft_off.checked_add(v)) else {
@@ -486,10 +502,17 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         if rec_off.checked_add(record_size).is_none_or(|end| end > bytes.len()) {
             break;
         }
-        let rec = &bytes[rec_off..rec_off + record_size];
-        if &rec[0..4] != b"FILE" {
+        let raw_rec = &bytes[rec_off..rec_off + record_size];
+        if &raw_rec[0..4] != b"FILE" {
             continue;
         }
+        rec_buf.copy_from_slice(raw_rec);
+        // Apply NTFS Update Sequence Array (USA) fixups so attributes crossing 512-byte
+        // sector boundaries are decoded accurately instead of containing the USN marker.
+        if !apply_ntfs_usa_fixups(&mut rec_buf) {
+            continue;
+        }
+        let rec = &rec_buf[..];
         let flags = u16::from_le_bytes([rec[22], rec[23]]);
         if (flags & 0x01) == 0 {
             continue; // unallocated
@@ -497,7 +520,8 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         let is_dir = (flags & 0x02) != 0;
         let first_attr = u16::from_le_bytes([rec[20], rec[21]]) as usize;
         let mut apos = first_attr;
-        let mut filename = None;
+        let mut filename: Option<String> = None;
+        let mut filename_is_dos = true;
         let mut resident_data: Option<Vec<u8>> = None;
         let mut non_resident_runs: Vec<(usize, usize)> = Vec::new();
         let mut real_size = 0usize;
@@ -513,18 +537,26 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             }
             let non_res = rec[apos + 8];
             if atype == 0x30 && non_res == 0 && apos + 88 <= record_size {
-                // $FILE_NAME attribute
+                // $FILE_NAME attribute — prefer POSIX/Win32 (ns != 2) over DOS 8.3 short names.
                 let content_off = u16::from_le_bytes([rec[apos + 20], rec[apos + 21]]) as usize;
                 if let Some(fn_base) = apos.checked_add(content_off)
                     && fn_base + 66 <= apos + alen
                 {
                     let nlen = rec[fn_base + 64] as usize;
-                    let nend = fn_base.saturating_add(66).saturating_add(nlen.saturating_mul(2)).min(apos + alen);
-                    let u16s: Vec<u16> = rec[fn_base + 66..nend]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    filename = Some(String::from_utf16_lossy(&u16s));
+                    let ns = rec[fn_base + 65];
+                    let is_dos = ns == 2;
+                    if filename.is_none() || (filename_is_dos && !is_dos) {
+                        let nend = fn_base
+                            .saturating_add(66)
+                            .saturating_add(nlen.saturating_mul(2))
+                            .min(apos + alen);
+                        let u16s: Vec<u16> = rec[fn_base + 66..nend]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        filename = Some(String::from_utf16_lossy(&u16s));
+                        filename_is_dos = is_dos;
+                    }
                 }
             } else if atype == 0x80 {
                 // $DATA attribute
@@ -568,6 +600,49 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     }
 
     Ok((entries, spans))
+}
+
+
+/// Restores original sector-tail bytes in an NTFS MFT `FILE` record from its Update Sequence Array.
+/// Returns `false` if the USA bounds are malformed or a sector tail does not match the USN.
+fn apply_ntfs_usa_fixups(rec: &mut [u8]) -> bool {
+    if rec.len() < 48 {
+        return false;
+    }
+    let usa_off = u16::from_le_bytes([rec[4], rec[5]]) as usize;
+    let usa_count = u16::from_le_bytes([rec[6], rec[7]]) as usize;
+    if usa_count < 2 || usa_off < 8 {
+        return false;
+    }
+    let Some(usa_end) = usa_count
+        .checked_mul(2)
+        .and_then(|v| usa_off.checked_add(v))
+    else {
+        return false;
+    };
+    if usa_end > rec.len() {
+        return false;
+    }
+    let usn0 = rec[usa_off];
+    let usn1 = rec[usa_off + 1];
+    let sectors = usa_count - 1;
+    for s in 0..sectors {
+        let Some(tail) = (s + 1).checked_mul(512).and_then(|v| v.checked_sub(2)) else {
+            return false;
+        };
+        if tail + 2 > rec.len() {
+            break;
+        }
+        if rec[tail] != usn0 || rec[tail + 1] != usn1 {
+            return false;
+        }
+        let fix_off = usa_off + 2 + s * 2;
+        let b0 = rec[fix_off];
+        let b1 = rec[fix_off + 1];
+        rec[tail] = b0;
+        rec[tail + 1] = b1;
+    }
+    true
 }
 
 fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)> {
@@ -617,6 +692,11 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
     let total_blks = u32::from_le_bytes(bytes[16..20].try_into().expect("4")) as usize;
     let total_chunks = u32::from_le_bytes(bytes[20..24].try_into().expect("4")) as usize;
     let hdr_sz = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if blk_sz == 0 || hdr_sz < 28 || hdr_sz > bytes.len() {
+        return Err(ZiprError::CorruptHeader(
+            "invalid Android sparse header block/header size".into(),
+        ));
+    }
 
     let mut pos = hdr_sz;
     let mut runs = Vec::new();
@@ -627,9 +707,13 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
         let ctype = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
         let chunk_sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("4")) as usize;
         let total_sz = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().expect("4")) as usize;
-        let payload_len = total_sz.saturating_sub(12);
+        if total_sz < 12 || pos.checked_add(total_sz).is_none_or(|end| end > bytes.len()) {
+            break;
+        }
+        let payload_len = total_sz - 12;
         if ctype == 0xCAC1 {
-            runs.push((pos + 12, chunk_sz.saturating_mul(blk_sz)));
+            let run_len = chunk_sz.saturating_mul(blk_sz).min(payload_len);
+            runs.push((pos + 12, run_len));
         }
         let next = pos.saturating_add(total_sz.max(12));
         if next <= pos {

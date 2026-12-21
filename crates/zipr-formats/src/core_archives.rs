@@ -19,7 +19,7 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
     has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
-    open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped,
+    open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
     sanitize_extract_path, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
     strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
 };
@@ -877,6 +877,7 @@ impl ArchiveContainer for ZipContainer {
             )?;
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
@@ -1196,6 +1197,18 @@ impl SevenZContainer {
             e.crc32 = if f.has_crc { Some(f.crc as u32) } else { None };
             e.codec = CodecId::Lzma2;
             e.solid_group = file_to_block[i].map(|b| b as u32);
+            if f.has_last_modified_date {
+                let st: std::time::SystemTime = f.last_modified_date.into();
+                if let Ok(dur) = st.duration_since(std::time::UNIX_EPOCH) {
+                    e.modified_unix = Some(dur.as_secs() as i64);
+                }
+            }
+            if f.has_windows_attributes && (f.windows_attributes & 0x8000) != 0 {
+                let mode = f.windows_attributes >> 16;
+                if mode != 0 {
+                    e.permissions = Some(mode & 0o777);
+                }
+            }
             entries.push(e);
             entry_block_index.push(file_to_block[i]);
             entry_names.push(f.name.clone());
@@ -1666,6 +1679,7 @@ impl ArchiveContainer for SevenZContainer {
             return Err(ZiprError::Cancelled);
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
@@ -2168,6 +2182,7 @@ impl ArchiveContainer for TarContainer {
             }
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
@@ -2439,6 +2454,7 @@ impl ArchiveContainer for SingleStreamContainer {
             });
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted,
             dirs_created,
@@ -2837,6 +2853,7 @@ impl ArchiveContainer for CompoundTarContainer {
             }
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted,
             dirs_created,
@@ -2905,6 +2922,7 @@ pub fn extract_compound_tar_streaming(
         .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
 
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dir_mtimes: Vec<(usize, PathBuf, i64)> = Vec::new();
     let mut dirs_created = 0u64;
     let mut files_extracted = 0u64;
     let mut bytes_written = 0u64;
@@ -2987,6 +3005,10 @@ pub fn extract_compound_tar_streaming(
         };
         if is_dir {
             ensure_safe_dir(&target_ref, &mut verified_dirs, &mut dirs_created)?;
+            if let Ok(mtime) = entry.header().mtime() {
+                let depth = eff_path.bytes().filter(|&b| b == b'/').count();
+                dir_mtimes.push((depth, target_ref, mtime as i64));
+            }
             continue;
         }
         if let Some(parent) = target_ref.parent() {
@@ -3030,6 +3052,33 @@ pub fn extract_compound_tar_streaming(
                 }
             }
             None => skipped += 1,
+        }
+    }
+
+    dir_mtimes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, dpath, mtime) in dir_mtimes {
+        let Ok(meta) = fs::symlink_metadata(&dpath) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Ok(f) = fs::File::open(&dpath) {
+            set_file_mtime_safe(&f, Some(mtime));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            if let Ok(f) = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dpath)
+            {
+                set_file_mtime_safe(&f, Some(mtime));
+            }
         }
     }
 
