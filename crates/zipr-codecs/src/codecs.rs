@@ -667,7 +667,7 @@ mod security_tests {
 
     #[test]
     fn high_ratio_streams_decode_via_reusable_contexts() {
-        let payload = b"zipR-high-ratio-reusable-context-test-".repeat(2048);
+        let payload = b"zipR-high-ratio-reusable-context".repeat(4096);
         assert!(payload.len() > 64 * 1024);
 
         let packed_deflate = compress_bytes(CodecId::Deflate, &payload, 6).unwrap();
