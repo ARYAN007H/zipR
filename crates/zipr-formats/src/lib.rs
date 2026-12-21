@@ -34,6 +34,11 @@ pub struct ZiprRegistry;
 impl ZiprRegistry {
     pub fn open_path(&self, path: &Path, password: Option<&str>) -> Result<Arc<dyn ArchiveContainer>> {
         let source = ArchiveSource::open_file(path)?;
+        if core_archives::SplitVolumeContainer::is_first_volume_path(path)
+            && detect_format(source.as_bytes(), Some(source.name()))? == FormatId::Split
+        {
+            return Ok(Arc::new(core_archives::SplitVolumeContainer::open_path(path)?));
+        }
         self.open_source(source, password)
     }
 
@@ -3928,6 +3933,56 @@ mod chaos_and_security_tests {
                 .unwrap()
                 .as_secs() as i64;
             assert!((got - target_ts).abs() <= 2, "dir mtime {got} != {target_ts}");
+        }
+    }
+
+    #[test]
+    fn split_multivolume_reassembles_verifies_and_guards_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("bundle.bin.001");
+        let p2 = tmp.path().join("bundle.bin.002");
+        let p3 = tmp.path().join("bundle.bin.003");
+        let part1 = b"ALPHA-PART-001-";
+        let part2 = b"BETA-PART-002-";
+        let part3 = b"GAMMA-PART-003!";
+        fs::write(&p1, part1).unwrap();
+        fs::write(&p2, part2).unwrap();
+        fs::write(&p3, part3).unwrap();
+
+        let expected = [part1.as_slice(), part2.as_slice(), part3.as_slice()].concat();
+        let reg = ZiprRegistry::default();
+        let c = reg.open_path(&p1, None).unwrap();
+        assert_eq!(c.format(), FormatId::Split);
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].name, "bundle.bin");
+        assert_eq!(c.entries()[0].size, expected.len() as u64);
+
+        // Zero-disk verify reads all 3 consecutive parts
+        assert_eq!(c.verify_all(None).unwrap(), (1, expected.len() as u64));
+
+        // Bounded preview only reads prefix
+        assert_eq!(c.read_entry_bytes(0, None, Some(10)).unwrap(), &expected[..10]);
+
+        // Extract reassembles byte-for-byte
+        let out = tmp.path().join("out");
+        let sum = c.extract_to(&ExtractOptions::new(&out), None).unwrap();
+        assert_eq!(sum.files_extracted, 1);
+        assert_eq!(fs::read(out.join("bundle.bin")).unwrap(), expected);
+
+        // Gap in sequence (.002 missing) stops safely at .001 without jumping to .003
+        fs::remove_file(&p2).unwrap();
+        let c_gap = reg.open_path(&p1, None).unwrap();
+        assert_eq!(c_gap.entries()[0].size, part1.len() as u64);
+        assert_eq!(c_gap.verify_all(None).unwrap(), (1, part1.len() as u64));
+
+        // Symlinked .002 must not be followed
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.bin");
+            fs::write(&outside, b"SHOULD-NOT-BE-READ").unwrap();
+            std::os::unix::fs::symlink(&outside, &p2).unwrap();
+            let c_sym = reg.open_path(&p1, None).unwrap();
+            assert_eq!(c_sym.entries()[0].size, part1.len() as u64);
         }
     }
 }
