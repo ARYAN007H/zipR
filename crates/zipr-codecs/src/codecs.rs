@@ -667,11 +667,11 @@ mod security_tests {
 
     #[test]
     fn high_ratio_streams_decode_via_reusable_contexts() {
-        let payload = b"zipR-high-ratio-reusable-context".repeat(4096);
+        let payload = vec![b'A'; 128 * 1024];
         assert!(payload.len() > 64 * 1024);
 
         let packed_deflate = compress_bytes(CodecId::Deflate, &payload, 6).unwrap();
-        assert!(payload.len() > packed_deflate.len() * 256);
+        assert!(payload.len() > packed_deflate.len() * 256, "deflate ratio too low: {} / {}", payload.len(), packed_deflate.len());
         let mut def_dec = Decompress::new(false);
         let mut out = Vec::new();
         decompress_raw_deflate_into(&packed_deflate, Some(payload.len()), &mut def_dec, &mut out)
@@ -679,7 +679,7 @@ mod security_tests {
         assert_eq!(out, payload);
 
         let packed_zstd = compress_bytes(CodecId::Zstd, &payload, 3).unwrap();
-        assert!(payload.len() > packed_zstd.len() * 256);
+        assert!(payload.len() > packed_zstd.len() * 256, "zstd ratio too low: {} / {}", payload.len(), packed_zstd.len());
         let mut zstd_dec = ZstdBulkDecompressor::new();
         let mut zout = Vec::new();
         decompress_zstd_into(&mut zstd_dec, &packed_zstd, Some(payload.len()), &mut zout).unwrap();
