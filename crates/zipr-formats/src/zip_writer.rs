@@ -590,7 +590,6 @@ fn stream_large_file_deflate_parallel(
         }
     }
 
-    let mut read_scratch = vec![0u8; PARALLEL_DEFLATE_BLOCK_BYTES];
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
     let mut spare_pool: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
     // Reuse zlib-rs `Compress` contexts across ALL batches instead of allocating
@@ -629,13 +628,17 @@ fn stream_large_file_deflate_parallel(
         // Look ahead one block so we know with certainty whether the final block in `batch`
         // is truly the last block of the file (even if file size is an exact multiple of 1 MiB).
         if !eof {
-            read_scratch.resize(PARALLEL_DEFLATE_BLOCK_BYTES, 0);
-            let n = read_chunk(file, &mut read_scratch)?;
+            let mut look = spare_pool
+                .pop()
+                .unwrap_or_else(|| vec![0u8; PARALLEL_DEFLATE_BLOCK_BYTES]);
+            look.resize(PARALLEL_DEFLATE_BLOCK_BYTES, 0);
+            let n = read_chunk(file, &mut look)?;
             if n == 0 {
                 eof = true;
+                spare_pool.push(look);
             } else {
-                next_block.clear();
-                next_block.extend_from_slice(&read_scratch[..n]);
+                look.truncate(n);
+                next_block = look;
                 if n < PARALLEL_DEFLATE_BLOCK_BYTES {
                     eof = true;
                 }
