@@ -104,14 +104,21 @@ impl ArchiveSource {
                 return;
             }
             let end = offset.saturating_add(len).min(total);
-            let start_aligned = (offset + 4095) & !4095;
-            let end_aligned = end & !4095;
+            // SAFETY: `mmap` is a read-only file-backed mapping, so MADV_DONTNEED only
+            // drops clean cached pages (never discards data or alters contents).
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = if page_size > 0 { page_size as usize } else { 4096 };
+            let start_aligned = offset.div_ceil(page).saturating_mul(page);
+            let end_aligned = (end / page).saturating_mul(page);
             if end_aligned > start_aligned {
-                let _ = mmap.advise_range(
-                    memmap2::Advice::DontNeed,
-                    start_aligned,
-                    end_aligned - start_aligned,
-                );
+                let len_aligned = end_aligned - start_aligned;
+                unsafe {
+                    libc::madvise(
+                        mmap.as_ptr().add(start_aligned) as *mut libc::c_void,
+                        len_aligned,
+                        libc::MADV_DONTNEED,
+                    );
+                }
             }
         }
         #[cfg(not(unix))]
