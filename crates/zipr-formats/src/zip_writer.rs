@@ -935,6 +935,7 @@ mod tests {
             &[ZipPackSource {
                 vfs_path: "big.jsonl".into(),
                 source_path: src_path,
+                is_dir: false,
                 size: expected.len() as u64,
                 modified_unix: None,
                 permissions: Some(0o644),
