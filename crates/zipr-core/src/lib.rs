@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn advising_slice_reader_streams_bytes_intact() {
         let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
-        let src = ArchiveSource::from_vec("mem.bin", payload.clone());
+        let src = ArchiveSource::Memory { data: std::sync::Arc::new(payload.clone()), name: "mem.bin".into() };
         let mut reader = AdvisingSliceReader::new(&src, 0, src.as_bytes());
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
