@@ -93,6 +93,38 @@ impl ArchiveSource {
         }
     }
 
+    /// Release clean file-backed mmap pages inside `[offset, offset + len)` so multi-GB
+    /// sequential extraction stays bounded under strict `cgroup v2` memory limits.
+    #[inline]
+    pub fn advise_dontneed(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        if let Self::Mapped { mmap, .. } = self {
+            let total = mmap.len();
+            if offset >= total || len == 0 {
+                return;
+            }
+            let end = offset.saturating_add(len).min(total);
+            // SAFETY: `mmap` is a read-only file-backed mapping, so MADV_DONTNEED only
+            // drops clean cached pages (never discards data or alters contents).
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = if page_size > 0 { page_size as usize } else { 4096 };
+            let start_aligned = offset.div_ceil(page).saturating_mul(page);
+            let end_aligned = (end / page).saturating_mul(page);
+            if end_aligned > start_aligned {
+                let len_aligned = end_aligned - start_aligned;
+                unsafe {
+                    libc::madvise(
+                        mmap.as_ptr().add(start_aligned) as *mut libc::c_void,
+                        len_aligned,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
     #[inline]
     pub fn source_file(&self) -> Option<&File> {
         match self {

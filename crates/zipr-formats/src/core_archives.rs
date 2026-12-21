@@ -653,7 +653,13 @@ impl ArchiveContainer for ZipContainer {
                                         data_start,
                                         raw,
                                         &mut opened.file,
-                                    )
+                                    )?;
+                                    if self.source.len() >= 128 * 1024 * 1024
+                                        && raw.len() >= 16 * 1024 * 1024
+                                    {
+                                        self.source.advise_dontneed(data_start, raw.len());
+                                    }
+                                    Ok(())
                                 })() {
                                     let created_new = opened.created_new;
                                     let opened_path = opened.path;
@@ -2155,7 +2161,13 @@ impl ArchiveContainer for TarContainer {
                 if let Err(err) = (|| -> Result<()> {
                     bomb_guard.record_file()?;
                     bomb_guard.record_bytes(slice.len() as u64)?;
-                    write_archive_slice_to_file(&self.source, span.offset, slice, &mut opened.file)
+                    write_archive_slice_to_file(&self.source, span.offset, slice, &mut opened.file)?;
+                    if self.source.len() >= 128 * 1024 * 1024
+                        && slice.len() >= 16 * 1024 * 1024
+                    {
+                        self.source.advise_dontneed(span.offset, slice.len());
+                    }
+                    Ok(())
                 })() {
                     let created_new = opened.created_new;
                     let opened_path = opened.path;
