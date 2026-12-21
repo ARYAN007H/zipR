@@ -719,7 +719,7 @@ struct PendingChunk {
 fn flush_chunk_batch(
     writer: &mut BufWriter<fs::File>,
     pos: &mut u64,
-    batch_bytes: &mut Vec<u8>,
+    batch_bytes: &[u8],
     pending: &mut Vec<PendingChunk>,
     chunk_map: &mut HashMap<[u8; 32], u32>,
     chunk_descs: &mut Vec<ZiprChunkDesc>,
@@ -729,11 +729,10 @@ fn flush_chunk_batch(
     digest: ZiprDigest<'_>,
 ) -> Result<()> {
     if pending.is_empty() {
-        batch_bytes.clear();
         return Ok(());
     }
 
-    let results: Vec<Result<([u8; 32], Vec<u8>, CodecId)>> = pending
+    let results: Vec<Result<([u8; 32], Option<Vec<u8>>, CodecId)>> = pending
         .par_iter()
         .map_init(
             || {
@@ -742,29 +741,31 @@ fn flush_chunk_batch(
                     Vec::<u8>::with_capacity(opts.chunk_size.min(256 * 1024)),
                 )
             },
-            |(zstd_comp, comp_scratch), p| -> Result<([u8; 32], Vec<u8>, CodecId)> {
+            |(zstd_comp, comp_scratch), p| -> Result<([u8; 32], Option<Vec<u8>>, CodecId)> {
                 let slice = &batch_bytes[p.start..p.start + p.len];
                 let hash = digest.hash(slice);
-                let (chosen_codec, payload) = if opts.codec == CodecId::Zstd {
+                let (chosen_codec, payload) = if opts.codec == CodecId::Store {
+                    (CodecId::Store, None)
+                } else if opts.codec == CodecId::Zstd {
                     compress_zstd_into(zstd_comp, slice, comp_scratch)?;
                     if comp_scratch.len() < slice.len() {
-                        (CodecId::Zstd, comp_scratch.clone())
+                        (CodecId::Zstd, Some(comp_scratch.clone()))
                     } else {
-                        (CodecId::Store, slice.to_vec())
+                        (CodecId::Store, None)
                     }
                 } else if opts.codec == CodecId::Lz4 {
                     compress_lz4_block_into(slice, comp_scratch)?;
                     if comp_scratch.len() < slice.len() {
-                        (CodecId::Lz4, comp_scratch.clone())
+                        (CodecId::Lz4, Some(comp_scratch.clone()))
                     } else {
-                        (CodecId::Store, slice.to_vec())
+                        (CodecId::Store, None)
                     }
                 } else {
                     let compressed = compress_bytes(opts.codec, slice, opts.level)?;
                     if compressed.len() < slice.len() {
-                        (opts.codec, compressed)
+                        (opts.codec, Some(compressed))
                     } else {
-                        (CodecId::Store, slice.to_vec())
+                        (CodecId::Store, None)
                     }
                 };
                 Ok((hash, payload, chosen_codec))
@@ -786,18 +787,22 @@ fn flush_chunk_batch(
                 .map_err(|_| ZiprError::CorruptHeader("zipR chunk count exceeds u32::MAX".into()))?;
             let raw_len = u32::try_from(p.len)
                 .map_err(|_| ZiprError::CorruptHeader("zipR chunk raw_len overflow".into()))?;
+            let raw_slice = payload
+                .as_deref()
+                .unwrap_or(&batch_bytes[p.start..p.start + p.len]);
             let mut nonce = [0u8; 24];
-            let (final_bytes, encrypted): (Vec<u8>, bool) = if let Some(c) = crypto {
+            let (enc_buf, encrypted): (Option<Vec<u8>>, bool) = if let Some(c) = crypto {
                 fill_csprng(&mut nonce)?;
                 let aad = build_v2_chunk_aad(&c.salt, idx, raw_len, chosen_codec, true);
                 (
-                    encrypt_xchacha20_aad(&c.subkeys.chunk_key, &nonce, &payload, &aad)?,
+                    Some(encrypt_xchacha20_aad(&c.subkeys.chunk_key, &nonce, raw_slice, &aad)?),
                     true,
                 )
             } else {
-                (payload, false)
+                (None, false)
             };
-            let packed_len = u32::try_from(final_bytes.len())
+            let final_slice = enc_buf.as_deref().unwrap_or(raw_slice);
+            let packed_len = u32::try_from(final_slice.len())
                 .map_err(|_| ZiprError::CorruptHeader("zipR chunk packed_len overflow".into()))?;
             let desc = ZiprChunkDesc {
                 blake3: hash,
@@ -808,8 +813,8 @@ fn flush_chunk_batch(
                 encrypted,
                 nonce,
             };
-            writer.write_all(&final_bytes)?;
-            *pos += final_bytes.len() as u64;
+            writer.write_all(final_slice)?;
+            *pos += final_slice.len() as u64;
             chunk_descs.push(desc);
             if opts.deduplicate {
                 chunk_map.insert(hash, idx);
@@ -820,7 +825,6 @@ fn flush_chunk_batch(
     }
 
     pending.clear();
-    batch_bytes.clear();
     Ok(())
 }
 
@@ -853,7 +857,8 @@ pub fn write_zipr_archive_streaming(
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_descs: Vec<ZiprChunkDesc> = Vec::new();
     let mut entries: Vec<ZiprEntryMeta> = Vec::with_capacity(sources.len());
-    let mut batch_bytes: Vec<u8> = Vec::with_capacity(BATCH_TARGET_BYTES + chunk_size);
+    let mut batch_bytes: Vec<u8> = vec![0u8; BATCH_TARGET_BYTES + chunk_size];
+    let mut batch_filled: usize = 0;
     let mut pending: Vec<PendingChunk> = Vec::new();
 
     let mut total_chunks = 0usize;
@@ -1161,8 +1166,10 @@ pub fn write_zipr_archive_streaming(
                 .map(|l| l.saturating_sub(size).min(chunk_size as u64) as usize)
                 .filter(|&n| n > 0)
                 .unwrap_or(chunk_size);
-            let start = batch_bytes.len();
-            batch_bytes.resize(start + to_read, 0);
+            let start = batch_filled;
+            if start + to_read > batch_bytes.len() {
+                batch_bytes.resize(start + to_read, 0);
+            }
             let mut got = 0usize;
             while got < to_read {
                 match input.read(&mut batch_bytes[start + got..start + to_read]) {
@@ -1172,10 +1179,10 @@ pub fn write_zipr_archive_streaming(
                     Err(e) => return Err(e.into()),
                 }
             }
-            batch_bytes.truncate(start + got);
             if got == 0 {
                 break;
             }
+            batch_filled += got;
             file_hasher.update(&batch_bytes[start..start + got]);
             size += got as u64;
             raw_bytes += got as u64;
@@ -1185,11 +1192,11 @@ pub fn write_zipr_archive_streaming(
                 entry_idx,
             });
             total_chunks += 1;
-            if batch_bytes.len() >= BATCH_TARGET_BYTES {
+            if batch_filled >= BATCH_TARGET_BYTES {
                 flush_chunk_batch(
                     &mut writer,
                     &mut pos,
-                    &mut batch_bytes,
+                    &batch_bytes,
                     &mut pending,
                     &mut chunk_map,
                     &mut chunk_descs,
@@ -1198,6 +1205,7 @@ pub fn write_zipr_archive_streaming(
                     crypto.as_ref(),
                     digest,
                 )?;
+                batch_filled = 0;
             }
         }
         entries[entry_idx].size = size;
@@ -1224,7 +1232,7 @@ pub fn write_zipr_archive_streaming(
     flush_chunk_batch(
         &mut writer,
         &mut pos,
-        &mut batch_bytes,
+        &batch_bytes,
         &mut pending,
         &mut chunk_map,
         &mut chunk_descs,
@@ -1970,33 +1978,155 @@ impl ArchiveContainer for ZiprContainer {
                     } else {
                         None
                     };
-                    for &cidx in &meta.chunk_indices {
-                        if rem == 0 {
-                            break;
+                    let large_archive = self.source.len() >= 128 * 1024 * 1024;
+                    let use_parallel =
+                        meta.chunk_indices.len() >= 4 && rayon::current_num_threads() > 1;
+                    if use_parallel {
+                        let win = (rayon::current_num_threads() * 4).clamp(8, 32);
+                        let bytes = self.source.as_bytes();
+                        for batch in meta.chunk_indices.chunks(win) {
+                            if rem == 0 {
+                                break;
+                            }
+                            if options.cancel_flag.load(Ordering::Relaxed) {
+                                return Err(ZiprError::Cancelled);
+                            }
+                            // Decode compressed/encrypted chunks in parallel while leaving
+                            // cached and unencrypted Store chunks zero-copy.
+                            let decoded: Vec<Result<Option<Vec<u8>>>> = batch
+                                .par_iter()
+                                .map_init(
+                                    ZstdBulkDecompressor::new,
+                                    |local_zstd, &cidx| -> Result<Option<Vec<u8>>> {
+                                        let desc = self.dir.chunks.get(cidx as usize).ok_or_else(|| {
+                                            ZiprError::CorruptHeader(format!(
+                                                "zipR chunk index {cidx} out of bounds"
+                                            ))
+                                        })?;
+                                        if shared_ref[cidx as usize].is_some()
+                                            || (!desc.encrypted && desc.codec == CodecId::Store)
+                                        {
+                                            return Ok(None);
+                                        }
+                                        let mut out = Vec::new();
+                                        // Single-pass integrity: `meta.file_blake3` authenticates
+                                        // the full entry stream once in order below (v2 AEAD tag
+                                        // is still checked inside decrypt_xchacha20_aad).
+                                        self.decode_chunk_into(
+                                            cidx,
+                                            v1_key.as_ref(),
+                                            false,
+                                            local_zstd,
+                                            &mut out,
+                                        )?;
+                                        Ok(Some(out))
+                                    },
+                                )
+                                .collect();
+                            for (&cidx, item) in batch.iter().zip(decoded) {
+                                if rem == 0 {
+                                    break;
+                                }
+                                let maybe_buf = item?;
+                                let desc = &self.dir.chunks[cidx as usize];
+                                let mut release_range: Option<(usize, usize)> = None;
+                                let chunk_slice: &[u8] = if let Some(ref buf) = maybe_buf {
+                                    if large_archive {
+                                        release_range =
+                                            Some((desc.offset as usize, desc.packed_len as usize));
+                                    }
+                                    buf.as_slice()
+                                } else if let Some(cached) = shared_ref[cidx as usize].as_deref() {
+                                    cached
+                                } else {
+                                    let start = usize::try_from(desc.offset).map_err(|_| {
+                                        ZiprError::CorruptHeader("zipR chunk offset overflow".into())
+                                    })?;
+                                    let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
+                                        ZiprError::CorruptHeader("zipR chunk offset overflow".into())
+                                    })?;
+                                    if end > bytes.len() {
+                                        return Err(ZiprError::CorruptHeader(
+                                            "zipR chunk truncated".into(),
+                                        ));
+                                    }
+                                    if large_archive {
+                                        release_range = Some((start, desc.packed_len as usize));
+                                    }
+                                    &bytes[start..end]
+                                };
+                                let take = rem.min(chunk_slice.len() as u64) as usize;
+                                if let Some(h) = hasher.as_mut() {
+                                    h.update(&chunk_slice[..take]);
+                                }
+                                bomb_guard.record_bytes(take as u64)?;
+                                f.write_all(&chunk_slice[..take])?;
+                                if let Some((off, len)) = release_range {
+                                    self.source.advise_dontneed(off, len);
+                                }
+                                rem -= take as u64;
+                                written_total += take as u64;
+                            }
                         }
-                        if options.cancel_flag.load(Ordering::Relaxed) {
-                            return Err(ZiprError::Cancelled);
+                    } else {
+                        let bytes = self.source.as_bytes();
+                        for &cidx in &meta.chunk_indices {
+                            if rem == 0 {
+                                break;
+                            }
+                            if options.cancel_flag.load(Ordering::Relaxed) {
+                                return Err(ZiprError::Cancelled);
+                            }
+                            let desc = self.dir.chunks.get(cidx as usize).ok_or_else(|| {
+                                ZiprError::CorruptHeader(format!(
+                                    "zipR chunk index {cidx} out of bounds"
+                                ))
+                            })?;
+                            let mut release_range: Option<(usize, usize)> = None;
+                            let chunk_slice: &[u8] = if let Some(cached) = shared_ref[cidx as usize].as_deref() {
+                                cached
+                            } else if !desc.encrypted && desc.codec == CodecId::Store {
+                                let start = usize::try_from(desc.offset).map_err(|_| {
+                                    ZiprError::CorruptHeader("zipR chunk offset overflow".into())
+                                })?;
+                                let end = start.checked_add(desc.packed_len as usize).ok_or_else(|| {
+                                    ZiprError::CorruptHeader("zipR chunk offset overflow".into())
+                                })?;
+                                if end > bytes.len() {
+                                    return Err(ZiprError::CorruptHeader(
+                                        "zipR chunk truncated".into(),
+                                    ));
+                                }
+                                if large_archive {
+                                    release_range = Some((start, desc.packed_len as usize));
+                                }
+                                &bytes[start..end]
+                            } else {
+                                self.decode_chunk_into(
+                                    cidx,
+                                    v1_key.as_ref(),
+                                    false,
+                                    zstd_dec,
+                                    dec_scratch,
+                                )?;
+                                if large_archive {
+                                    release_range =
+                                        Some((desc.offset as usize, desc.packed_len as usize));
+                                }
+                                dec_scratch.as_slice()
+                            };
+                            let take = rem.min(chunk_slice.len() as u64) as usize;
+                            if let Some(h) = hasher.as_mut() {
+                                h.update(&chunk_slice[..take]);
+                            }
+                            bomb_guard.record_bytes(take as u64)?;
+                            f.write_all(&chunk_slice[..take])?;
+                            if let Some((off, len)) = release_range {
+                                self.source.advise_dontneed(off, len);
+                            }
+                            rem -= take as u64;
+                            written_total += take as u64;
                         }
-                        let chunk_slice: &[u8] = if let Some(cached) = shared_ref[cidx as usize].as_deref() {
-                            cached
-                        } else {
-                            self.decode_chunk_into(
-                                cidx,
-                                v1_key.as_ref(),
-                                options.verify_checksums,
-                                zstd_dec,
-                                dec_scratch,
-                            )?;
-                            dec_scratch.as_slice()
-                        };
-                        let take = rem.min(chunk_slice.len() as u64) as usize;
-                        if let Some(h) = hasher.as_mut() {
-                            h.update(&chunk_slice[..take]);
-                        }
-                        bomb_guard.record_bytes(take as u64)?;
-                        f.write_all(&chunk_slice[..take])?;
-                        rem -= take as u64;
-                        written_total += take as u64;
                     }
 
                     if options.verify_checksums {

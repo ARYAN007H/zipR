@@ -93,6 +93,31 @@ impl ArchiveSource {
         }
     }
 
+    /// Release clean file-backed mmap pages inside `[offset, offset + len)` so multi-GB
+    /// sequential extraction stays bounded under strict `cgroup v2` memory limits.
+    #[inline]
+    pub fn advise_dontneed(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        if let Self::Mapped { mmap, .. } = self {
+            let total = mmap.len();
+            if offset >= total || len == 0 {
+                return;
+            }
+            let end = offset.saturating_add(len).min(total);
+            let start_aligned = (offset + 4095) & !4095;
+            let end_aligned = end & !4095;
+            if end_aligned > start_aligned {
+                let _ = mmap.advise_range(
+                    memmap2::Advice::DontNeed,
+                    start_aligned,
+                    end_aligned - start_aligned,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
     #[inline]
     pub fn source_file(&self) -> Option<&File> {
         match self {

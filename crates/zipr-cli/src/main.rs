@@ -83,6 +83,30 @@ impl OutFormat {
     }
 }
 
+fn infer_out_format(dest: &std::path::Path) -> OutFormat {
+    let lower = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        OutFormat::TarZst
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        OutFormat::TarGz
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        OutFormat::TarXz
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        OutFormat::TarBz2
+    } else if lower.ends_with(".zip") {
+        OutFormat::Zip
+    } else if lower.ends_with(".7z") {
+        OutFormat::SevenZ
+    } else if lower.ends_with(".tar") {
+        OutFormat::Tar
+    } else {
+        OutFormat::Zipr
+    }
+}
+
 fn build_pack_format(
     format: OutFormat,
     codec: ZiprCodecChoice,
@@ -136,6 +160,7 @@ fn build_pack_format(
 #[derive(Subcommand)]
 enum Commands {
     /// List entries inside any supported archive or disk image
+    #[command(visible_aliases = ["l", "ls"])]
     List {
         archive: PathBuf,
         #[arg(short, long, conflicts_with = "password_stdin")]
@@ -148,6 +173,7 @@ enum Commands {
         identify: bool,
     },
     /// Extract entries in parallel using Rayon & SIMD codecs
+    #[command(visible_aliases = ["x", "e"])]
     Extract {
         archive: PathBuf,
         #[arg(short = 'o', long = "out", default_value = ".")]
@@ -191,11 +217,12 @@ enum Commands {
         entries: Vec<String>,
     },
     /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2
+    #[command(visible_aliases = ["a", "add", "c"])]
     Pack {
         source: PathBuf,
         dest: PathBuf,
-        #[arg(short, long, value_enum, default_value = "zipr")]
-        format: OutFormat,
+        #[arg(short, long, value_enum, help = "Output format (auto-detected from destination extension; defaults to zipr)")]
+        format: Option<OutFormat>,
         #[arg(long, value_enum, default_value = "zstd")]
         codec: ZiprCodecChoice,
         #[arg(short, long, conflicts_with = "password_stdin")]
@@ -210,6 +237,7 @@ enum Commands {
         ignore_errors: bool,
     },
     /// Instant preview of an entry (syntax language / hex / executable summary)
+    #[command(visible_aliases = ["p", "cat"])]
     Preview {
         archive: PathBuf,
         entry: String,
@@ -221,6 +249,7 @@ enum Commands {
         max_bytes: usize,
     },
     /// Verify archive integrity checksums across all entries in parallel
+    #[command(visible_aliases = ["t", "test", "v"])]
     Verify {
         archive: PathBuf,
         #[arg(short, long, conflicts_with = "password_stdin")]
@@ -229,11 +258,13 @@ enum Commands {
         password_stdin: bool,
     },
     /// Run live multi-codec compression/decompression throughput benchmark
+    #[command(visible_alias = "b")]
     Bench {
         #[arg(long, default_value_t = 8)]
         mb: usize,
     },
     /// Display all supported archive, installer, and filesystem formats
+    #[command(visible_alias = "f")]
     Formats {
         #[arg(long)]
         json: bool,
@@ -562,6 +593,7 @@ fn main() -> Result<()> {
             ignore_errors,
         } => {
             let password = resolve_password(password, password_stdin)?;
+            let format = format.unwrap_or_else(|| infer_out_format(&dest));
             let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
             let summary = pack_directory_with_options(
                 &source,

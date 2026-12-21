@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::{Compress, Compression as FlateLevel};
+use flate2::{Compress, Compression as FlateLevel, FlushCompress, Status};
 use rayon::prelude::*;
 use zipr_codecs::{compress_raw_deflate_into, crc32_hash};
 use zipr_core::{Result, ZiprError, open_or_replace_safe_file};
@@ -73,7 +73,8 @@ impl<W: Write> Write for CountingWriter<W> {
 
 const SMALL_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
 const BATCH_TARGET_BYTES: usize = 32 * 1024 * 1024;
-const STREAM_BUF_SIZE: usize = 256 * 1024;
+const STREAM_BUF_SIZE: usize = 1024 * 1024;
+const PARALLEL_DEFLATE_BLOCK_BYTES: usize = 1024 * 1024;
 const TRIAL_DEFLATE_BYTES: usize = 64 * 1024;
 
 /// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into DOS `(time, date)` fields,
@@ -509,6 +510,170 @@ fn flush_small_batch<W: Write>(
 /// A trial Deflate over the first 64 KiB picks Deflate vs STORE; the Local File Header
 /// always reserves a 20-byte Zip64 extra field which is patched in-place after streaming,
 /// so files of any size (4 GiB, 20 GiB, ...) never require re-shifting archive bytes.
+
+/// Compress one independent raw-Deflate block suitable for concatenation into a
+/// single RFC 1951 stream. Non-final blocks flush with `FlushCompress::Sync` so the
+/// next block starts byte-aligned; the final block terminates with `FlushCompress::Finish`.
+fn compress_independent_deflate_block(
+    block: &[u8],
+    is_last: bool,
+    comp: &mut Compress,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    comp.reset();
+    out.clear();
+    out.reserve(block.len() + 64);
+    let mut in_pos = 0usize;
+    let flush = if is_last {
+        FlushCompress::Finish
+    } else {
+        FlushCompress::Sync
+    };
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve((block.len() - in_pos).max(64 * 1024) + 64);
+        }
+        let before_in = comp.total_in() as usize;
+        let before_out = out.len();
+        let status = comp
+            .compress_vec(&block[in_pos..], out, flush)
+            .map_err(|e| ZiprError::Codec {
+                codec: "Deflate".into(),
+                message: e.to_string(),
+            })?;
+        in_pos = comp.total_in() as usize;
+        if is_last {
+            if status == Status::StreamEnd {
+                break;
+            }
+        } else if in_pos == block.len()
+            && out.len() < out.capacity()
+            && out.ends_with(&[0x00, 0x00, 0xff, 0xff])
+        {
+            break;
+        }
+        if in_pos == before_in && out.len() == before_out && out.len() < out.capacity() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Parallel bounded-memory raw Deflate encoder for large (> 8 MiB) files.
+/// Splits input into 1 MiB independent blocks compressed in Rayon batches capped at
+/// 4–16 MiB, combining per-block CRC32 digests in order via GF(2) `Hasher::combine`.
+fn stream_large_file_deflate_parallel(
+    file: &mut File,
+    first_buf: &[u8],
+    w: &mut BufWriter<File>,
+    hasher: &mut crc32fast::Hasher,
+    raw_size: &mut u64,
+    level: u32,
+) -> Result<u64> {
+    let flate_level = FlateLevel::new(level.clamp(1, 9));
+    let batch_blocks = (rayon::current_num_threads() * 2).clamp(4, 16);
+    let mut packed_total = 0u64;
+
+    let mut next_block = first_buf.to_vec();
+    let mut eof = first_buf.len() < STREAM_BUF_SIZE;
+    if !eof {
+        // Fill the initial block up to PARALLEL_DEFLATE_BLOCK_BYTES.
+        let need = PARALLEL_DEFLATE_BLOCK_BYTES.saturating_sub(next_block.len());
+        if need > 0 {
+            let start = next_block.len();
+            next_block.resize(start + need, 0);
+            let n = read_chunk(file, &mut next_block[start..])?;
+            next_block.truncate(start + n);
+            if n < need {
+                eof = true;
+            }
+        }
+    }
+
+    let mut read_scratch = vec![0u8; PARALLEL_DEFLATE_BLOCK_BYTES];
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
+    let mut spare_pool: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
+
+    loop {
+        batch.clear();
+        if !next_block.is_empty() {
+            batch.push(std::mem::take(&mut next_block));
+        }
+        while !eof && batch.len() < batch_blocks {
+            let mut blk = spare_pool
+                .pop()
+                .unwrap_or_else(|| vec![0u8; PARALLEL_DEFLATE_BLOCK_BYTES]);
+            blk.resize(PARALLEL_DEFLATE_BLOCK_BYTES, 0);
+            let n = read_chunk(file, &mut blk)?;
+            if n == 0 {
+                eof = true;
+                spare_pool.push(blk);
+                break;
+            }
+            blk.truncate(n);
+            batch.push(blk);
+            if n < PARALLEL_DEFLATE_BLOCK_BYTES {
+                eof = true;
+                break;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+
+        // Look ahead one block so we know with certainty whether the final block in `batch`
+        // is truly the last block of the file (even if file size is an exact multiple of 1 MiB).
+        if !eof {
+            read_scratch.resize(PARALLEL_DEFLATE_BLOCK_BYTES, 0);
+            let n = read_chunk(file, &mut read_scratch)?;
+            if n == 0 {
+                eof = true;
+            } else {
+                next_block.clear();
+                next_block.extend_from_slice(&read_scratch[..n]);
+                if n < PARALLEL_DEFLATE_BLOCK_BYTES {
+                    eof = true;
+                }
+            }
+        }
+        let batch_is_final = next_block.is_empty();
+        let last_idx = batch.len() - 1;
+
+        let encoded: Vec<Result<(crc32fast::Hasher, Vec<u8>)>> = batch
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || (Compress::new(flate_level, false), Vec::<u8>::with_capacity(256 * 1024)),
+                |(comp, _scratch), (idx, blk)| -> Result<(crc32fast::Hasher, Vec<u8>)> {
+                    let mut ch = crc32fast::Hasher::new();
+                    ch.update(blk);
+                    let mut out = Vec::with_capacity(blk.len() / 2 + 64);
+                    compress_independent_deflate_block(
+                        blk,
+                        batch_is_final && idx == last_idx,
+                        comp,
+                        &mut out,
+                    )?;
+                    Ok((ch, out))
+                },
+            )
+            .collect();
+
+        for (blk, item) in batch.drain(..).zip(encoded) {
+            let (ch, out) = item?;
+            hasher.combine(&ch);
+            *raw_size += blk.len() as u64;
+            w.write_all(&out)?;
+            packed_total += out.len() as u64;
+            spare_pool.push(blk);
+        }
+        if batch_is_final {
+            break;
+        }
+    }
+    Ok(packed_total)
+}
+
 fn stream_large_file(
     src: &ZipPackSource,
     w: &mut BufWriter<File>,
@@ -592,6 +757,15 @@ fn stream_large_file(
             }
         }
         raw_size
+    } else if rayon::current_num_threads() > 1 && first_len > 0 {
+        stream_large_file_deflate_parallel(
+            &mut file,
+            &first_buf[..first_len],
+            w,
+            &mut hasher,
+            &mut raw_size,
+            level,
+        )?
     } else {
         let mut cw = CountingWriter { inner: &mut *w, written: 0 };
         {
@@ -728,4 +902,54 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
         level,
     )?;
     write_central_directory_and_eocd(&mut w, &central, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_large_deflate_roundtrips_via_standard_zip_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("big.jsonl");
+        let zip_path = tmp.path().join("big.zip");
+
+        // Build a 10 MiB compressible file (exact > 8 MiB threshold + 10 independent blocks).
+        let mut expected = Vec::with_capacity(10 * 1024 * 1024);
+        let mut i = 0u64;
+        while expected.len() < 10 * 1024 * 1024 {
+            let line = format!(
+                r#"{{"id":{},"path":"/api/items/{}","ok":true}}"#,
+                i,
+                i % 997
+            );
+            expected.extend_from_slice(line.as_bytes());
+            expected.push(b'\n');
+            i += 1;
+        }
+        expected.truncate(10 * 1024 * 1024);
+        fs::write(&src_path, &expected).unwrap();
+
+        write_zip_streaming(
+            &zip_path,
+            &[ZipPackSource {
+                vfs_path: "big.jsonl".into(),
+                source_path: src_path,
+                size: expected.len() as u64,
+                modified_unix: None,
+                permissions: Some(0o644),
+            }],
+            6,
+        )
+        .unwrap();
+
+        let zf = File::open(&zip_path).unwrap();
+        let mut arch = zip::ZipArchive::new(zf).unwrap();
+        assert_eq!(arch.len(), 1);
+        let mut entry = arch.by_index(0).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        let mut got = Vec::with_capacity(expected.len());
+        entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected);
+    }
 }
