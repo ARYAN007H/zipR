@@ -1482,7 +1482,7 @@ impl RecursiveGuard {
             if self.outer_packed_bytes > 0
                 && let Some(max_ratio) = self.limits.max_compression_ratio
             {
-                let min_bytes = self.limits.ratio_check_min_bytes.min(4 * 1024 * 1024);
+                let min_bytes = self.limits.ratio_check_min_bytes.min(1024 * 1024);
                 if nb >= min_bytes {
                     let ratio = (nb as f64) / (self.outer_packed_bytes.max(1) as f64);
                     if ratio > max_ratio {
