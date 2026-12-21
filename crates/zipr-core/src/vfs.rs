@@ -613,6 +613,7 @@ pub trait ArchiveContainer: Send + Sync {
                 .par_iter()
                 .try_for_each(|(entry, target_ref)| extract_one(entry, target_ref))?;
         }
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,
@@ -744,6 +745,82 @@ pub fn set_file_permissions_safe(_file: &File, _mode: u32) {}
 /// Restores a file modification timestamp directly via the open file descriptor
 /// so symlink swaps cannot retarget metadata updates.
 #[inline]
+
+/// Restores directory modification timestamps in reverse depth order after files have been
+/// written, so extracting files inside a directory does not clobber its recorded mtime.
+/// Never follows symlinks.
+pub fn restore_dir_mtimes(entries: &[VfsEntry], options: &ExtractOptions) {
+    let filter_set: Option<HashSet<u64>> = options
+        .selected_ids
+        .as_ref()
+        .map(|ids| ids.iter().copied().collect());
+    let mut dirs: Vec<(usize, PathBuf, i64)> = Vec::new();
+    for entry in entries {
+        if !entry.is_dir || entry.is_symlink || entry.path.is_empty() {
+            continue;
+        }
+        if let Some(set) = &filter_set
+            && !set.contains(&entry.id)
+        {
+            continue;
+        }
+        let Some(mtime) = entry.modified_unix else {
+            continue;
+        };
+        let eff_path = if options.strip_components > 0 {
+            let norm = normalize_vfs_path(&entry.path);
+            match strip_vfs_components(&norm, options.strip_components) {
+                Some(s) => s,
+                None => continue,
+            }
+        } else {
+            entry.path.trim_end_matches('/').to_string()
+        };
+        if eff_path.is_empty() {
+            continue;
+        }
+        let target = if is_clean_rel_vfs(&eff_path) {
+            options.dest_dir.join(&eff_path)
+        } else {
+            match sanitize_extract_path(&options.dest_dir, &eff_path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        };
+        let depth = eff_path.bytes().filter(|&b| b == b'/').count();
+        dirs.push((depth, target, mtime));
+    }
+    // Deepest directories first so parent mtimes are restored last.
+    dirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, path, mtime) in dirs {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(f) = fs::File::open(&path) {
+                set_file_mtime_safe(&f, Some(mtime));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            if let Ok(f) = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&path)
+            {
+                set_file_mtime_safe(&f, Some(mtime));
+            }
+        }
+    }
+}
+
 pub fn set_file_mtime_safe(file: &File, modified_unix: Option<i64>) {
     let Some(secs) = modified_unix else {
         return;

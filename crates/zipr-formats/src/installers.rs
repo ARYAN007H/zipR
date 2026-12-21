@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use flate2::{Decompress, FlushDecompress, Status};
@@ -29,7 +30,13 @@ enum SpanKind {
         sectors: Vec<u32>,
         size: usize,
         sector_size: usize,
-        is_mini: bool,
+    },
+    MsiMiniChain {
+        mini_sectors: Vec<u32>,
+        root_sectors: Arc<[u32]>,
+        size: usize,
+        sector_size: usize,
+        mini_sector_size: usize,
     },
     SyntheticText(Vec<u8>),
     Szdd,
@@ -131,17 +138,39 @@ impl ArchiveContainer for InstallerContainer {
                 sectors,
                 size,
                 sector_size,
-                is_mini,
             } => {
-                if *is_mini {
-                    return Err(ZiprError::UnsupportedFormat(
-                        "CFB mini-stream requires root mini-FAT extraction".into(),
-                    ));
-                }
                 let mut acc = Vec::with_capacity((*size).min(32 * 1024 * 1024));
                 for &sec in sectors {
                     let off = (sec as usize).saturating_add(1).saturating_mul(*sector_size);
                     let end = off.saturating_add(*sector_size).min(bytes.len());
+                    if off < bytes.len() {
+                        acc.extend_from_slice(&bytes[off..end]);
+                    }
+                }
+                acc.truncate(*size);
+                acc
+            }
+            SpanKind::MsiMiniChain {
+                mini_sectors,
+                root_sectors,
+                size,
+                sector_size,
+                mini_sector_size,
+            } => {
+                let mut acc = Vec::with_capacity((*size).min(16 * 1024 * 1024));
+                let minis_per_sec = (*sector_size / (*mini_sector_size).max(1)).max(1);
+                for &msec in mini_sectors {
+                    let m = msec as usize;
+                    let root_idx = m / minis_per_sec;
+                    let intra = (m % minis_per_sec) * (*mini_sector_size);
+                    let Some(&rsec) = root_sectors.get(root_idx) else {
+                        break;
+                    };
+                    let off = (rsec as usize)
+                        .saturating_add(1)
+                        .saturating_mul(*sector_size)
+                        .saturating_add(intra);
+                    let end = off.saturating_add(*mini_sector_size).min(bytes.len());
                     if off < bytes.len() {
                         acc.extend_from_slice(&bytes[off..end]);
                     }
@@ -672,27 +701,126 @@ fn parse_rpm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     Ok((entries, spans))
 }
 
+const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFB_FREE_SECT: u32 = 0xFFFF_FFFF;
+
+fn follow_cfb_chain(fat: &[u32], start: u32, max_steps: usize) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start;
+    while cur < 0xFFFF_FFFA && chain.len() < max_steps && visited.insert(cur) {
+        chain.push(cur);
+        match fat.get(cur as usize).copied() {
+            Some(next) if next != CFB_END_OF_CHAIN && next != CFB_FREE_SECT => cur = next,
+            _ => break,
+        }
+    }
+    chain
+}
+
+fn cfb_sector_slice(bytes: &[u8], sec: u32, sector_size: usize) -> Option<&[u8]> {
+    let off = (sec as usize).checked_add(1)?.checked_mul(sector_size)?;
+    let end = off.checked_add(sector_size)?;
+    bytes.get(off..end)
+}
+
 fn parse_cfb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     if bytes.len() < 512 || &bytes[0..8] != b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
         return Err(ZiprError::CorruptHeader("missing CFB/MSI magic header".into()));
     }
     let sector_shift = u16::from_le_bytes([bytes[30], bytes[31]]) as u32;
     let sector_size = 1usize << sector_shift.clamp(9, 12);
-    let first_dir_sec = u32::from_le_bytes(bytes[48..52].try_into().expect("4")) as usize;
-    let dir_off = first_dir_sec.saturating_add(1).saturating_mul(sector_size);
-    let mut entries = Vec::new();
-    let mut spans = Vec::new();
+    let mini_shift = u16::from_le_bytes([bytes[32], bytes[33]]) as u32;
+    let mini_sector_size = 1usize << mini_shift.clamp(6, 9);
+    let num_fat = u32::from_le_bytes(bytes[44..48].try_into().expect("4")) as usize;
+    let first_dir_sec = u32::from_le_bytes(bytes[48..52].try_into().expect("4"));
+    let mini_cutoff = u32::from_le_bytes(bytes[56..60].try_into().expect("4")) as usize;
+    let first_mini_fat = u32::from_le_bytes(bytes[60..64].try_into().expect("4"));
+    let num_mini_fat = u32::from_le_bytes(bytes[64..68].try_into().expect("4")) as usize;
+    let first_difat = u32::from_le_bytes(bytes[68..72].try_into().expect("4"));
+    let num_difat = u32::from_le_bytes(bytes[72..76].try_into().expect("4")) as usize;
 
-    if dir_off.checked_add(128).is_some_and(|end| end <= bytes.len()) {
-        let mut cursor = dir_off;
-        while cursor.checked_add(128).is_some_and(|end| end <= bytes.len()) && entries.len() < 1024 {
-            let rec = &bytes[cursor..cursor + 128];
-            let name_len = u16::from_le_bytes([rec[64], rec[65]]) as usize;
+    let max_sectors = bytes.len() / sector_size;
+    // Collect DIFAT entries (first 109 in header + linked DIFAT sectors).
+    let mut difat = Vec::with_capacity(num_fat.min(max_sectors));
+    for i in 0..109 {
+        let off = 76 + i * 4;
+        let sec = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4"));
+        if sec != CFB_FREE_SECT && sec < 0xFFFF_FFFA {
+            difat.push(sec);
+        }
+    }
+    let mut cur_difat = first_difat;
+    let mut seen_difat = HashSet::new();
+    for _ in 0..num_difat.min(max_sectors) {
+        if cur_difat >= 0xFFFF_FFFA || !seen_difat.insert(cur_difat) {
+            break;
+        }
+        let Some(sec_bytes) = cfb_sector_slice(bytes, cur_difat, sector_size) else {
+            break;
+        };
+        let entries_per_sec = (sector_size / 4).saturating_sub(1);
+        for i in 0..entries_per_sec {
+            let sec = u32::from_le_bytes(sec_bytes[i * 4..i * 4 + 4].try_into().expect("4"));
+            if sec != CFB_FREE_SECT && sec < 0xFFFF_FFFA {
+                difat.push(sec);
+            }
+        }
+        let next_off = entries_per_sec * 4;
+        cur_difat = u32::from_le_bytes(sec_bytes[next_off..next_off + 4].try_into().expect("4"));
+    }
+
+    // Build full FAT table.
+    let mut fat = Vec::with_capacity(difat.len().saturating_mul(sector_size / 4).min(max_sectors * 2));
+    for &fsec in difat.iter().take(num_fat.max(difat.len()).min(max_sectors)) {
+        let Some(sec_bytes) = cfb_sector_slice(bytes, fsec, sector_size) else {
+            break;
+        };
+        for chunk in sec_bytes.chunks_exact(4) {
+            fat.push(u32::from_le_bytes(chunk.try_into().expect("4")));
+        }
+    }
+
+    // Build mini-FAT table (for streams smaller than mini_cutoff).
+    let mut mini_fat = Vec::new();
+    if first_mini_fat < 0xFFFF_FFFA && num_mini_fat > 0 {
+        for msec in follow_cfb_chain(&fat, first_mini_fat, num_mini_fat.min(max_sectors)) {
+            if let Some(sec_bytes) = cfb_sector_slice(bytes, msec, sector_size) {
+                for chunk in sec_bytes.chunks_exact(4) {
+                    mini_fat.push(u32::from_le_bytes(chunk.try_into().expect("4")));
+                }
+            }
+        }
+    }
+
+    // Walk directory sectors via FAT chain (falling back to single start sector if FAT empty).
+    let dir_sectors = if fat.is_empty() {
+        vec![first_dir_sec]
+    } else {
+        follow_cfb_chain(&fat, first_dir_sec, max_sectors.max(1))
+    };
+
+    struct RawDirRec {
+        name: String,
+        obj_type: u8,
+        start_sec: u32,
+        stream_size: usize,
+    }
+    let mut records = Vec::new();
+    let mut root_start_sec: Option<u32> = None;
+    for dsec in dir_sectors {
+        let Some(sec_bytes) = cfb_sector_slice(bytes, dsec, sector_size) else {
+            break;
+        };
+        for rec in sec_bytes.chunks_exact(128) {
+            if records.len() >= 65_536 {
+                break;
+            }
             let obj_type = rec[66];
             if obj_type == 0 {
-                cursor += 128;
                 continue;
             }
+            let name_len = u16::from_le_bytes([rec[64], rec[65]]) as usize;
             let u16_count = name_len.min(64) / 2;
             let mut chars = Vec::with_capacity(u16_count);
             for i in 0..u16_count {
@@ -704,21 +832,79 @@ fn parse_cfb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
             }
             let name = String::from_utf16_lossy(&chars);
             let start_sec = u32::from_le_bytes(rec[116..120].try_into().expect("4"));
-            let stream_size = u32::from_le_bytes(rec[120..124].try_into().expect("4")) as usize;
-            let is_dir = obj_type == 1 || obj_type == 5;
-            if !name.is_empty() {
-                let mut e = VfsEntry::from_raw_path(entries.len() as u64, &name, is_dir);
-                e.size = if is_dir { 0 } else { stream_size as u64 };
-                e.packed_size = e.size;
-                entries.push(e);
-                spans.push(SpanKind::MsiFatChain {
-                    sectors: vec![start_sec],
-                    size: stream_size,
-                    sector_size,
-                    is_mini: stream_size < 4096,
-                });
+            let stream_size = if sector_size >= 4096 {
+                usize::try_from(u64::from_le_bytes(rec[120..128].try_into().expect("8")))
+                    .unwrap_or(0)
+            } else {
+                u32::from_le_bytes(rec[120..124].try_into().expect("4")) as usize
+            };
+            if obj_type == 5 {
+                root_start_sec = Some(start_sec);
             }
-            cursor += 128;
+            records.push(RawDirRec {
+                name,
+                obj_type,
+                start_sec,
+                stream_size,
+            });
+        }
+    }
+
+    let root_sectors: Arc<[u32]> = if let Some(rsec) = root_start_sec
+        && rsec < 0xFFFF_FFFA
+    {
+        let chain = if fat.is_empty() {
+            vec![rsec]
+        } else {
+            follow_cfb_chain(&fat, rsec, max_sectors.max(1))
+        };
+        Arc::from(chain)
+    } else {
+        Arc::from(Vec::new())
+    };
+
+    let cutoff = if mini_cutoff == 0 { 4096 } else { mini_cutoff };
+    let mut entries = Vec::with_capacity(records.len());
+    let mut spans = Vec::with_capacity(records.len());
+    for r in records {
+        if r.name.is_empty() {
+            continue;
+        }
+        let is_dir = r.obj_type == 1 || r.obj_type == 5;
+        let mut e = VfsEntry::from_raw_path(entries.len() as u64, &r.name, is_dir);
+        e.size = if is_dir { 0 } else { r.stream_size as u64 };
+        e.packed_size = e.size;
+        entries.push(e);
+        if is_dir || r.stream_size == 0 || r.start_sec >= 0xFFFF_FFFA {
+            spans.push(SpanKind::MsiFatChain {
+                sectors: Vec::new(),
+                size: 0,
+                sector_size,
+            });
+        } else if r.stream_size < cutoff && !mini_fat.is_empty() && !root_sectors.is_empty() {
+            let mini_sectors = follow_cfb_chain(
+                &mini_fat,
+                r.start_sec,
+                root_sectors.len().saturating_mul(sector_size / mini_sector_size).max(1),
+            );
+            spans.push(SpanKind::MsiMiniChain {
+                mini_sectors,
+                root_sectors: Arc::clone(&root_sectors),
+                size: r.stream_size,
+                sector_size,
+                mini_sector_size,
+            });
+        } else {
+            let sectors = if fat.is_empty() {
+                vec![r.start_sec]
+            } else {
+                follow_cfb_chain(&fat, r.start_sec, max_sectors.max(1))
+            };
+            spans.push(SpanKind::MsiFatChain {
+                sectors,
+                size: r.stream_size,
+                sector_size,
+            });
         }
     }
     Ok((entries, spans))

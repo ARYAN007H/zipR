@@ -20,7 +20,7 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_path, prepare_extract_targets, set_file_mtime_safe,
+    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_with_path, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -1612,6 +1612,7 @@ impl ArchiveContainer for ZiprContainer {
                 .collect::<Result<Vec<()>>>()?;
         }
 
+        restore_dir_mtimes(self.entries(), options);
         Ok(ExtractSummary {
             files_extracted: files_extracted.load(Ordering::Relaxed),
             dirs_created,

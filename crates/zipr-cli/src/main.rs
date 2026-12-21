@@ -439,30 +439,106 @@ fn main() -> Result<()> {
                     && std::io::stdin().is_terminal()
                     && std::io::stderr().is_terminal()
                 {
-                    let has_existing = container.entries().iter().any(|e| {
-                        !e.is_dir
-                            && !e.is_symlink
-                            && zipr_core::sanitize_extract_path(&dest, &e.path)
-                                .map(|p| p.exists())
-                                .unwrap_or(false)
-                    });
-                    if has_existing {
-                        use std::io::Write;
-                        eprint!(
-                            "Existing file(s) found in '{}'. [y]es overwrite all / [n]o skip existing / [r]ename all: ",
-                            dest.display()
-                        );
-                        let _ = std::io::stderr().flush();
-                        let mut ans = String::new();
-                        let _ = std::io::stdin().read_line(&mut ans);
-                        opts.conflict = match ans.trim().to_ascii_lowercase().as_str() {
-                            "y" | "yes" | "a" | "all" => ConflictPolicy::Overwrite,
-                            "r" | "rename" => ConflictPolicy::Rename,
-                            _ => ConflictPolicy::Skip,
+                    use std::io::Write;
+                    let selected_filter: Option<std::collections::HashSet<u64>> =
+                        opts.selected_ids.as_ref().map(|v| v.iter().copied().collect());
+                    let mut overwrite_ids = Vec::new();
+                    let mut rename_ids = Vec::new();
+                    let mut skip_ids = Vec::new();
+                    let mut clean_ids = Vec::new();
+                    let mut sticky: Option<ConflictPolicy> = None;
+
+                    for e in container.entries() {
+                        if let Some(ref fset) = selected_filter
+                            && !fset.contains(&e.id)
+                        {
+                            continue;
+                        }
+                        if e.is_dir {
+                            clean_ids.push(e.id);
+                            continue;
+                        }
+                        if e.is_symlink {
+                            continue;
+                        }
+                        let eff_path = if opts.strip_components > 0 {
+                            let norm = zipr_core::normalize_vfs_path(&e.path);
+                            match zipr_core::strip_vfs_components(&norm, opts.strip_components) {
+                                Some(s) => s,
+                                None => continue,
+                            }
+                        } else {
+                            e.path.clone()
                         };
+                        let exists = zipr_core::sanitize_extract_path(&dest, &eff_path)
+                            .map(|p| p.exists())
+                            .unwrap_or(false);
+                        if !exists {
+                            clean_ids.push(e.id);
+                            continue;
+                        }
+                        let decision = if let Some(pol) = sticky {
+                            pol
+                        } else {
+                            eprint!(
+                                "Replace '{}'? [y]es / [n]o / [A]ll / [N]one / [r]ename / [R]ename all: ",
+                                sanitize_terminal_text(&eff_path, false)
+                            );
+                            let _ = std::io::stderr().flush();
+                            let mut ans = String::new();
+                            let _ = std::io::stdin().read_line(&mut ans);
+                            match ans.trim() {
+                                "y" | "yes" | "Y" => ConflictPolicy::Overwrite,
+                                "A" | "all" => {
+                                    sticky = Some(ConflictPolicy::Overwrite);
+                                    ConflictPolicy::Overwrite
+                                }
+                                "N" | "none" => {
+                                    sticky = Some(ConflictPolicy::Skip);
+                                    ConflictPolicy::Skip
+                                }
+                                "r" | "rename" => ConflictPolicy::Rename,
+                                "R" => {
+                                    sticky = Some(ConflictPolicy::Rename);
+                                    ConflictPolicy::Rename
+                                }
+                                _ => ConflictPolicy::Skip,
+                            }
+                        };
+                        match decision {
+                            ConflictPolicy::Overwrite => overwrite_ids.push(e.id),
+                            ConflictPolicy::Rename => rename_ids.push(e.id),
+                            ConflictPolicy::Skip => skip_ids.push(e.id),
+                        }
                     }
+
+                    let mut total = zipr_core::ExtractSummary {
+                        skipped: skip_ids.len() as u64,
+                        ..Default::default()
+                    };
+                    let t_start = Instant::now();
+                    for (policy, ids) in [
+                        (ConflictPolicy::Skip, clean_ids),
+                        (ConflictPolicy::Overwrite, overwrite_ids),
+                        (ConflictPolicy::Rename, rename_ids),
+                    ] {
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        let mut pass_opts = opts.clone();
+                        pass_opts.conflict = policy;
+                        pass_opts.selected_ids = Some(ids);
+                        let s = container.extract_to(&pass_opts, None)?;
+                        total.files_extracted += s.files_extracted;
+                        total.dirs_created += s.dirs_created;
+                        total.bytes_written += s.bytes_written;
+                        total.skipped += s.skipped;
+                    }
+                    total.elapsed_ms = t_start.elapsed().as_millis() as u64;
+                    total
+                } else {
+                    container.extract_to(&opts, None)?
                 }
-                container.extract_to(&opts, None)?
             };
 
             println!(

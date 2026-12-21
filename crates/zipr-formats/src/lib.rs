@@ -3710,4 +3710,224 @@ mod chaos_and_security_tests {
         let sg9 = pack_directory(&src, &g9, PackFormat::TarGz(9)).unwrap();
         assert!(sg9.packed_bytes <= sg1.packed_bytes, "tar.gz -9 should be <= -1");
     }
+
+    #[test]
+    fn detect_lzh_magic_works_and_rejects_short_arj_false_positive() {
+        let mut lzh = vec![0u8; 32];
+        lzh[2..7].copy_from_slice(b"-lh5-");
+        assert_eq!(detect_format(&lzh, Some("archive.bin")).unwrap(), FormatId::Lzh);
+
+        let fake_arj = vec![0x60, 0xEA, 0x10, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
+        assert_ne!(detect_format(&fake_arj, Some("random.bin")).ok(), Some(FormatId::Arj));
+    }
+
+    #[test]
+    fn ntfs_usa_fixup_restores_sector_tail_and_prefers_win32_name() {
+        let mut img = vec![0u8; 4096 * 4];
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[11..13].copy_from_slice(&512u16.to_le_bytes()); // bytes/sec
+        img[13] = 8; // sec/clus -> 4096 cluster size
+        img[48..56].copy_from_slice(&1u64.to_le_bytes()); // MFT at cluster 1 (offset 4096)
+        img[64] = (-10i8) as u8; // record_size = 1024
+
+        let rec = &mut img[4096..5120];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // USA offset
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // USN + 2 sector fixups
+        rec[20..22].copy_from_slice(&64u16.to_le_bytes()); // first attr offset
+        rec[22..24].copy_from_slice(&0x01u16.to_le_bytes()); // in-use file
+        // USA: USN = 0x1234, sector 0 original tail = b"OK", sector 1 original tail = b"HI"
+        rec[48..50].copy_from_slice(&0x1234u16.to_le_bytes());
+        rec[50..52].copy_from_slice(b"OK");
+        rec[52..54].copy_from_slice(b"HI");
+        rec[510..512].copy_from_slice(&0x1234u16.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&0x1234u16.to_le_bytes());
+
+        // Attr 1: DOS $FILE_NAME (namespace 2) at offset 64, len 104
+        let a1 = 64usize;
+        rec[a1..a1 + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[a1 + 4..a1 + 8].copy_from_slice(&104u32.to_le_bytes());
+        rec[a1 + 8] = 0; // resident
+        rec[a1 + 20..a1 + 22].copy_from_slice(&24u16.to_le_bytes());
+        let fn1 = a1 + 24;
+        rec[fn1 + 64] = 5;
+        rec[fn1 + 65] = 2; // DOS namespace
+        for (i, ch) in "SHORT".encode_utf16().enumerate() {
+            rec[fn1 + 66 + i * 2..fn1 + 68 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        // Attr 2: Win32 $FILE_NAME (namespace 1) at offset 168, len 112
+        let a2 = 168usize;
+        rec[a2..a2 + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[a2 + 4..a2 + 8].copy_from_slice(&112u32.to_le_bytes());
+        rec[a2 + 8] = 0;
+        rec[a2 + 20..a2 + 22].copy_from_slice(&24u16.to_le_bytes());
+        let fn2 = a2 + 24;
+        rec[fn2 + 64] = 9;
+        rec[fn2 + 65] = 1; // Win32 namespace
+        for (i, ch) in "hello.txt".encode_utf16().enumerate() {
+            rec[fn2 + 66 + i * 2..fn2 + 68 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        // Attr 3: Resident $DATA crossing byte 510..512! Starts at 280, content at 304, len 210 -> ends at 514.
+        let a3 = 280usize;
+        let payload: Vec<u8> = (0..210).map(|i| (i % 251) as u8).collect();
+        let mut expected = payload.clone();
+        // Original bytes at rec[510..512] correspond to payload[206..208] -> restored from USA b"OK"
+        expected[206..208].copy_from_slice(b"OK");
+        rec[a3..a3 + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[a3 + 4..a3 + 8].copy_from_slice(&240u32.to_le_bytes());
+        rec[a3 + 8] = 0;
+        rec[a3 + 16..a3 + 20].copy_from_slice(&210u32.to_le_bytes());
+        rec[a3 + 20..a3 + 22].copy_from_slice(&24u16.to_le_bytes());
+        rec[a3 + 24..a3 + 24 + 210].copy_from_slice(&payload);
+        // Re-stamp USN marker at sector boundary after copying payload.
+        rec[510..512].copy_from_slice(&0x1234u16.to_le_bytes());
+        // End marker
+        rec[520..524].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let src = ArchiveSource::from_bytes("disk.ntfs", img);
+        let c = disk_fs::DiskImageContainer::open(FormatId::Ntfs, src).unwrap();
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].name, "hello.txt");
+        let got = c.read_entry_bytes(0, None, None).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn android_sparse_rejects_zero_block_or_tiny_header() {
+        let mut bad = vec![0u8; 40];
+        bad[0..4].copy_from_slice(b"\x3A\xFF\x26\xED");
+        bad[8..10].copy_from_slice(&28u16.to_le_bytes());
+        bad[12..16].copy_from_slice(&0u32.to_le_bytes()); // blk_sz = 0
+        let src = ArchiveSource::from_bytes("bad.simg", bad);
+        assert!(disk_fs::DiskImageContainer::open(FormatId::Sparse, src).is_err());
+    }
+
+    #[test]
+    fn cfb_follows_real_fat_and_mini_fat_chains() {
+        // Construct minimal 512-byte-sector CFB file:
+        // Header (sector -1)
+        // Sector 0: FAT
+        // Sector 1: Directory (Root Entry + "mini" stream <4096 + "big" stream >=4096)
+        // Sector 2..10: "big" stream (non-contiguous chain: 2 -> 4 -> 3 -> EOC, 1400 bytes? Use 4200 bytes > 4096 cutoff)
+        //   Wait: 9 sectors = 4608 bytes >= 4096 cutoff; chain 2 -> 10 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> EOC
+        // Sector 11: mini-FAT (maps mini sector 0 -> 2 -> 1 -> EOC)
+        // Sector 12: Root mini-stream container (holds 3 mini sectors at 0, 64, 128)
+        let sec_sz = 512usize;
+        let total_secs = 13usize;
+        let mut buf = vec![0xFFu8; (total_secs + 1) * sec_sz];
+        // Header
+        buf[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        buf[30..32].copy_from_slice(&9u16.to_le_bytes()); // 512
+        buf[32..34].copy_from_slice(&6u16.to_le_bytes()); // 64
+        buf[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat = 1
+        buf[48..52].copy_from_slice(&1u32.to_le_bytes()); // first_dir_sec = 1
+        buf[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini_cutoff
+        buf[60..64].copy_from_slice(&11u32.to_le_bytes()); // first_mini_fat = 11
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // num_mini_fat = 1
+        buf[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // first_difat = EOC
+        buf[72..76].copy_from_slice(&0u32.to_le_bytes()); // num_difat = 0
+        buf[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = sector 0
+
+        let put_u32 = |b: &mut [u8], sec: usize, idx: usize, val: u32| {
+            let off = (sec + 1) * sec_sz + idx * 4;
+            b[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        // FAT entries
+        put_u32(&mut buf, 0, 0, 0xFFFF_FFFD); // FATSECT
+        put_u32(&mut buf, 0, 1, 0xFFFF_FFFE); // Dir EOC
+        // Non-contiguous chain for "big": 2 -> 10 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> EOC
+        let chain = [2u32, 10, 3, 4, 5, 6, 7, 8, 9];
+        for w in chain.windows(2) {
+            put_u32(&mut buf, 0, w[0] as usize, w[1]);
+        }
+        put_u32(&mut buf, 0, 9, 0xFFFF_FFFE);
+        put_u32(&mut buf, 0, 11, 0xFFFF_FFFE); // mini-FAT EOC
+        put_u32(&mut buf, 0, 12, 0xFFFF_FFFE); // Root mini-stream EOC
+
+        // Write directory records into sector 1
+        let write_dir = |b: &mut [u8], slot: usize, name: &str, obj_type: u8, start: u32, size: u32| {
+            let off = (1 + 1) * sec_sz + slot * 128;
+            let u16s: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            for (i, ch) in u16s.iter().enumerate() {
+                b[off + i * 2..off + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            b[off + 64..off + 66].copy_from_slice(&((u16s.len() * 2) as u16).to_le_bytes());
+            b[off + 66] = obj_type;
+            b[off + 116..off + 120].copy_from_slice(&start.to_le_bytes());
+            b[off + 120..off + 124].copy_from_slice(&size.to_le_bytes());
+        };
+        let big_expected: Vec<u8> = (0..4200usize).map(|i| (i % 253) as u8).collect();
+        for (i, &sec) in chain.iter().enumerate() {
+            let dst = (sec as usize + 1) * sec_sz;
+            let src_start = i * sec_sz;
+            if src_start < big_expected.len() {
+                let take = (big_expected.len() - src_start).min(sec_sz);
+                buf[dst..dst + take].copy_from_slice(&big_expected[src_start..src_start + take]);
+            }
+        }
+        // Mini-FAT chain: 0 -> 2 -> 1 -> EOC
+        put_u32(&mut buf, 11, 0, 2);
+        put_u32(&mut buf, 11, 2, 1);
+        put_u32(&mut buf, 11, 1, 0xFFFF_FFFE);
+        let mini_expected = b"Hello from a non-contiguous CFB mini-FAT chain across 3 mini sectors! 1234567890ABCDEFGHIJ";
+        let root_off = (12 + 1) * sec_sz;
+        buf[root_off..root_off + 64].copy_from_slice(&mini_expected[..64]);
+        buf[root_off + 128..root_off + 128 + (mini_expected.len() - 64)].copy_from_slice(&mini_expected[64..]);
+
+        write_dir(&mut buf, 0, "Root Entry", 5, 12, 192);
+        write_dir(&mut buf, 1, "big", 2, 2, big_expected.len() as u32);
+        write_dir(&mut buf, 2, "mini", 2, 0, mini_expected.len() as u32);
+        buf[(1 + 1) * sec_sz + 3 * 128 + 66] = 0;
+
+        let src = ArchiveSource::from_bytes("test.msi", buf);
+        let c = installers::InstallerContainer::open(FormatId::MsiCom, src).unwrap();
+        let big_entry = c.entries().iter().find(|e| e.name == "big").unwrap();
+        assert_eq!(c.read_entry_bytes(big_entry.id, None, None).unwrap(), big_expected);
+        let mini_entry = c.entries().iter().find(|e| e.name == "mini").unwrap();
+        assert_eq!(c.read_entry_bytes(mini_entry.id, None, None).unwrap(), mini_expected);
+    }
+
+    #[test]
+    fn dir_mtime_and_sevenz_mtime_preserved_after_extract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let sub = src.join("dir_a");
+        fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join("note.txt");
+        fs::write(&file_path, b"mtime test payload").unwrap();
+        let target_ts = 1_650_000_000i64;
+        let f = fs::File::open(&file_path).unwrap();
+        zipr_core::set_file_mtime_safe(&f, Some(target_ts));
+        drop(f);
+        #[cfg(unix)]
+        if let Ok(df) = fs::File::open(&sub) {
+            zipr_core::set_file_mtime_safe(&df, Some(target_ts));
+        }
+
+        let reg = ZiprRegistry::default();
+        let sz_path = tmp.path().join("meta.7z");
+        pack_directory(&src, &sz_path, PackFormat::SevenZ).unwrap();
+        let c = reg.open_path(&sz_path, None).unwrap();
+        let note = c.entries().iter().find(|e| e.name == "note.txt").unwrap();
+        assert!(note.modified_unix.is_some(), "7z entry should expose mtime");
+
+        let out = tmp.path().join("out_tar");
+        let tar_path = tmp.path().join("meta.tar");
+        pack_directory(&src, &tar_path, PackFormat::Tar).unwrap();
+        let tc = reg.open_path(&tar_path, None).unwrap();
+        tc.extract_to(&ExtractOptions::new(&out), None).unwrap();
+        #[cfg(unix)]
+        {
+            let got = fs::metadata(out.join("dir_a"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            assert!((got - target_ts).abs() <= 2, "dir mtime {got} != {target_ts}");
+        }
+    }
 }
