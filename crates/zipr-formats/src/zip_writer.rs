@@ -593,6 +593,11 @@ fn stream_large_file_deflate_parallel(
     let mut read_scratch = vec![0u8; PARALLEL_DEFLATE_BLOCK_BYTES];
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
     let mut spare_pool: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
+    // Reuse zlib-rs `Compress` contexts across ALL batches instead of allocating
+    // `batch_blocks` hash tables per megabyte (cuts RSS from >300 MiB to ~20 MiB).
+    let comp_pool: std::sync::Mutex<Vec<Compress>> =
+        std::sync::Mutex::new(Vec::with_capacity(batch_blocks));
+    let mut out_pool: Vec<Vec<u8>> = Vec::with_capacity(batch_blocks);
 
     loop {
         batch.clear();
@@ -639,33 +644,48 @@ fn stream_large_file_deflate_parallel(
         let batch_is_final = next_block.is_empty();
         let last_idx = batch.len() - 1;
 
-        let encoded: Vec<Result<(crc32fast::Hasher, Vec<u8>)>> = batch
-            .par_iter()
-            .enumerate()
-            .map_init(
-                || (Compress::new(flate_level, false), Vec::<u8>::with_capacity(256 * 1024)),
-                |(comp, _scratch), (idx, blk)| -> Result<(crc32fast::Hasher, Vec<u8>)> {
-                    let mut ch = crc32fast::Hasher::new();
-                    ch.update(blk);
-                    let mut out = Vec::with_capacity(blk.len() / 2 + 64);
-                    compress_independent_deflate_block(
-                        blk,
-                        batch_is_final && idx == last_idx,
-                        comp,
-                        &mut out,
-                    )?;
-                    Ok((ch, out))
-                },
-            )
+        // Hand each block a reusable output Vec so nothing allocates inside Rayon.
+        let mut jobs: Vec<(Vec<u8>, Vec<u8>)> = batch
+            .drain(..)
+            .map(|blk| {
+                let out = out_pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(PARALLEL_DEFLATE_BLOCK_BYTES / 2 + 64));
+                (blk, out)
+            })
             .collect();
 
-        for (blk, item) in batch.drain(..).zip(encoded) {
-            let (ch, out) = item?;
+        let encoded: Vec<Result<(crc32fast::Hasher, Vec<u8>, Vec<u8>)>> = jobs
+            .par_iter_mut()
+            .enumerate()
+            .map(|(idx, (blk, out))| -> Result<(crc32fast::Hasher, Vec<u8>, Vec<u8>)> {
+                let mut ch = crc32fast::Hasher::new();
+                ch.update(blk);
+                let mut comp = comp_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .unwrap_or_else(|| Compress::new(flate_level, false));
+                let res = compress_independent_deflate_block(
+                    blk,
+                    batch_is_final && idx == last_idx,
+                    &mut comp,
+                    out,
+                );
+                comp_pool.lock().unwrap_or_else(|e| e.into_inner()).push(comp);
+                res?;
+                Ok((ch, std::mem::take(blk), std::mem::take(out)))
+            })
+            .collect();
+
+        for item in encoded {
+            let (ch, blk, out) = item?;
             hasher.combine(&ch);
             *raw_size += blk.len() as u64;
             w.write_all(&out)?;
             packed_total += out.len() as u64;
             spare_pool.push(blk);
+            out_pool.push(out);
         }
         if batch_is_final {
             break;
