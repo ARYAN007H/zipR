@@ -20,7 +20,7 @@ use zipr_codecs::{
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe,
+    OutputCacheFlusher, has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -1970,7 +1970,20 @@ impl ArchiveContainer for ZiprContainer {
                         )));
                     }
                     bomb_guard.record_bytes(take as u64)?;
-                    f.write_all(&slice[..take])?;
+                    let mut out_flusher = OutputCacheFlusher::new();
+                    if take as u64 >= out_flusher.threshold() {
+                        let step = out_flusher.window() as usize;
+                        let mut pos = 0usize;
+                        while pos < take {
+                            let end = (pos + step).min(take);
+                            f.write_all(&slice[pos..end])?;
+                            out_flusher.record_write(&f, (end - pos) as u64);
+                            pos = end;
+                        }
+                        out_flusher.finish(&f);
+                    } else {
+                        f.write_all(&slice[..take])?;
+                    }
                     written_total = take as u64;
                 } else {
                     let mut hasher = if options.verify_checksums {
@@ -1978,7 +1991,8 @@ impl ArchiveContainer for ZiprContainer {
                     } else {
                         None
                     };
-                    let large_archive = self.source.len() >= 128 * 1024 * 1024;
+                    let large_archive = should_drop_source_cache(self.source.len(), meta.size as usize);
+                    let mut out_flusher = OutputCacheFlusher::new();
                     let use_parallel =
                         meta.chunk_indices.len() >= 4 && rayon::current_num_threads() > 1;
                     if use_parallel {
@@ -2061,6 +2075,7 @@ impl ArchiveContainer for ZiprContainer {
                                 }
                                 bomb_guard.record_bytes(take as u64)?;
                                 f.write_all(&chunk_slice[..take])?;
+                                out_flusher.record_write(&f, take as u64);
                                 if let Some((off, len)) = release_range {
                                     self.source.advise_dontneed(off, len);
                                 }
@@ -2121,6 +2136,7 @@ impl ArchiveContainer for ZiprContainer {
                             }
                             bomb_guard.record_bytes(take as u64)?;
                             f.write_all(&chunk_slice[..take])?;
+                            out_flusher.record_write(&f, take as u64);
                             if let Some((off, len)) = release_range {
                                 self.source.advise_dontneed(off, len);
                             }
@@ -2128,6 +2144,8 @@ impl ArchiveContainer for ZiprContainer {
                             written_total += take as u64;
                         }
                     }
+
+                    out_flusher.finish(&f);
 
                     if options.verify_checksums {
                         if rem > 0 {

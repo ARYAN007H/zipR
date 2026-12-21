@@ -2,7 +2,15 @@
 
 All notable changes to **zipR** by **ARYAN007H**.
 
-## `0.1.0` (Latest `main` — Waves 1–13)
+## `0.1.0` (Latest `main` — Waves 1–20)
+
+### Recent Highlights (Waves 15–20)
+- **Wave 20 (Low-RAM Output Cache & Streaming Input Advise)**: Added pipelined Linux `OutputCacheFlusher` (`sync_file_range` + `POSIX_FADV_DONTNEED`, auto-tuning aggressively inside tight cgroup v2 memory limits) + `DropCacheBufWriter` + `AdvisingSliceReader` for streaming compressed `.zip` entries + cached `page_size`, keeping both input `mmap` and dirty output cache bounded under strict `MemoryMax=128M, MemorySwapMax=0` limits with zero overhead on normal 1 GiB workloads. Added CLI `after_help` alias guide and swapped-argument hint on `zipr a`.
+- **Wave 19 (SSD-Speed Parallel Pipelines & 7-Zip-Style CLI Aliases)**: Added parallel 1 MiB independent-block Deflate for large `.zip` files (fixed 1 MiB/batch `spare_pool` leak, dropping `RssAnon` `335.1 → 14.9 MiB`), parallel multi-chunk `.zipr` extraction with single-pass `file_blake3` (`2.50 GiB` JSONL extract `7.83s → 2.36s` / `1,086.5 MiB/s`), zero-copy `Store` chunks, page-aligned `MADV_DONTNEED`, and short aliases (`x`/`e`, `a`/`add`/`c`, `l`/`ls`, `t`/`test`/`v`, `p`/`cat`, `b`, `f`) with extension-based format auto-detection.
+- **Wave 18 (Zip-Bomb Hardening & `ZRL4` Raw LZ4 Blocks)**: Blocked recursive `42.zip` bombs (0 bytes written), cleaned up newly created partial bomb files even under `-y`, added `--max-ratio 0` guidance, and introduced `ZRL4` raw LZ4 block chunks in `.zipr` (`5.8×` faster JSON extract vs legacy frame format).
+- **Waves 15–17 (Syscall/Cache Speedups, Split Volumes & Fuzzing)**: Eliminated `ConflictPolicy::Skip` `statx` probes + Linux `fchmod`, parallelized 3,000-file `.tar` extraction (`0.127s → 0.058s`), added 32 MiB shared-chunk pre-decode cache, zero-copy mmap `Store`, multi-volume `.001+` split assembly, honest RAR4 `m1..m5` diagnostics, and standalone `fuzz/` targets.
+
+## `0.1.0` (Waves 1–13)
 
 ### New Features & Performance
 - **Zero-disk `verify_all`**: Added container-specific streaming/parallel integrity verification across `CompoundTarContainer`, `SingleStreamContainer`, `TarContainer`, `ZipContainer` (Rayon CRC32 + cached `ZipArchive`), `SevenZContainer` (single-pass per solid block), and `ZiprContainer` (parallel unique-chunk AEAD/BLAKE3 + multi-chunk file BLAKE3).

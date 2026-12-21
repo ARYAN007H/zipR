@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lru::LruCache;
 use memmap2::Mmap;
@@ -106,8 +106,7 @@ impl ArchiveSource {
             let end = offset.saturating_add(len).min(total);
             // SAFETY: `mmap` is a read-only file-backed mapping, so MADV_DONTNEED only
             // drops clean cached pages (never discards data or alters contents).
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            let page = if page_size > 0 { page_size as usize } else { 4096 };
+            let page = cached_page_size();
             let start_aligned = offset.div_ceil(page).saturating_mul(page);
             let end_aligned = (end / page).saturating_mul(page);
             if end_aligned > start_aligned {
@@ -1030,9 +1029,360 @@ pub fn write_safe_file(target: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[inline]
+fn cached_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { ps as usize } else { 4096 }
+    })
+}
+
+/// Detects whether the current Linux process runs inside a tight memory cgroup
+/// (`<= 1 GiB` hard limit, e.g. `systemd-run -p MemoryMax=128M` or a small container).
+/// Cached once per process; always returns `false` on non-Linux or unrestricted hosts.
+#[inline]
+pub fn is_tight_memory_budget() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            const TIGHT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+            if let Ok(cg) = fs::read_to_string("/proc/self/cgroup") {
+                for line in cg.lines() {
+                    if let Some(rel) = line.strip_prefix("0::") {
+                        let rel = rel.trim();
+                        let mut cur = PathBuf::from("/sys/fs/cgroup");
+                        if rel != "/" && !rel.is_empty() {
+                            cur.push(rel.trim_start_matches('/'));
+                        }
+                        loop {
+                            let max_path = cur.join("memory.max");
+                            if let Ok(val) = fs::read_to_string(&max_path) {
+                                let t = val.trim();
+                                if t != "max"
+                                    && let Ok(limit) = t.parse::<u64>()
+                                    && limit > 0
+                                    && limit <= TIGHT_LIMIT_BYTES
+                                {
+                                    return true;
+                                }
+                            }
+                            if cur == Path::new("/sys/fs/cgroup") || !cur.pop() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(val) = fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                && let Ok(limit) = val.trim().parse::<u64>()
+                && limit > 0
+                && limit <= TIGHT_LIMIT_BYTES
+            {
+                return true;
+            }
+            if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+                for line in info.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:") {
+                        if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                            && kb > 0
+                            && kb <= 2 * 1024 * 1024
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        false
+    })
+}
+
+/// Returns `true` when sequential input mmap pages should be dropped with `MADV_DONTNEED`.
+#[inline]
+pub fn should_drop_source_cache(archive_len: usize, entry_len: usize) -> bool {
+    if is_tight_memory_budget() {
+        archive_len >= 32 * 1024 * 1024 && entry_len >= 4 * 1024 * 1024
+    } else {
+        archive_len >= 128 * 1024 * 1024 && entry_len >= 16 * 1024 * 1024
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn fadvise_dontneed_range(fd: libc::c_int, offset: u64, len: u64) {
+    let page = cached_page_size() as u64;
+    let start = (offset / page) * page;
+    let adv_len = if len == 0 {
+        0
+    } else {
+        let end = offset.saturating_add(len);
+        let end_aligned = (end / page) * page;
+        if end_aligned <= start {
+            return;
+        }
+        end_aligned - start
+    };
+    unsafe {
+        let _ = libc::posix_fadvise(
+            fd,
+            start as libc::off_t,
+            adv_len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+/// Pipelined Linux dirty-output page-cache flusher.
+///
+/// Leaves small/medium files completely untouched (zero syscalls). Once a single output
+/// file crosses `threshold`, it starts async writeback (`sync_file_range`) on each
+/// completed `window` and waits+evicts the previous window (`POSIX_FADV_DONTNEED`),
+/// keeping peak dirty page cache bounded even inside `MemoryMax=128M` cgroup v2.
+pub struct OutputCacheFlusher {
+    written: u64,
+    sync_pos: u64,
+    drop_pos: u64,
+    threshold: u64,
+    window: u64,
+}
+
+impl Default for OutputCacheFlusher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutputCacheFlusher {
+    #[inline]
+    pub fn new() -> Self {
+        // Only force synchronous writeback + page-cache eviction when running inside a
+        // tight cgroup v2 budget (<= 1 GiB) or low-RAM host (<= 2 GiB). On unrestricted
+        // hosts, keep writes asynchronous so NVMe page-cache bursts stay > 1 GiB/s.
+        let (threshold, window) = if is_tight_memory_budget() {
+            (8 * 1024 * 1024, 8 * 1024 * 1024)
+        } else {
+            (u64::MAX, 32 * 1024 * 1024)
+        };
+        Self {
+            written: 0,
+            sync_pos: 0,
+            drop_pos: 0,
+            threshold,
+            window,
+        }
+    }
+
+    #[inline]
+    pub fn with_limits(threshold: u64, window: u64) -> Self {
+        Self {
+            written: 0,
+            sync_pos: 0,
+            drop_pos: 0,
+            threshold,
+            window: window.max(1024 * 1024),
+        }
+    }
+
+    #[inline]
+    pub fn threshold(&self) -> u64 {
+        self.threshold
+    }
+
+    #[inline]
+    pub fn window(&self) -> u64 {
+        self.window
+    }
+
+    #[inline]
+    pub fn would_flush(&self, n: u64) -> bool {
+        let next = self.written.saturating_add(n);
+        next >= self.threshold && next.saturating_sub(self.sync_pos) >= self.window
+    }
+
+    #[inline]
+    pub fn record_write(&mut self, file: &File, n: u64) {
+        self.written = self.written.saturating_add(n);
+        if self.written < self.threshold {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            while self.written.saturating_sub(self.sync_pos) >= self.window {
+                if self.sync_pos > self.drop_pos {
+                    let drop_len = self.sync_pos - self.drop_pos;
+                    unsafe {
+                        let _ = libc::sync_file_range(
+                            fd,
+                            self.drop_pos as libc::loff_t,
+                            drop_len as libc::loff_t,
+                            libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                        );
+                    }
+                    fadvise_dontneed_range(fd, self.drop_pos, drop_len);
+                    self.drop_pos = self.sync_pos;
+                }
+                let start = self.sync_pos;
+                let len = self.window;
+                unsafe {
+                    let _ = libc::sync_file_range(
+                        fd,
+                        start as libc::loff_t,
+                        len as libc::loff_t,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    );
+                }
+                self.sync_pos = start.saturating_add(len);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+    }
+
+    #[inline]
+    pub fn finish(&mut self, file: &File) {
+        if self.written < self.threshold {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            if self.written > self.drop_pos {
+                let tail_len = self.written - self.drop_pos;
+                unsafe {
+                    let _ = libc::sync_file_range(
+                        fd,
+                        self.drop_pos as libc::loff_t,
+                        tail_len as libc::loff_t,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    );
+                }
+                fadvise_dontneed_range(fd, self.drop_pos, 0);
+                self.drop_pos = self.written;
+                self.sync_pos = self.written;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+    }
+}
+
+/// Wraps a `BufWriter<File>` so `OutputCacheFlusher` flushes userspace bytes before
+/// issuing `sync_file_range` / `POSIX_FADV_DONTNEED` on large files.
+pub struct DropCacheBufWriter {
+    inner: io::BufWriter<File>,
+    flusher: OutputCacheFlusher,
+}
+
+impl DropCacheBufWriter {
+    #[inline]
+    pub fn new(inner: io::BufWriter<File>) -> Self {
+        Self {
+            inner,
+            flusher: OutputCacheFlusher::new(),
+        }
+    }
+
+    #[inline]
+    pub fn finish(mut self) -> io::Result<File> {
+        io::Write::flush(&mut self.inner)?;
+        self.flusher.finish(self.inner.get_ref());
+        self.inner.into_inner().map_err(|e| e.into_error())
+    }
+}
+
+impl io::Write for DropCacheBufWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if self.flusher.would_flush(n as u64) {
+            self.inner.flush()?;
+        }
+        self.flusher.record_write(self.inner.get_ref(), n as u64);
+        Ok(n)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Sequential slice reader that periodically calls `advise_dontneed` on consumed
+/// input `mmap` windows for large archives so compressed multi-GB streams stay
+/// strictly bounded in `RssFile`.
+pub struct AdvisingSliceReader<'a> {
+    source: &'a ArchiveSource,
+    base_offset: usize,
+    slice: &'a [u8],
+    pos: usize,
+    dropped_end: usize,
+    window: usize,
+    enabled: bool,
+}
+
+impl<'a> AdvisingSliceReader<'a> {
+    #[inline]
+    pub fn new(source: &'a ArchiveSource, base_offset: usize, slice: &'a [u8]) -> Self {
+        let enabled = should_drop_source_cache(source.len(), slice.len());
+        let window = if is_tight_memory_budget() {
+            4 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        Self {
+            source,
+            base_offset,
+            slice,
+            pos: 0,
+            dropped_end: 0,
+            window,
+            enabled,
+        }
+    }
+}
+
+impl Read for AdvisingSliceReader<'_> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = &self.slice[self.pos..];
+        if rem.is_empty() {
+            return Ok(0);
+        }
+        let n = rem.len().min(buf.len());
+        buf[..n].copy_from_slice(&rem[..n]);
+        self.pos += n;
+        if self.enabled && self.pos.saturating_sub(self.dropped_end) >= self.window {
+            let len = self.pos - self.dropped_end;
+            self.source.advise_dontneed(self.base_offset + self.dropped_end, len);
+            self.dropped_end = self.pos;
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for AdvisingSliceReader<'_> {
+    fn drop(&mut self) {
+        if self.enabled && self.pos > self.dropped_end {
+            self.source
+                .advise_dontneed(self.base_offset + self.dropped_end, self.pos - self.dropped_end);
+        }
+    }
+}
+
 /// Zero-copy kernel-to-kernel write from a file-backed `ArchiveSource` slice on Linux via
 /// `copy_file_range(2)` (avoiding mmap page faults and userspace copies on multi-hundred-MiB
 /// archives), falling back seamlessly to `write_all` on other platforms or small entries.
+/// For very large files (or tight memory cgroups), chunks copies and evicts source + dirty
+/// output page-cache windows automatically.
 #[inline]
 pub fn write_archive_slice_to_file(
     source: &ArchiveSource,
@@ -1047,10 +1397,18 @@ pub fn write_archive_slice_to_file(
         use std::os::unix::io::AsRawFd;
         let src_fd = src_file.as_raw_fd();
         let dst_fd = target_file.as_raw_fd();
+        let mut out_flusher = OutputCacheFlusher::new();
+        let drop_cache = slice.len() as u64 >= out_flusher.threshold();
+        let step = if drop_cache {
+            out_flusher.window() as usize
+        } else {
+            usize::MAX
+        };
         let mut src_off = offset as libc::loff_t;
         let mut written = 0usize;
+        let mut src_dropped = offset as u64;
         while written < slice.len() {
-            let rem = slice.len() - written;
+            let rem = (slice.len() - written).min(step);
             let n = unsafe {
                 libc::copy_file_range(
                     src_fd,
@@ -1062,7 +1420,16 @@ pub fn write_archive_slice_to_file(
                 )
             };
             if n > 0 {
-                written += n as usize;
+                let got = n as usize;
+                written += got;
+                if drop_cache {
+                    out_flusher.record_write(target_file, got as u64);
+                    let cur_src = (offset + written) as u64;
+                    if cur_src.saturating_sub(src_dropped) >= out_flusher.window() {
+                        fadvise_dontneed_range(src_fd, src_dropped, cur_src - src_dropped);
+                        src_dropped = cur_src;
+                    }
+                }
             } else if n == 0 {
                 break;
             } else {
@@ -1074,7 +1441,22 @@ pub fn write_archive_slice_to_file(
             }
         }
         if written < slice.len() {
-            std::io::Write::write_all(target_file, &slice[written..])?;
+            let mut pos = written;
+            while pos < slice.len() {
+                let take = (slice.len() - pos).min(step);
+                std::io::Write::write_all(target_file, &slice[pos..pos + take])?;
+                pos += take;
+                if drop_cache {
+                    out_flusher.record_write(target_file, take as u64);
+                }
+            }
+        }
+        if drop_cache {
+            out_flusher.finish(target_file);
+            let end_src = (offset + slice.len()) as u64;
+            if end_src > src_dropped {
+                fadvise_dontneed_range(src_fd, src_dropped, end_src - src_dropped);
+            }
         }
         return Ok(());
     }

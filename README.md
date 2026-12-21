@@ -22,53 +22,45 @@ zipR is organized as a 7-crate Rust workspace:
 ## CLI Usage
 
 ```bash
-# List archive or disk image contents
-zipr list archive.zip
+# 7-Zip-style short aliases work everywhere (full subcommand names also work)
+zipr x archive.zip                                 # Extract into current dir (aliases: extract, e)
+zipr x archive.rar -o ./out                        # Extract into ./out
+zipr a ./folder backup.zip                         # Pack; format auto-detected from extension (aliases: pack, add, c)
+zipr a ./folder release.tar.xz -l 6                # Auto-detects tar.xz and applies level 6
+zipr a ./folder out.zipr --codec zstd              # Pack .zipr (BLAKE3 dedup + Zstd or LZ4 ZRL4)
+zipr l archive.7z                                  # List entries (aliases: list, ls)
+zipr t archive.zip                                 # Zero-disk integrity verify (aliases: verify, test, v)
+zipr p backup.zipr path/to/file.txt                # Instant entry preview (aliases: preview, cat)
+zipr b                                             # Live SIMD codec benchmark (alias: bench)
+zipr f                                             # Inspect all 59 recognized formats (alias: formats)
 
-# Parallel extraction (safe Skip default; interactive [y/n/A/N/r/R] on TTY)
-zipr extract -o ./out archive.zip
-
-# Extract with recursive unwrap, path stripping, or entry filters
-zipr extract -r --strip-components 1 -o ./out release.tar.gz src/ docs/
-
-# Keep compound compressed tar (.tar.gz / .tar.xz / etc.) as a single member
-zipr extract --no-unwrap-tar -o ./out release.tar.gz
-
-# Limit worker threads on low-RAM / low-end devices
-zipr --threads 2 extract -o ./out archive.7z
-
-# Pack into .zipr, .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2
-zipr pack ./folder out.zipr --format zipr --codec zstd
-zipr pack ./folder out.tar.xz --format tar.xz --level 6
-
-# Pass secrets safely via stdin (avoids leaking passwords in process args)
-printf '%s' "$ARCHIVE_PW" | zipr verify --password-stdin secret.zipr
-
-# Zero-disk integrity verification (streams straight to checksum sink)
-zipr verify archive.zip
-
-# Inspect all recognized formats (59 total)
-zipr formats
+# Power flags
+zipr x -r --strip-components 1 -o ./out release.tar.gz src/ docs/
+zipr x --no-unwrap-tar -o ./out release.tar.gz
+zipr --threads 2 x -o ./out archive.7z
+printf '%s' "$ARCHIVE_PW" | zipr t --password-stdin secret.zipr
 ```
+
+> **Note:** On `zipr a` / `pack`, arguments are `<SOURCE> <DEST>` (if swapped, zipR prints a direct hint). High-ratio archives intentionally exceeding the default bomb cap can be extracted with `--max-ratio 0`.
 
 ## Verified Multi-Domain Benchmarks (`zipR 0.1.0`)
 
-Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 9V45`, 4 logical cores — Run [`#50701470139`](https://github.com/ARYAN007H/zipR/actions/runs/50701470139), commit `111bdaa`) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+Measured in GitHub Actions (`ubuntu-latest`, 4 logical cores — Run [`#50814246649`](https://github.com/ARYAN007H/zipR/actions/runs/50814246649), commit `0ec2f8a`) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
 
-| Domain | Workload | Baseline | Baseline Time | zipR (`#50701470139`) | Speedup | Verification |
+| Domain | Workload | Baseline | Baseline Time | zipR (`#50814246649`) | Speedup | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Solid Tail Seek** | 2,800 unique files (350.1 MiB, `-ms=4g`) | `7-Zip 26.00` | `1.5316s` | **`0.0033s`** | **460.42×** | 131,107 B byte-exact |
-| **1.00 GiB `.zip` Sustained** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `2.962s` (`345.7 MiB/s`) | **`0.397s`** (**`2,577.5 MiB/s`**) | **7.46×** | 16 files + CRC32 verified |
-| **1.00 GiB `.tar` Sustained** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.270s` (`3,789.8 MiB/s`) | **`0.131s`** (**`7,820.7 MiB/s`**) | **2.06×** | 16 files / 1,073,741,824 B |
-| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.248s` | **`0.057s`** | **4.32×** | 400 files + CRC32 verified |
-| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.047s` | **`0.076s`** | **13.71×** | Passed `7z t` (1.96 MiB) |
-| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.285s` | **`0.048s`** | **5.99×** | 300 files + CRC32/BLAKE2sp |
-| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.236s` | **`0.068s`** | **3.46×** | 1,500 files extracted |
-| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `13.047s` | **`1.456s`** | **8.96×** | Byte-for-byte match |
-| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.045s` | **`0.003s`** | **14.26×** | Single chunk tail seek |
-| `.zipr` Dedup Pack | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.399s` | **`0.110s`** | **3.63×** | `.zipr` 209.6 KiB vs `.7z` 30.8 KiB |
-| `.zipr` Full Extract | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.183s` | **`0.140s`** | **1.30×** | 2,000 files + BLAKE3 verified |
-| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.181s` | **`0.127s`** | **1.42×** | 2.43× fewer syscalls |
+| **1.00 GiB `.zip` Sustained** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `3.375s` (`303.4 MiB/s`) | **`0.527s`** (**`1,944.2 MiB/s`**) | **6.41×** | 16 files + CRC32 verified |
+| **1.00 GiB `.tar` Sustained** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.312s` (`3,282.1 MiB/s`) | **`0.140s`** (**`7,313.3 MiB/s`**) | **2.23×** | 16 files / 1,073,741,824 B |
+| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.285s` | **`0.057s`** | **5.00×** | 400 files + CRC32 verified |
+| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.444s` | **`0.103s`** | **13.97×** | Passed `7z t` |
+| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.162s` | **`0.057s`** | **2.86×** | 300 files + CRC32/BLAKE2sp |
+| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.277s` | **`0.091s`** | **3.06×** | 1,500 files extracted |
+| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `15.266s` | **`2.436s`** | **6.27×** | Byte-for-byte match |
+| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.050s` | **`0.003s`** | **14.81×** | Single chunk tail seek |
+| `.zipr` Dedup Pack | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.470s` | **`0.055s`** | **8.61×** | `.zipr` 209.6 KiB vs `.7z` 30.8 KiB |
+| `.zipr` Full Extract | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.206s` | **`0.132s`** | **1.56×** | 2,000 files + BLAKE3 verified |
+| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.214s` | **`0.058s`** | **3.71×** | Parallel + `fchmod` fast path |
 
 *Runner note:* Earlier published numbers (`#50375641984`) ran on `AMD EPYC 9V74`, whereas `#50701470139` ran on `AMD EPYC 9V45`. Always compare absolute elapsed times alongside same-run baseline numbers. Note also that `.zipr` v2 packing (`0.110s` vs earlier `0.069s`) reflects stronger authenticated metadata handling / runner variance, and `.7z` remains smaller on highly compressible corpora (`30.8 KiB` vs `209.6 KiB`).
 

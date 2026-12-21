@@ -21,7 +21,7 @@ use zipr_core::{
     has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
     open_target_for_policy_checked, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
     sanitize_extract_path, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
-    strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
+    AdvisingSliceReader, DropCacheBufWriter, should_drop_source_cache, strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -654,9 +654,7 @@ impl ArchiveContainer for ZipContainer {
                                         raw,
                                         &mut opened.file,
                                     )?;
-                                    if self.source.len() >= 128 * 1024 * 1024
-                                        && raw.len() >= 16 * 1024 * 1024
-                                    {
+                                    if should_drop_source_cache(self.source.len(), raw.len()) {
                                         self.source.advise_dontneed(data_start, raw.len());
                                     }
                                     Ok(())
@@ -735,8 +733,9 @@ impl ArchiveContainer for ZipContainer {
                                     scratch.len() as u64
                                 } else {
                                     // Large entry: stream from Deflate straight to disk (no 2 GiB cap).
-                                    let decoder =
-                                        flate2::read::DeflateDecoder::new(Cursor::new(raw));
+                                    let decoder = flate2::read::DeflateDecoder::new(
+                                        AdvisingSliceReader::new(&self.source, data_start, raw),
+                                    );
                                     let Some(written) = stream_to_target_with_guard(
                                         decoder,
                                         target_ref,
@@ -759,8 +758,9 @@ impl ArchiveContainer for ZipContainer {
                             }
                             FastZipMethod::Zstd | FastZipMethod::Bzip2 => {
                                 let written_opt = if matches!(meta.method, FastZipMethod::Zstd) {
-                                    let decoder =
-                                        zstd::stream::read::Decoder::new(Cursor::new(raw)).map_err(
+                                    let decoder = zstd::stream::read::Decoder::new(
+                                        AdvisingSliceReader::new(&self.source, data_start, raw),
+                                    ).map_err(
                                             |e| ZiprError::Codec {
                                                 codec: "Zstd".into(),
                                                 message: e.to_string(),
@@ -780,7 +780,9 @@ impl ArchiveContainer for ZipContainer {
                                         &bomb_guard,
                                     )?
                                 } else {
-                                    let decoder = bzip2::read::BzDecoder::new(Cursor::new(raw));
+                                    let decoder = bzip2::read::BzDecoder::new(
+                                        AdvisingSliceReader::new(&self.source, data_start, raw),
+                                    );
                                     stream_to_target_with_guard(
                                         decoder,
                                         target_ref,
@@ -940,7 +942,7 @@ fn stream_to_target_with_guard<R: Read>(
     let opened_path = opened.path;
     let needs_fchmod = opened.needs_fchmod;
     let created_new = opened.created_new;
-    let mut writer = BufWriter::with_capacity(256 * 1024, opened.file);
+    let mut writer = DropCacheBufWriter::new(BufWriter::with_capacity(256 * 1024, opened.file));
     let verify_crc = options.verify_checksums && expected_crc.is_some();
     let res = (|| -> Result<u64> {
         guard.record_file()?;
@@ -976,9 +978,7 @@ fn stream_to_target_with_guard<R: Read>(
     })();
     match res {
         Ok(written) => {
-            let f = writer
-                .into_inner()
-                .map_err(|e| ZiprError::Io(e.into_error()))?;
+            let f = writer.finish()?;
             if needs_fchmod
                 && let Some(mode) = req_mode
             {
@@ -2162,9 +2162,7 @@ impl ArchiveContainer for TarContainer {
                     bomb_guard.record_file()?;
                     bomb_guard.record_bytes(slice.len() as u64)?;
                     write_archive_slice_to_file(&self.source, span.offset, slice, &mut opened.file)?;
-                    if self.source.len() >= 128 * 1024 * 1024
-                        && slice.len() >= 16 * 1024 * 1024
-                    {
+                    if should_drop_source_cache(self.source.len(), slice.len()) {
                         self.source.advise_dontneed(span.offset, slice.len());
                     }
                     Ok(())

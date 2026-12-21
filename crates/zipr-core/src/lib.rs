@@ -7,7 +7,7 @@ pub use error::{Result, ZiprError};
 pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId, FormatSupport};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
-    ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy,
+    AdvisingSliceReader, ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy, DropCacheBufWriter, OutputCacheFlusher, is_tight_memory_budget, should_drop_source_cache,
     ExtractOptions, ExtractSummary, ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack,
     has_duplicate_target_paths, has_unsafe_path_chars, human_size, is_clean_rel_vfs,
     is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,
@@ -315,5 +315,28 @@ mod tests {
         let err = prepare_extract_targets(&[tricky], &opts).unwrap_err();
         assert!(matches!(err, ZiprError::PathTraversal(_)));
         assert!(!outside.path().join("b").exists());
+    }
+
+    #[test]
+    fn output_cache_flusher_tracks_windows_and_finishes_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut flusher = OutputCacheFlusher::with_limits(4 * 1024 * 1024, 2 * 1024 * 1024);
+        assert!(!flusher.would_flush(1024 * 1024));
+        flusher.record_write(&file, 1024 * 1024);
+        assert!(flusher.would_flush(3 * 1024 * 1024));
+        flusher.record_write(&file, 3 * 1024 * 1024);
+        flusher.finish(&file);
+    }
+
+    #[test]
+    fn advising_slice_reader_streams_bytes_intact() {
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let src = ArchiveSource::Memory { data: std::sync::Arc::new(payload.clone()), name: "mem.bin".into() };
+        let mut reader = AdvisingSliceReader::new(&src, 0, src.as_bytes());
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
     }
 }
