@@ -19,7 +19,7 @@ use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
     has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
-    open_target_for_policy_with_path, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
+    open_target_for_policy_with_mode, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
     sanitize_extract_path, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
     strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
 };
@@ -599,11 +599,11 @@ impl ArchiveContainer for ZipContainer {
                     .get(idx)
                     .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
 
-                if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
-                }
-                bomb_guard.record_file()?;
+                let req_mode = if options.preserve_permissions {
+                    entry.permissions
+                } else {
+                    None
+                };
 
                 let written_len: u64 =
                     if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
@@ -640,18 +640,21 @@ impl ArchiveContainer for ZipContainer {
                                         });
                                     }
                                 }
-                                let Some((mut f, opened_path)) =
-                                    open_target_for_policy_with_path(target_ref, options.conflict)?
+                                let Some((mut f, opened_path, needs_fchmod)) =
+                                    open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
                                 else {
                                     skipped.fetch_add(1, Ordering::Relaxed);
                                     return Ok(());
                                 };
-                                if let Err(e) = write_archive_slice_to_file(
-                                    &self.source,
-                                    data_start,
-                                    raw,
-                                    &mut f,
-                                ) {
+                                if let Err(e) = (|| -> Result<()> {
+                                    bomb_guard.record_file()?;
+                                    write_archive_slice_to_file(
+                                        &self.source,
+                                        data_start,
+                                        raw,
+                                        &mut f,
+                                    )
+                                })() {
                                     drop(f);
                                     if options.conflict != ConflictPolicy::Overwrite
                                         || opened_path != *target_ref
@@ -660,8 +663,8 @@ impl ArchiveContainer for ZipContainer {
                                     }
                                     return Err(e);
                                 }
-                                if options.preserve_permissions
-                                    && let Some(mode) = entry.permissions
+                                if needs_fchmod
+                                    && let Some(mode) = req_mode
                                 {
                                     set_file_permissions_safe(&f, mode);
                                 }
@@ -694,23 +697,27 @@ impl ArchiveContainer for ZipContainer {
                                             });
                                         }
                                     }
-                                    let Some((mut f, opened_path)) =
-                                        open_target_for_policy_with_path(target_ref, options.conflict)?
+                                    let Some((mut f, opened_path, needs_fchmod)) =
+                                        open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
                                     else {
                                         skipped.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
                                     };
-                                    if let Err(e) = f.write_all(scratch) {
+                                    if let Err(e) = (|| -> Result<()> {
+                                        bomb_guard.record_file()?;
+                                        f.write_all(scratch)?;
+                                        Ok(())
+                                    })() {
                                         drop(f);
                                         if options.conflict != ConflictPolicy::Overwrite
                                             || opened_path != *target_ref
                                         {
                                             let _ = fs::remove_file(&opened_path);
                                         }
-                                        return Err(ZiprError::Io(e));
+                                        return Err(e);
                                     }
-                                    if options.preserve_permissions
-                                        && let Some(mode) = entry.permissions
+                                    if needs_fchmod
+                                        && let Some(mode) = req_mode
                                     {
                                         set_file_permissions_safe(&f, mode);
                                     }
@@ -906,13 +913,20 @@ fn stream_to_target_with_guard<R: Read>(
     options: &ExtractOptions,
     guard: &BombGuard,
 ) -> Result<Option<u64>> {
-    let Some((f, opened_path)) = open_target_for_policy_with_path(target_ref, options.conflict)?
+    let req_mode = if options.preserve_permissions {
+        permissions
+    } else {
+        None
+    };
+    let Some((f, opened_path, needs_fchmod)) =
+        open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
     else {
         return Ok(None);
     };
     let mut writer = BufWriter::with_capacity(256 * 1024, f);
     let verify_crc = options.verify_checksums && expected_crc.is_some();
     let res = (|| -> Result<u64> {
+        guard.record_file()?;
         let (written, crc) = stream_copy_guarded(
             reader,
             &mut writer,
@@ -948,8 +962,8 @@ fn stream_to_target_with_guard<R: Read>(
             let f = writer
                 .into_inner()
                 .map_err(|e| ZiprError::Io(e.into_error()))?;
-            if options.preserve_permissions
-                && let Some(mode) = permissions
+            if needs_fchmod
+                && let Some(mode) = req_mode
             {
                 set_file_permissions_safe(&f, mode);
             }
@@ -1557,19 +1571,12 @@ impl ArchiveContainer for SevenZContainer {
                         return Ok(true);
                     };
 
-                    if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(true);
-                    }
-                    if let Err(e) = bomb_guard.record_file() {
-                        let msg = e.to_string();
-                        if let Ok(mut slot) = first_err.lock() {
-                            slot.get_or_insert(e);
-                        }
-                        return Err(std::io::Error::other(msg).into());
-                    }
-
-                    let opened = match open_target_for_policy_with_path(&target_ref, options.conflict) {
+                    let req_mode = if options.preserve_permissions {
+                        vfs_entry.permissions
+                    } else {
+                        None
+                    };
+                    let opened = match open_target_for_policy_with_mode(&target_ref, options.conflict, req_mode) {
                         Ok(o) => o,
                         Err(e) => {
                             let msg = e.to_string();
@@ -1579,10 +1586,21 @@ impl ArchiveContainer for SevenZContainer {
                             return Err(std::io::Error::other(msg).into());
                         }
                     };
-                    let Some((file, opened_path)) = opened else {
+                    let Some((file, opened_path, needs_fchmod)) = opened else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(true);
                     };
+                    if let Err(e) = bomb_guard.record_file() {
+                        drop(file);
+                        if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
+                            let _ = fs::remove_file(&opened_path);
+                        }
+                        let msg = e.to_string();
+                        if let Ok(mut slot) = first_err.lock() {
+                            slot.get_or_insert(e);
+                        }
+                        return Err(std::io::Error::other(msg).into());
+                    }
                     let mut writer = BufWriter::with_capacity(256 * 1024, file);
                     let verify_crc = options.verify_checksums && ae.has_crc;
                     let res = (|| -> Result<u64> {
@@ -1615,8 +1633,8 @@ impl ArchiveContainer for SevenZContainer {
                             let f = writer
                                 .into_inner()
                                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-                            if options.preserve_permissions
-                                && let Some(mode) = vfs_entry.permissions
+                            if needs_fchmod
+                                && let Some(mode) = req_mode
                             {
                                 set_file_permissions_safe(&f, mode);
                             }
@@ -2107,24 +2125,27 @@ impl ArchiveContainer for TarContainer {
                 )));
             }
             let slice = &bytes[span.offset..end];
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            bomb_guard.record_file()?;
-            bomb_guard.record_bytes(slice.len() as u64)?;
-            if let Some((mut f, opened_path)) =
-                open_target_for_policy_with_path(target_ref, options.conflict)?
+            let req_mode = if options.preserve_permissions {
+                entry.permissions
+            } else {
+                None
+            };
+            if let Some((mut f, opened_path, needs_fchmod)) =
+                open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
             {
-                if let Err(err) = write_archive_slice_to_file(&self.source, span.offset, slice, &mut f) {
+                if let Err(err) = (|| -> Result<()> {
+                    bomb_guard.record_file()?;
+                    bomb_guard.record_bytes(slice.len() as u64)?;
+                    write_archive_slice_to_file(&self.source, span.offset, slice, &mut f)
+                })() {
                     drop(f);
                     if options.conflict != ConflictPolicy::Overwrite || opened_path != target_ref {
                         let _ = fs::remove_file(&opened_path);
                     }
                     return Err(err);
                 }
-                if options.preserve_permissions
-                    && let Some(mode) = entry.permissions
+                if needs_fchmod
+                    && let Some(mode) = req_mode
                 {
                     set_file_permissions_safe(&f, mode);
                 }
@@ -2157,8 +2178,8 @@ impl ArchiveContainer for TarContainer {
         let files_extracted = AtomicU64::new(0);
         let use_parallel = !has_dups
             && file_targets.len() > 1
-            && total_bytes >= 8 * 1024 * 1024
-            && avg_size >= 256 * 1024;
+            && total_bytes >= 4 * 1024 * 1024
+            && (avg_size >= 256 * 1024 || (file_targets.len() >= 16 && avg_size >= 16 * 1024));
 
         if use_parallel {
             file_targets.par_iter().try_for_each(|(entry, target_ref)| {
@@ -2390,11 +2411,6 @@ impl ArchiveContainer for SplitVolumeContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped += 1;
-                continue;
-            }
-            bomb_guard.record_file()?;
             let reader = SplitVolumeReader::new(self.volumes.clone());
             match stream_to_target_with_guard(
                 reader,
@@ -2618,24 +2634,25 @@ impl ArchiveContainer for SingleStreamContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped += 1;
-                continue;
-            }
-            bomb_guard.record_file()?;
+            let req_mode = if options.preserve_permissions {
+                entry.permissions
+            } else {
+                None
+            };
             let written = match self.format {
                 FormatId::CompressZ | FormatId::Base64 => {
                     let decoded = self.decode_all()?;
-                    bomb_guard.record_bytes(decoded.len() as u64)?;
-                    bomb_guard.check_ratio(&entry.path, decoded.len() as u64, packed_size)?;
-                    let Some((f, opened_path)) =
-                        open_target_for_policy_with_path(target_ref, options.conflict)?
+                    let Some((f, opened_path, needs_fchmod)) =
+                        open_target_for_policy_with_mode(target_ref, options.conflict, req_mode)?
                     else {
                         skipped += 1;
                         continue;
                     };
                     let mut writer = BufWriter::with_capacity(256 * 1024, f);
                     let res = (|| -> Result<()> {
+                        bomb_guard.record_file()?;
+                        bomb_guard.record_bytes(decoded.len() as u64)?;
+                        bomb_guard.check_ratio(&entry.path, decoded.len() as u64, packed_size)?;
                         writer.write_all(&decoded)?;
                         writer.flush()?;
                         Ok(())
@@ -2645,8 +2662,8 @@ impl ArchiveContainer for SingleStreamContainer {
                             let f = writer
                                 .into_inner()
                                 .map_err(|e| ZiprError::Io(e.into_error()))?;
-                            if options.preserve_permissions
-                                && let Some(mode) = entry.permissions
+                            if needs_fchmod
+                                && let Some(mode) = req_mode
                             {
                                 set_file_permissions_safe(&f, mode);
                             }
@@ -3059,11 +3076,6 @@ impl ArchiveContainer for CompoundTarContainer {
                 continue;
             }
             let vfs = &self.entries[i];
-            if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-                skipped += 1;
-                continue;
-            }
-            bomb_guard.record_file()?;
             let written_opt = stream_to_target_with_guard(
                 entry,
                 &target_ref,
@@ -3261,14 +3273,9 @@ pub fn extract_compound_tar_streaming(
         if let Some(parent) = target_ref.parent() {
             ensure_safe_dir(parent, &mut verified_dirs, &mut dirs_created)?;
         }
-        if options.conflict == ConflictPolicy::Skip && target_ref.exists() {
-            skipped += 1;
-            continue;
-        }
         let size = entry.size();
         let permissions = entry.header().mode().ok();
         let modified_unix = entry.header().mtime().ok().map(|m| m as i64);
-        bomb_guard.record_file()?;
         let written_opt = stream_to_target_with_guard(
             entry,
             &target_ref,
