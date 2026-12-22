@@ -13,6 +13,7 @@ const NAMES: &[&str] = &[
     "fuzz.cpio",
     "fuzz.arj",
     "fuzz.lzh",
+    "fuzz.xar",
 ];
 
 fuzz_target!(|data: &[u8]| {

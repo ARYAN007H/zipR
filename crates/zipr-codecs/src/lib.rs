@@ -16,7 +16,7 @@ pub use crypto::{
     decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params, derive_rar5_keys,
     derive_zipr_v2_subkeys, encrypt_aes256_cbc_nopad, encrypt_xchacha20, encrypt_xchacha20_aad,
     fill_csprng, hash_reader_all, hash_reader_single, hex_lower, rar5_hash_mac_blake2sp,
-    rar5_hash_mac_crc32, HashAlgorithm,
+    rar5_hash_mac_crc32, HashAlgorithm, StreamingDigest,
     sha1_hash, sha256_hash,
 };
 pub use filters::{

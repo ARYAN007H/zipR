@@ -186,15 +186,11 @@ impl FormatId {
             Self::Wim
             | Self::Chm
             | Self::Nsis
-            | Self::Xar
             | Self::Dmg
             | Self::Udf
-            | Self::Ext
             | Self::Hfs
             | Self::Apfs
-            | Self::SquashFs
             | Self::CramFs
-            | Self::Vhdx
             | Self::Vmdk
             | Self::Uefi
             | Self::Avb
@@ -214,6 +210,7 @@ impl FormatId {
             | Self::Cpio
             | Self::Arj
             | Self::Lzh
+            | Self::Xar
             | Self::Mslz
             | Self::Ihex
             | Self::Swf
@@ -229,7 +226,10 @@ impl FormatId {
             | Self::Apm
             | Self::Fat
             | Self::Ntfs
+            | Self::Ext
+            | Self::SquashFs
             | Self::Vhd
+            | Self::Vhdx
             | Self::Qcow2
             | Self::Vdi => FormatSupport::ExtractOnly,
         }
@@ -574,7 +574,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: xar! header signature detection; extraction not yet implemented",
+                notes: "Streaming xar! TOC XML parser (raw/zlib/gzip/bzip2/lzma/xz) with SHA-1/SHA-256 verification",
             },
             Self::Dmg => FormatDescriptor {
                 id: self,
@@ -790,7 +790,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: EXT2/3/4 superblock 0xEF53 detection; extraction not yet implemented",
+                notes: "Streaming EXT2/3/4 reader (ext4 extent trees, indirect blocks, sparse runs, symlink-safe)",
             },
             Self::Hfs => FormatDescriptor {
                 id: self,
@@ -826,7 +826,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: SquashFS superblock signature detection; extraction not yet implemented",
+                notes: "Streaming SquashFS v4.0 reader (zlib/LZMA/XZ/LZ4/Zstd, fragments, sparse blocks)",
             },
             Self::CramFs => FormatDescriptor {
                 id: self,
@@ -862,7 +862,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: VHDX file signature detection; extraction not yet implemented",
+                notes: "Streaming dynamic/fixed VHDX reader (CRC-32C headers/region table, metadata, interleaved BAT)",
             },
             Self::Vdi => FormatDescriptor {
                 id: self,

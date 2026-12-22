@@ -185,6 +185,13 @@ enum DiskSpan {
         blocks_in_hdd: usize,
         virtual_size: u64,
     },
+    Vhdx {
+        bat_offset: usize,
+        bat_len: usize,
+        block_size: u64,
+        logical_sector_size: u64,
+        virtual_size: u64,
+    },
 }
 
 /// Wave 3 unified parser for Disk, Partition, Virtual Machine, and Filesystem Images:
@@ -215,6 +222,7 @@ impl DiskImageContainer {
             FormatId::Ntfs => parse_ntfs(bytes)?,
             FormatId::Sparse => parse_android_sparse(bytes)?,
             FormatId::Vhd => parse_vhd(bytes)?,
+            FormatId::Vhdx => parse_vhdx(bytes)?,
             FormatId::Qcow2 => parse_qcow2(bytes)?,
             FormatId::Vdi => parse_vdi(bytes)?,
             _ => return Err(ZiprError::UnsupportedFormat(format!("{format:?}"))),
@@ -379,6 +387,21 @@ impl ArchiveContainer for DiskImageContainer {
                 *offset_data,
                 *block_size,
                 *blocks_in_hdd,
+                *virtual_size,
+                max_bytes,
+            )?,
+            DiskSpan::Vhdx {
+                bat_offset,
+                bat_len,
+                block_size,
+                logical_sector_size,
+                virtual_size,
+            } => materialize_vhdx(
+                bytes,
+                *bat_offset,
+                *bat_len,
+                *block_size,
+                *logical_sector_size,
                 *virtual_size,
                 max_bytes,
             )?,
@@ -564,6 +587,29 @@ impl ArchiveContainer for DiskImageContainer {
                             *offset_data,
                             *block_size,
                             *blocks_in_hdd,
+                            *virtual_size,
+                            &mut writer,
+                            &zero_buf,
+                            &entry.path,
+                            entry.packed_size,
+                            &mut entry_written,
+                            &bomb_guard,
+                            &options.cancel_flag,
+                        )?;
+                    }
+                    DiskSpan::Vhdx {
+                        bat_offset,
+                        bat_len,
+                        block_size,
+                        logical_sector_size,
+                        virtual_size,
+                    } => {
+                        stream_vhdx(
+                            bytes,
+                            *bat_offset,
+                            *bat_len,
+                            *block_size,
+                            *logical_sector_size,
                             *virtual_size,
                             &mut writer,
                             &zero_buf,
@@ -2310,6 +2356,413 @@ fn materialize_vdi(
     Ok(out)
 }
 
+const VHDX_HEADER_1_OFF: usize = 0x1_0000;
+const VHDX_HEADER_2_OFF: usize = 0x2_0000;
+const VHDX_HEADER_LEN: usize = 4096;
+const VHDX_REGION_1_OFF: usize = 0x3_0000;
+const VHDX_REGION_2_OFF: usize = 0x4_0000;
+const VHDX_REGION_LEN: usize = 65_536;
+const VHDX_MAX_ENTRIES: usize = 2047;
+
+const VHDX_BAT_GUID: [u8; 16] = [
+    0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42, 0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A, 0x08,
+];
+const VHDX_META_GUID: [u8; 16] = [
+    0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B, 0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F, 0x88, 0x6E,
+];
+const VHDX_ITEM_FILE_PARAMS: [u8; 16] = [
+    0x37, 0x67, 0xA1, 0xCA, 0x36, 0xFA, 0x43, 0x4D, 0xB3, 0xB6, 0x33, 0xF0, 0xAA, 0x44, 0xE7, 0x6B,
+];
+const VHDX_ITEM_VIRTUAL_SIZE: [u8; 16] = [
+    0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48, 0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4, 0xB8,
+];
+const VHDX_ITEM_LOGICAL_SECTOR: [u8; 16] = [
+    0x1D, 0xBF, 0x41, 0x81, 0x6F, 0xA9, 0x09, 0x47, 0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA, 0xAB, 0x5F,
+];
+
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
+/// Castagnoli CRC-32C over `buf` treating bytes `4..8` (the checksum field) as zeros.
+fn vhdx_crc32c_zeroed_field(buf: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for (idx, &b) in buf.iter().enumerate() {
+        let byte = if (4..8).contains(&idx) { 0 } else { b };
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ byte as u32) & 0xFF) as usize];
+    }
+    !crc
+}
+
+fn validate_vhdx_header(bytes: &[u8], off: usize) -> Option<(u64, u16)> {
+    let end = off.checked_add(VHDX_HEADER_LEN)?;
+    let hdr = bytes.get(off..end)?;
+    if &hdr[0..4] != b"head" {
+        return None;
+    }
+    let stored = u32::from_le_bytes(hdr[4..8].try_into().expect("4"));
+    if vhdx_crc32c_zeroed_field(hdr) != stored {
+        return None;
+    }
+    let seq = u64::from_le_bytes(hdr[8..16].try_into().expect("8"));
+    let version = u16::from_le_bytes([hdr[68], hdr[69]]);
+    Some((seq, version))
+}
+
+fn parse_vhdx_region_table(bytes: &[u8], off: usize) -> Option<((usize, usize), (usize, usize))> {
+    let end = off.checked_add(VHDX_REGION_LEN)?;
+    let tbl = bytes.get(off..end)?;
+    if &tbl[0..4] != b"regi" {
+        return None;
+    }
+    let stored = u32::from_le_bytes(tbl[4..8].try_into().expect("4"));
+    if vhdx_crc32c_zeroed_field(tbl) != stored {
+        return None;
+    }
+    let entry_count = u32::from_le_bytes(tbl[8..12].try_into().expect("4")) as usize;
+    if entry_count > VHDX_MAX_ENTRIES {
+        return None;
+    }
+    let mut bat: Option<(usize, usize)> = None;
+    let mut meta: Option<(usize, usize)> = None;
+    for i in 0..entry_count {
+        let eoff = 16usize.checked_add(i.checked_mul(32)?)?;
+        let e = tbl.get(eoff..eoff.checked_add(32)?)?;
+        let guid: [u8; 16] = e[0..16].try_into().expect("16");
+        let file_off = usize::try_from(u64::from_le_bytes(e[16..24].try_into().expect("8"))).ok()?;
+        let len = u32::from_le_bytes(e[24..28].try_into().expect("4")) as usize;
+        if guid == VHDX_BAT_GUID {
+            bat = Some((file_off, len));
+        } else if guid == VHDX_META_GUID {
+            meta = Some((file_off, len));
+        }
+    }
+    Some((bat?, meta?))
+}
+
+fn parse_vhdx(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
+    if bytes.len() < VHDX_REGION_2_OFF + VHDX_REGION_LEN || &bytes[0..8] != b"vhdxfile" {
+        return Err(ZiprError::CorruptHeader(
+            "missing or truncated VHDX signature ('vhdxfile')".into(),
+        ));
+    }
+    let h1 = validate_vhdx_header(bytes, VHDX_HEADER_1_OFF);
+    let h2 = validate_vhdx_header(bytes, VHDX_HEADER_2_OFF);
+    let (_seq, version) = match (h1, h2) {
+        (Some(a), Some(b)) => if a.0 >= b.0 { a } else { b },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err(ZiprError::CorruptHeader(
+                "VHDX has no valid CRC-32C header".into(),
+            ));
+        }
+    };
+    if version != 1 {
+        return Err(ZiprError::UnsupportedFormat(format!(
+            "unsupported VHDX header version {version} (expected 1)"
+        )));
+    }
+
+    let ((bat_offset, bat_len), (meta_offset, meta_len)) =
+        parse_vhdx_region_table(bytes, VHDX_REGION_1_OFF)
+            .or_else(|| parse_vhdx_region_table(bytes, VHDX_REGION_2_OFF))
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader(
+                    "VHDX has no valid CRC-32C region table containing BAT and Metadata regions"
+                        .into(),
+                )
+            })?;
+
+    let bat_end = bat_offset
+        .checked_add(bat_len)
+        .ok_or_else(|| ZiprError::CorruptHeader("VHDX BAT end overflow".into()))?;
+    let meta_end = meta_offset
+        .checked_add(meta_len)
+        .ok_or_else(|| ZiprError::CorruptHeader("VHDX metadata end overflow".into()))?;
+    if bat_end > bytes.len() || meta_end > bytes.len() || meta_len < 32 {
+        return Err(ZiprError::CorruptHeader(
+            "VHDX BAT or metadata region out of bounds".into(),
+        ));
+    }
+
+    let meta = &bytes[meta_offset..meta_end];
+    if &meta[0..8] != b"metadata" {
+        return Err(ZiprError::CorruptHeader(
+            "invalid VHDX metadata region signature".into(),
+        ));
+    }
+    let meta_count = u16::from_le_bytes([meta[10], meta[11]]) as usize;
+    if meta_count > VHDX_MAX_ENTRIES {
+        return Err(ZiprError::CorruptHeader(format!(
+            "VHDX metadata entry count ({meta_count}) exceeds 2047"
+        )));
+    }
+    let mut block_size: Option<u64> = None;
+    let mut virtual_size: Option<u64> = None;
+    let mut logical_sector_size: Option<u64> = None;
+    let mut has_parent = false;
+
+    for i in 0..meta_count {
+        let eoff = 32usize
+            .checked_add(i.checked_mul(32).ok_or_else(|| {
+                ZiprError::CorruptHeader("VHDX metadata entry offset overflow".into())
+            })?)
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX metadata entry overflow".into()))?;
+        let eend = eoff
+            .checked_add(32)
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX metadata entry end overflow".into()))?;
+        if eend > meta.len() {
+            return Err(ZiprError::CorruptHeader(
+                "VHDX metadata table truncated".into(),
+            ));
+        }
+        let e = &meta[eoff..eend];
+        let item_id: [u8; 16] = e[0..16].try_into().expect("16");
+        let item_off = u32::from_le_bytes(e[16..20].try_into().expect("4")) as usize;
+        let item_len = u32::from_le_bytes(e[20..24].try_into().expect("4")) as usize;
+        let item_end = item_off
+            .checked_add(item_len)
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX metadata item end overflow".into()))?;
+        if item_end > meta.len() {
+            return Err(ZiprError::CorruptHeader(
+                "VHDX metadata item out of bounds".into(),
+            ));
+        }
+        let val = &meta[item_off..item_end];
+        if item_id == VHDX_ITEM_FILE_PARAMS {
+            if val.len() < 8 {
+                return Err(ZiprError::CorruptHeader(
+                    "VHDX File Parameters item truncated".into(),
+                ));
+            }
+            let bs = u32::from_le_bytes(val[0..4].try_into().expect("4")) as u64;
+            let flags = u32::from_le_bytes(val[4..8].try_into().expect("4"));
+            if !(1_048_576..=268_435_456).contains(&bs) || !bs.is_power_of_two() {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "invalid VHDX block_size {bs} (must be power of two in 1 MiB..=256 MiB)"
+                )));
+            }
+            has_parent = (flags & 0x02) != 0;
+            block_size = Some(bs);
+        } else if item_id == VHDX_ITEM_VIRTUAL_SIZE {
+            if val.len() < 8 {
+                return Err(ZiprError::CorruptHeader(
+                    "VHDX Virtual Disk Size item truncated".into(),
+                ));
+            }
+            virtual_size = Some(u64::from_le_bytes(val[0..8].try_into().expect("8")));
+        } else if item_id == VHDX_ITEM_LOGICAL_SECTOR {
+            if val.len() < 4 {
+                return Err(ZiprError::CorruptHeader(
+                    "VHDX Logical Sector Size item truncated".into(),
+                ));
+            }
+            let lss = u32::from_le_bytes(val[0..4].try_into().expect("4")) as u64;
+            if lss != 512 && lss != 4096 {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "invalid VHDX logical sector size {lss} (expected 512 or 4096)"
+                )));
+            }
+            logical_sector_size = Some(lss);
+        }
+    }
+
+    if has_parent {
+        return Err(ZiprError::UnsupportedFormat(
+            "differencing VHDX (HasParent=1) is not supported".into(),
+        ));
+    }
+    let block_size = block_size.ok_or_else(|| {
+        ZiprError::CorruptHeader("VHDX missing File Parameters metadata item".into())
+    })?;
+    let virtual_size = virtual_size.ok_or_else(|| {
+        ZiprError::CorruptHeader("VHDX missing Virtual Disk Size metadata item".into())
+    })?;
+    let logical_sector_size = logical_sector_size.ok_or_else(|| {
+        ZiprError::CorruptHeader("VHDX missing Logical Sector Size metadata item".into())
+    })?;
+    validate_virtual_disk_size("VHDX", virtual_size)?;
+
+    let mut e = VfsEntry::from_raw_path(0, "disk0.img", false);
+    e.size = virtual_size;
+    e.packed_size = bytes.len() as u64;
+    e.codec = CodecId::Store;
+    Ok((
+        vec![e],
+        vec![DiskSpan::Vhdx {
+            bat_offset,
+            bat_len,
+            block_size,
+            logical_sector_size,
+            virtual_size,
+        }],
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_vhdx<W: Write>(
+    bytes: &[u8],
+    bat_offset: usize,
+    bat_len: usize,
+    block_size: u64,
+    logical_sector_size: u64,
+    virtual_size: u64,
+    writer: &mut W,
+    zero_buf: &[u8],
+    entry_name: &str,
+    packed_size: u64,
+    written: &mut u64,
+    bomb_guard: &BombGuard,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let chunk_ratio = (1u64 << 23)
+        .checked_mul(logical_sector_size)
+        .and_then(|v| v.checked_div(block_size))
+        .filter(|&r| r > 0)
+        .ok_or_else(|| ZiprError::CorruptHeader("VHDX chunk_ratio overflow".into()))?;
+    let bat_end = bat_offset
+        .checked_add(bat_len)
+        .ok_or_else(|| ZiprError::CorruptHeader("VHDX BAT end overflow".into()))?;
+    let num_payload_blocks = virtual_size.div_ceil(block_size);
+    let mut emitted = 0u64;
+
+    for i in 0..num_payload_blocks {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let copy_len = (virtual_size - emitted).min(block_size);
+        let bat_idx = i
+            .checked_add(i / chunk_ratio)
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX BAT index overflow".into()))?;
+        let e_off = usize::try_from(bat_idx)
+            .ok()
+            .and_then(|idx| idx.checked_mul(8))
+            .and_then(|rel| bat_offset.checked_add(rel))
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX BAT entry offset overflow".into()))?;
+        let e_end = e_off
+            .checked_add(8)
+            .ok_or_else(|| ZiprError::CorruptHeader("VHDX BAT entry end overflow".into()))?;
+        let entry = if e_end <= bat_end && e_end <= bytes.len() {
+            u64::from_le_bytes(bytes[e_off..e_end].try_into().expect("8"))
+        } else {
+            return Err(ZiprError::CorruptHeader(format!(
+                "VHDX BAT entry {bat_idx} out of bounds"
+            )));
+        };
+        match entry & 0x07 {
+            0..=3 => {
+                stream_write_zeros(
+                    writer,
+                    copy_len,
+                    zero_buf,
+                    entry_name,
+                    packed_size,
+                    written,
+                    bomb_guard,
+                    cancel_flag,
+                )?;
+            }
+            6 => {
+                let file_offset_mb = entry >> 20;
+                let phys_off = file_offset_mb
+                    .checked_shl(20)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| ZiprError::CorruptHeader("VHDX block offset overflow".into()))?;
+                let phys_end = phys_off
+                    .checked_add(copy_len as usize)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VHDX block end overflow".into()))?;
+                if phys_end > bytes.len() {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "VHDX payload block {i} out of bounds"
+                    )));
+                }
+                stream_write_slice(
+                    writer,
+                    &bytes[phys_off..phys_end],
+                    entry_name,
+                    packed_size,
+                    written,
+                    bomb_guard,
+                    cancel_flag,
+                )?;
+            }
+            7 => {
+                return Err(ZiprError::UnsupportedFormat(
+                    "differencing VHDX (partially present payload block) is not supported".into(),
+                ));
+            }
+            other => {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "invalid VHDX BAT payload block state {other}"
+                )));
+            }
+        }
+        emitted += copy_len;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_vhdx(
+    bytes: &[u8],
+    bat_offset: usize,
+    bat_len: usize,
+    block_size: u64,
+    logical_sector_size: u64,
+    virtual_size: u64,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>> {
+    let target_len = resolve_in_memory_target_len("VHDX", virtual_size, max_bytes)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
+        codec: "VHDX".into(),
+        message: format!("cannot allocate {target_len} bytes for VHDX image"),
+    })?;
+    let guard = BombGuard::new(zipr_core::BombLimits {
+        max_compression_ratio: None,
+        ..Default::default()
+    });
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES.min(target_len.max(4096))];
+    let mut written = 0u64;
+    let packed = bytes.len() as u64;
+    stream_vhdx(
+        bytes,
+        bat_offset,
+        bat_len,
+        block_size,
+        logical_sector_size,
+        target_len as u64,
+        &mut out,
+        &zero_buf,
+        "disk0.img",
+        packed,
+        &mut written,
+        &guard,
+        &cancel,
+    )?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2729,5 +3182,141 @@ mod tests {
         .err()
         .expect("excessive chunk count must fail instead of truncating");
         assert!(err.to_string().contains("safety limit"), "{err}");
+    }
+
+    fn build_synthetic_vhdx(virtual_size: u64, file_param_flags: u32) -> Vec<u8> {
+        let block_size = 1024 * 1024u32; // 1 MiB
+        let logical_sector = 512u32;
+        let bat_offset = 0x10_0000usize; // 1 MiB
+        let bat_len = 0x10_0000usize; // 1 MiB
+        let meta_offset = 0x20_0000usize; // 2 MiB
+        let meta_len = 0x10_0000usize; // 1 MiB
+        let payload_offset = 0x30_0000usize; // 3 MiB
+        let total_len = payload_offset + block_size as usize;
+        let mut img = vec![0u8; total_len];
+
+        img[0..8].copy_from_slice(b"vhdxfile");
+
+        // Header 1 (seq 1) and Header 2 (seq 2, preferred)
+        for (off, seq) in [(VHDX_HEADER_1_OFF, 1u64), (VHDX_HEADER_2_OFF, 2u64)] {
+            let hdr = &mut img[off..off + VHDX_HEADER_LEN];
+            hdr[0..4].copy_from_slice(b"head");
+            hdr[8..16].copy_from_slice(&seq.to_le_bytes());
+            hdr[68..70].copy_from_slice(&1u16.to_le_bytes());
+            let crc = vhdx_crc32c_zeroed_field(hdr);
+            hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+        }
+
+        // Region table 1
+        {
+            let tbl = &mut img[VHDX_REGION_1_OFF..VHDX_REGION_1_OFF + VHDX_REGION_LEN];
+            tbl[0..4].copy_from_slice(b"regi");
+            tbl[8..12].copy_from_slice(&2u32.to_le_bytes());
+            // Entry 0: BAT
+            tbl[16..32].copy_from_slice(&VHDX_BAT_GUID);
+            tbl[32..40].copy_from_slice(&(bat_offset as u64).to_le_bytes());
+            tbl[40..44].copy_from_slice(&(bat_len as u32).to_le_bytes());
+            // Entry 1: Metadata
+            tbl[48..64].copy_from_slice(&VHDX_META_GUID);
+            tbl[64..72].copy_from_slice(&(meta_offset as u64).to_le_bytes());
+            tbl[72..76].copy_from_slice(&(meta_len as u32).to_le_bytes());
+            let crc = vhdx_crc32c_zeroed_field(tbl);
+            tbl[4..8].copy_from_slice(&crc.to_le_bytes());
+        }
+
+        // Metadata region
+        {
+            let meta = &mut img[meta_offset..meta_offset + meta_len];
+            meta[0..8].copy_from_slice(b"metadata");
+            meta[10..12].copy_from_slice(&3u16.to_le_bytes());
+            let data_base = 0x10000usize;
+            // Item 0: File Parameters (8 bytes)
+            meta[32..48].copy_from_slice(&VHDX_ITEM_FILE_PARAMS);
+            meta[48..52].copy_from_slice(&(data_base as u32).to_le_bytes());
+            meta[52..56].copy_from_slice(&8u32.to_le_bytes());
+            meta[data_base..data_base + 4].copy_from_slice(&block_size.to_le_bytes());
+            meta[data_base + 4..data_base + 8].copy_from_slice(&file_param_flags.to_le_bytes());
+            // Item 1: Virtual Disk Size (8 bytes)
+            meta[64..80].copy_from_slice(&VHDX_ITEM_VIRTUAL_SIZE);
+            meta[80..84].copy_from_slice(&((data_base + 16) as u32).to_le_bytes());
+            meta[84..88].copy_from_slice(&8u32.to_le_bytes());
+            meta[data_base + 16..data_base + 24].copy_from_slice(&virtual_size.to_le_bytes());
+            // Item 2: Logical Sector Size (4 bytes)
+            meta[96..112].copy_from_slice(&VHDX_ITEM_LOGICAL_SECTOR);
+            meta[112..116].copy_from_slice(&((data_base + 32) as u32).to_le_bytes());
+            meta[116..120].copy_from_slice(&4u32.to_le_bytes());
+            meta[data_base + 32..data_base + 36].copy_from_slice(&logical_sector.to_le_bytes());
+        }
+
+        // BAT: block 0 = unmapped/zero (state 2), block 1 = fully present at payload_offset (state 6)
+        let bat_entry_0 = 2u64;
+        let bat_entry_1 = (((payload_offset as u64) >> 20) << 20) | 6u64;
+        img[bat_offset..bat_offset + 8].copy_from_slice(&bat_entry_0.to_le_bytes());
+        img[bat_offset + 8..bat_offset + 16].copy_from_slice(&bat_entry_1.to_le_bytes());
+
+        // Payload block 1 pattern
+        img[payload_offset..payload_offset + block_size as usize].fill(0x5A);
+        img
+    }
+
+    #[test]
+    fn vhdx_decodes_sparse_and_present_blocks_and_streams_safely() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use zipr_core::{BombLimits, ConflictPolicy};
+
+        let vs = 2 * 1024 * 1024u64; // 2 MiB: block 0 zero, block 1 = 0x5A
+        let img = build_synthetic_vhdx(vs, 0);
+        let c = DiskImageContainer::open(
+            FormatId::Vhdx,
+            ArchiveSource::from_bytes("test.vhdx", img),
+        )
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path().join("ok"));
+        opts.conflict = ConflictPolicy::Overwrite;
+        let sum = c.extract_to(&opts, None).unwrap();
+        assert_eq!(sum.bytes_written, vs);
+        let out = fs::read(opts.dest_dir.join("disk0.img")).unwrap();
+        assert_eq!(out.len() as u64, vs);
+        assert!(out[..1024 * 1024].iter().all(|&b| b == 0));
+        assert!(out[1024 * 1024..].iter().all(|&b| b == 0x5A));
+
+        let mut b_opts = ExtractOptions::new(tmp.path().join("bomb"));
+        b_opts.bomb_limits = BombLimits {
+            max_total_bytes: Some(512 * 1024),
+            ..Default::default()
+        };
+        assert!(c.extract_to(&b_opts, None).is_err());
+        assert!(!b_opts.dest_dir.join("disk0.img").exists());
+
+        let mut c_opts = ExtractOptions::new(tmp.path().join("cancel"));
+        c_opts.cancel_flag = Arc::new(AtomicBool::new(true));
+        assert!(matches!(c.extract_to(&c_opts, None), Err(ZiprError::Cancelled)));
+    }
+
+    #[test]
+    fn vhdx_rejects_huge_virtual_size_without_oom() {
+        let img = build_synthetic_vhdx(1024 * 1024 * 1024 * 1024u64, 0); // 1 TiB
+        let err = DiskImageContainer::open(
+            FormatId::Vhdx,
+            ArchiveSource::from_bytes("huge.vhdx", img),
+        )
+        .err()
+        .expect("1 TiB VHDX must fail safety limit without OOM");
+        assert!(err.to_string().contains("safety limit"), "{err}");
+    }
+
+    #[test]
+    fn vhdx_rejects_differencing_parent() {
+        let img = build_synthetic_vhdx(2 * 1024 * 1024u64, 0x02); // HasParent=1
+        let err = DiskImageContainer::open(
+            FormatId::Vhdx,
+            ArchiveSource::from_bytes("diff.vhdx", img),
+        )
+        .err()
+        .expect("differencing VHDX must be rejected");
+        assert!(matches!(err, ZiprError::UnsupportedFormat(_)));
     }
 }
