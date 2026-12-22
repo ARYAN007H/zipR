@@ -3,12 +3,28 @@ pub mod rar4;
 pub mod rar5;
 
 pub use rar4::{RAR4_MAGIC, Rar4Container};
-pub use rar5::{RAR5_MAGIC, Rar5Container};
+pub use rar5::{RAR5_MAGIC, Rar5Container, parse_rar_part_path};
+
+use std::path::Path;
 
 use zipr_core::{ArchiveContainer, ArchiveSource, Result, ZiprError};
 
 pub fn open_rar(source: ArchiveSource) -> Result<Box<dyn ArchiveContainer>> {
     open_rar_with_password(source, None)
+}
+
+pub fn open_rar_path(path: &Path, password: Option<&str>) -> Result<Box<dyn ArchiveContainer>> {
+    let source = ArchiveSource::open_file(path)?;
+    let bytes = source.as_bytes();
+    if bytes.starts_with(RAR5_MAGIC) {
+        Ok(Box::new(Rar5Container::open_path(path, password)?))
+    } else if bytes.starts_with(RAR4_MAGIC) {
+        Ok(Box::new(Rar4Container::open(source)?))
+    } else {
+        Err(ZiprError::UnsupportedFormat(
+            "not a valid RAR4 or RAR5 header".into(),
+        ))
+    }
 }
 
 pub fn open_rar_with_password(
@@ -234,5 +250,140 @@ mod tests {
         let err = c.read_entry_bytes(0, None, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("m3") && msg.contains("not supported"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn rar5_verify_all_passes_valid_and_detects_corrupt_crc() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR5_MAGIC);
+        push_rar5_store_block(&mut archive, b"one.txt", b"first rar5 verified entry");
+        push_rar5_store_block(&mut archive, b"two.txt", b"second rar5 verified entry");
+
+        let c = Rar5Container::open(ArchiveSource::from_bytes("ok.rar", archive.clone())).unwrap();
+        let (files, bytes) = c.verify_all(None).unwrap();
+        assert_eq!(files, 2);
+        assert_eq!(
+            bytes,
+            (b"first rar5 verified entry".len() + b"second rar5 verified entry".len()) as u64
+        );
+
+        let mut corrupt = archive;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        let c_bad = Rar5Container::open(ArchiveSource::from_bytes("bad.rar", corrupt)).unwrap();
+        assert!(c_bad.verify_all(None).is_err());
+    }
+
+    #[test]
+    fn rar5_multi_volume_part1_part2_extracts_and_verifies() {
+        fn push_vint(dst: &mut Vec<u8>, mut v: usize) {
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                dst.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn make_split_vol(
+            hflags: u64,
+            name: &[u8],
+            total_unpacked: usize,
+            seg_payload: &[u8],
+            full_crc: u32,
+        ) -> Vec<u8> {
+            let mut body = Vec::new();
+            push_vint(&mut body, 2); // HDR_FILE
+            push_vint(&mut body, hflags as usize); // HFL_DATA | SPLIT_*
+            push_vint(&mut body, seg_payload.len()); // data_size
+            body.push(0x04); // CRC32 present
+            push_vint(&mut body, total_unpacked);
+            body.push(0x20); // attrs
+            body.extend_from_slice(&full_crc.to_le_bytes());
+            body.push(0x00); // Store
+            body.push(0x00); // host_os
+            push_vint(&mut body, name.len());
+            body.extend_from_slice(name);
+
+            let mut hdr_with_size = Vec::new();
+            push_vint(&mut hdr_with_size, body.len());
+            hdr_with_size.extend_from_slice(&body);
+            let hdr_crc = crc32_hash(&hdr_with_size);
+
+            let mut out = Vec::new();
+            out.extend_from_slice(RAR5_MAGIC);
+            out.extend_from_slice(&hdr_crc.to_le_bytes());
+            out.extend_from_slice(&hdr_with_size);
+            out.extend_from_slice(seg_payload);
+            out
+        }
+
+        let full_payload = b"hello from part1 +++ and continued cleanly in part2!";
+        let split_at = 21;
+        let full_crc = crc32_hash(full_payload);
+        let vol1 = make_split_vol(
+            0x02 | 0x10, // HFL_DATA | HFL_SPLITAFTER
+            b"split_file.txt",
+            full_payload.len(),
+            &full_payload[..split_at],
+            full_crc,
+        );
+        let vol2 = make_split_vol(
+            0x02 | 0x08, // HFL_DATA | HFL_SPLITBEFORE
+            b"split_file.txt",
+            full_payload.len(),
+            &full_payload[split_at..],
+            full_crc,
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "zipr_rar5_mv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("bundle.part01.rar");
+        let p2 = dir.join("bundle.part02.rar");
+        std::fs::write(&p1, &vol1).unwrap();
+        std::fs::write(&p2, &vol2).unwrap();
+
+        let c = open_rar_path(&p1, None).unwrap();
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].path, "split_file.txt");
+        assert_eq!(c.entries()[0].size, full_payload.len() as u64);
+
+        let (files, bytes) = c.verify_all(None).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(bytes, full_payload.len() as u64);
+
+        let out_dir = dir.join("out");
+        let sum = c
+            .extract_to(&zipr_core::ExtractOptions::new(&out_dir), None)
+            .unwrap();
+        assert_eq!(sum.files_extracted, 1);
+        assert_eq!(
+            std::fs::read(out_dir.join("split_file.txt")).unwrap(),
+            full_payload
+        );
+
+        // Removing part02 must produce a clear missing-volume error.
+        std::fs::remove_file(&p2).unwrap();
+        let err = match open_rar_path(&p1, None) {
+            Ok(_) => panic!("expected missing volume error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("part02.rar"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

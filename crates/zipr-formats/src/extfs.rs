@@ -730,7 +730,7 @@ impl ExtFsContainer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stream_inode<W: Write>(
+    fn stream_inode<W: Write + ?Sized>(
         &self,
         inode: &ExtInode,
         entry_name: &str,
@@ -891,6 +891,46 @@ impl ArchiveContainer for ExtFsContainer {
             }
         }
         Ok((files, total_bytes))
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &zipr_core::BombLimits,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if entry.is_dir || entry.is_symlink {
+            return Ok(0);
+        }
+        let default_cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let inode = self
+            .inodes
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
+        self.stream_inode(
+            inode,
+            &entry.path,
+            entry.packed_size,
+            out,
+            &zero_buf,
+            &guard,
+            cancel,
+        )
     }
 
     fn extract_to(

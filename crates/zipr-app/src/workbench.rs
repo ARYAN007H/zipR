@@ -228,6 +228,16 @@ impl ZiprWorkbench {
             cx.notify();
             return;
         }
+        if entry.size > crate::state::MAX_NESTED_ARCHIVE_DIVE_BYTES {
+            self.model.status_banner = format!(
+                "Nested archive '{}' ({}) exceeds {} MiB in-memory dive limit; extract it to disk to open",
+                entry.name,
+                zipr_core::human_size(entry.size),
+                crate::state::MAX_NESTED_ARCHIVE_DIVE_BYTES / (1024 * 1024)
+            );
+            cx.notify();
+            return;
+        }
         let Some(container) = self.model.active_container() else {
             return;
         };
@@ -238,7 +248,12 @@ impl ZiprWorkbench {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = container.read_entry_bytes(entry.id, password.as_deref(), None)?;
+                    let max_dive = crate::state::MAX_NESTED_ARCHIVE_DIVE_BYTES as usize;
+                    let bytes = container.read_entry_bytes(
+                        entry.id,
+                        password.as_deref(),
+                        Some(max_dive),
+                    )?;
                     let reg = ZiprRegistry::default();
                     reg.open_source(
                         ArchiveSource::from_bytes(entry.name.clone(), bytes),
