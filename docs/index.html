@@ -1,489 +1,173 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>zipR — Extract at Hardware Limits | By ARYAN007H</title>
-    <meta
-      name="description"
-      content="A free, open-source Rust archive engine that opens .zip, .rar, .7z, .tar, and 55 more formats at hardware limits. Built by ARYAN007H."
-    />
-    <meta property="og:title" content="zipR — Extract at Hardware Limits" />
-    <meta
-      property="og:description"
-      content="Free, open-source archive engine written in Rust. 7.64 GiB/s .tar throughput, 2.52 GiB/s .zip throughput, 3.3 ms indexed file lookup, and 59 supported formats."
-    />
-    <script>
-      (function () {
-        try {
-          var saved = localStorage.getItem('zipr-theme');
-          if (saved === 'light' || saved === 'dark') {
-            document.documentElement.setAttribute('data-theme', saved);
-          }
-        } catch (e) {}
-      })();
-    </script>
-    <meta property="og:type" content="website" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..120,600..900&family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="./styles.css" />
-  </head>
-  <body>
-    <a class="skip-link" href="#main-content">Skip to main content</a>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0a1440" />
+  <title>zipR: the parallel archive engine</title>
+  <meta name="description" content="Parallel Rust archive engine and GPUI desktop workbench for 59 formats. Pull one file from a solid archive 446.7× faster, or stream 2.50 GiB in 5.6 MiB peak RAM." />
+  <meta property="og:title" content="zipR: the parallel archive engine" />
+  <meta property="og:description" content="Unpack 59 formats in parallel. 446.7× faster solid tail seek. 5.6 MiB peak RAM on 2.50 GiB under MemoryMax=128M." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a1440'/%3E%3Crect x='5' y='6' width='22' height='20' rx='3' fill='%231633d8'/%3E%3Crect x='13' y='6' width='6' height='20' fill='%23dfff3b'/%3E%3Crect x='5' y='14' width='22' height='4' fill='%23b8f2d8'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Gabarito:wght@400;500;600;700;800;900&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="rail" aria-hidden="true"><i></i></div>
+  <nav class="top-nav" aria-label="Jump to section">
+    <a class="nav-brand" href="#hero">zipR</a>
+    <a href="#race">Race</a>
+    <a href="#press">Pack</a>
+    <a href="#formats">Formats</a>
+    <a href="#scale">Memory</a>
+    <a href="#crates">Crates</a>
+    <a href="#cli">Commands</a>
+    <button id="kb" type="button" aria-label="Open quick jump palette">Jump (Ctrl K)</button>
+  </nav>
 
-    <header class="site-header" id="top">
-      <div class="container header-inner">
-        <a class="brand" href="#top" aria-label="zipR home">
-          <span class="brand-mark" aria-hidden="true">
-            <span class="bm-1"></span>
-            <span class="bm-2"></span>
-            <span class="bm-3"></span>
-            <span class="bm-4"></span>
-          </span>
-          <span class="brand-name">zipR</span>
-        </a>
+  <dialog id="pal" aria-label="Quick jump">
+    <input id="q" type="search" placeholder="Where to?" aria-label="Search sections" />
+    <div id="res"></div>
+  </dialog>
 
-        <nav class="site-nav" aria-label="Primary">
-          <a href="#performance">Performance</a>
-          <a href="#how-it-works">How it works</a>
-          <a href="#formats">Formats</a>
-          <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer">GitHub</a>
-        </nav>
-
-        <div class="header-right">
-          <button
-            type="button"
-            class="theme-toggle"
-            id="themeToggle"
-            aria-label="Switch color theme"
-            aria-pressed="false"
-          >
-            Theme
-          </button>
-          <a
-            class="btn btn-primary btn-sm"
-            href="https://github.com/ARYAN007H/zipR/releases/latest"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Download
-          </a>
-          <button
-            type="button"
-            class="menu-toggle"
-            id="menuToggle"
-            aria-expanded="false"
-            aria-controls="mobileNav"
-            aria-label="Open navigation menu"
-          >
-            <span class="menu-bars" aria-hidden="true"></span>
-          </button>
+  <!-- ==================== HERO: PLAYABLE PARCEL BAND-CUTTER ==================== -->
+  <header id="hero">
+    <div class="stick">
+      <div class="under">
+        <div class="under-inner">
+          <strong class="giant" id="heroGiant">446.7×</strong>
+          <p class="under-copy">faster than 7-Zip pulling the last file from a 2,800-file solid archive</p>
+          <div class="under-sub" id="heroCiText">5.6 MiB peak RAM on 2.50 GiB under 128M cgroup &middot; 10 full read/write, 32 extract-only, and 17 identify-only formats &middot; 119 TESTS PASSING</div>
+          <a class="go" href="https://github.com/ARYAN007H/zipR/releases/latest">Download zipR 0.1.0</a>
         </div>
       </div>
 
-      <nav class="mobile-nav" id="mobileNav" aria-label="Mobile" hidden>
-        <div class="container mobile-nav-inner">
-          <a href="#performance">Performance</a>
-          <a href="#how-it-works">How it works</a>
-          <a href="#formats">Formats</a>
-          <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
-          <a
-            href="https://github.com/ARYAN007H/zipR/releases/latest"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="mobile-dl"
-          >
-            Download v0.1.0 ↗
-          </a>
-        </div>
-      </nav>
-    </header>
+      <canvas id="c" role="img" aria-label="zipR parallel archive engine. Drag the cutter blade or scroll down to snap the freight straps and fan the archive open."></canvas>
+      <button id="cue" type="button">Slice open</button>
+    </div>
+  </header>
 
-    <main id="main-content">
-      <!-- HERO: Pure clarity + real terminal recording (zero filler graphics, zero competitor callouts) -->
-      <section class="hero" aria-labelledby="hero-heading">
-        <div class="container hero-layout">
-          <div class="hero-copy">
-            <h1 class="hero-title" id="hero-heading">
-              Extract at<br />
-              hardware <span class="nowrap">limits<span class="period-mark" aria-hidden="true"></span></span>
-            </h1>
+  <main>
+    <!-- Diagonal counter-scrolling freight tape -->
+    <div class="tape" aria-hidden="true">
+      <p id="t1"></p>
+      <p id="t2"></p>
+    </div>
 
-            <p class="hero-lead">
-              A free, open-source archive engine written in Rust. Opens <strong>.zip</strong>, <strong>.rar</strong>, <strong>.7z</strong>, <strong>.tar</strong>, and 55 more formats — with zero bloat, ads, or tracking.
-            </p>
+    <!-- ==================== 1. LIVE 4-CORE RACE ==================== -->
+    <section class="s" id="race">
+      <h2>Race it<br>against 7-Zip</h2>
+      <p class="lead">Real timings from GitHub Actions (AMD EPYC 9V74, 4 logical cores, run #50826532573), played back in proportion. Pick a job and watch them finish.</p>
+      <div class="row" id="tabs" role="group" aria-label="Benchmark jobs"></div>
 
-            <div class="hero-actions">
-              <a
-                class="btn btn-primary btn-lg"
-                href="https://github.com/ARYAN007H/zipR/releases/latest"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Download v0.1.0 <span aria-hidden="true">↗</span>
-              </a>
-              <button type="button" class="btn btn-outline btn-lg" id="copyInstallBtn">
-                Copy install command
-              </button>
-            </div>
-
-            <div class="install-box" aria-label="Quick terminal install">
-              <div class="install-scroll">
-                <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh</code>
-              </div>
-              <button type="button" class="copy-icon-btn" id="copyIconBtn" aria-label="Copy shell install command">
-                Copy
-              </button>
-            </div>
-
-            <p class="hero-meta">
-              <span>Linux · macOS · Windows</span>
-              <span aria-hidden="true">·</span>
-              <span>MIT / Apache-2.0</span>
-              <span aria-hidden="true">·</span>
-              <span>By ARYAN007H</span>
-              <span class="copy-status" id="copyFeedback" role="status" aria-live="polite"></span>
-            </p>
-          </div>
-
-          <!-- Useful, theme-consistent Quick Start card (no filler graphic, no competitor names) -->
-          <div class="hero-quickstart" aria-label="Quick start commands">
-            <div class="qs-head">
-              <span class="qs-title">Quick start</span>
-              <a class="qs-meta qs-link" id="artRunLabel" href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139" target="_blank" rel="noopener noreferrer">CI Run #50701470139 ↗</a>
-            </div>
-            <div class="qs-step">
-              <div class="qs-step-top">
-                <span class="qs-label">1. Install</span>
-                <button type="button" class="btn-mini-copy" data-copy="cargo install --git https://github.com/ARYAN007H/zipR zipr-cli">Copy</button>
-              </div>
-              <code>cargo install --git https://github.com/ARYAN007H/zipR zipr-cli</code>
-            </div>
-            <div class="qs-step">
-              <div class="qs-step-top">
-                <span class="qs-label">2. Extract any archive</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr x archive.zip -o ./out">Copy</button>
-              </div>
-              <code>zipr x archive.zip -o ./out</code>
-            </div>
-            <div class="qs-step">
-              <div class="qs-step-top">
-                <span class="qs-label">3. Verify without writing to disk</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr t archive.zip">Copy</button>
-              </div>
-              <code>zipr t archive.zip</code>
-            </div>
-            <div class="qs-step">
-              <div class="qs-step-top">
-                <span class="qs-label">4. Cap threads for low-RAM devices</span>
-                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 x archive.7z -o ./out">Copy</button>
-              </div>
-              <code>zipr --threads 2 x archive.7z -o ./out</code>
-            </div>
-            <div class="qs-foot">
-              <span>59 formats · auto-detected from file headers</span>
-              <span class="qs-status" id="qsCopyStatus" role="status" aria-live="polite"></span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Real self-measured metrics only (no competitor names) -->
-        <div class="proof-strip" aria-label="Measured zipR performance">
-          <div class="container proof-grid">
-            <div class="proof-item">
-              <span class="proof-num" id="statTar1g">7.64 GiB/s</span>
-              <span class="proof-title">1 GB .tar extraction</span>
-              <span class="proof-sub" id="statTar1gDetail">0.131s · 16 shards</span>
-            </div>
-            <div class="proof-item">
-              <span class="proof-num" id="statZip1g">2.52 GiB/s</span>
-              <span class="proof-title">1 GB .zip extraction</span>
-              <span class="proof-sub" id="statZip1gDetail">0.397s · CRC32 verified</span>
-            </div>
-            <div class="proof-item">
-              <span class="proof-num" id="statPack">0.076s</span>
-              <span class="proof-title">Pack 3,000 files to .zip</span>
-              <span class="proof-sub" id="statPackDetail">3,000 files · 155.3 MiB raw</span>
-            </div>
-            <div class="proof-item">
-              <span class="proof-num is-signal" id="statSeek">3.3 ms</span>
-              <span class="proof-title">Indexed file lookup</span>
-              <span class="proof-sub" id="statSeekDetail">2,800-file solid archive</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- SECTION 1: Measured Performance (zipR's own CI receipts — zero competitor comparisons) -->
-      <section class="section section-paper" id="performance" aria-labelledby="perf-heading">
-        <div class="container">
-          <div class="section-header">
-            <div>
-              <h2 class="section-title" id="perf-heading">Measured in automated CI.</h2>
-              <p class="section-sub">
-                Every elapsed time and throughput figure below comes verbatim from <strong>zipR 0.1.0</strong> running on a 4-vCPU Linux runner.
-              </p>
-            </div>
-            <a
-              class="text-link"
-              id="ciReceiptLink"
-              href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              View raw CI run ↗
-            </a>
-          </div>
-
-          <div class="tabs-bar" role="tablist" aria-label="Performance views" id="perfTabs">
-            <button type="button" role="tab" class="tab-btn is-active" aria-selected="true" data-tab="throughput">
-              Throughput
-            </button>
-            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-tab="all">
-              All 9 tests
-            </button>
-            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-tab="codecs">
-              Codec speeds
-            </button>
-            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-tab="safety">
-              Safety &amp; limits
-            </button>
-          </div>
-
-          <div class="bench-panel" id="perfPanel" role="tabpanel" aria-live="polite">
-            <!-- Populated cleanly by app.js -->
-          </div>
-        </div>
-      </section>
-
-      <!-- SECTION 2: How It Works (Interactive Indexed Lookup + Everyday Commands) -->
-      <section class="section section-paper section-bordered" id="how-it-works" aria-labelledby="how-heading">
-        <div class="container">
-          <div class="section-header">
-            <div>
-              <h2 class="section-title" id="how-heading">Simple commands. Instant file access.</h2>
-              <p class="section-sub">
-                Copy everyday commands below, or click any chunk to see how <code>.zipr</code> opens one file from the end of a solid archive in a single jump.
-              </p>
-            </div>
-          </div>
-
-          <div class="tabs-bar" role="tablist" aria-label="Guide views" id="demoTabs">
-            <button type="button" role="tab" class="tab-btn is-active" aria-selected="true" data-demo="seek">
-              Indexed file lookup
-            </button>
-            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-demo="commands">
-              Everyday commands
-            </button>
-            <button type="button" role="tab" class="tab-btn" aria-selected="false" data-demo="engineering">
-              Reliability &amp; desktop
-            </button>
-          </div>
-
-          <div id="demoSeek" role="tabpanel">
-            <div class="seek-box">
-              <div class="seek-left">
-                <div class="seek-head">
-                  <span class="seek-kicker">Pick any chunk in a 2,800-file archive (00–27)</span>
-                  <div class="seek-btns">
-                    <button type="button" class="seg-btn" id="seekFirstBtn">First (00)</button>
-                    <button type="button" class="seg-btn" id="seekRandBtn">Random</button>
-                    <button type="button" class="seg-btn is-active" id="seekTailBtn">Last (27)</button>
-                  </div>
-                </div>
-                <div class="chunk-grid" id="chunkGrid" role="group" aria-label="Archive chunks 00 through 27"></div>
-              </div>
-
-              <div class="seek-right">
-                <span class="seek-kicker">Selected entry</span>
-                <p class="seek-file" id="seekPath">pkg_27/file_2799.txt</p>
-                <p class="seek-big" id="seekTime">3.3 ms</p>
-                <p class="seek-desc" id="seekDesc">
-                  zipR reads the footer index and jumps straight to <strong>chunk 27</strong> — skipping the other <strong>27 chunks (96.4%)</strong> completely.
-                </p>
-
-                <div class="compare-bars">
-                  <div class="cbar-row">
-                    <span>Read</span>
-                    <div class="cbar-track"><div class="cbar-fill is-zipr" id="readBar"></div></div>
-                    <strong id="readCount">1 chunk</strong>
-                  </div>
-                  <div class="cbar-row">
-                    <span>Skipped</span>
-                    <div class="cbar-track"><div class="cbar-fill is-base" id="skipBar"></div></div>
-                    <strong id="skipCount">27 chunks</strong>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div id="demoCommands" role="tabpanel" hidden>
-            <div class="cmd-list" aria-label="Common commands">
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Extract any archive</span>
-                  <code>zipr x archive.zip -o ./out</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr x archive.zip -o ./out">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Create a parallel .zip archive</span>
-                  <code>zipr a ./folder archive.zip</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr a ./folder archive.zip">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Extract a .rar archive</span>
-                  <code>zipr x bundle.rar -o ./out</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr x bundle.rar -o ./out">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Preview one file without unpacking</span>
-                  <code>zipr p backup.zipr path/to/file.txt</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr p backup.zipr path/to/file.txt">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Pack .tar.xz with custom compression level</span>
-                  <code>zipr a -l 6 ./folder release.tar.xz</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr a -l 6 ./folder release.tar.xz">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Strip top folder and keep compound .tar.gz intact</span>
-                  <code>zipr x --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr x --strip-components 1 --no-unwrap-tar bundle.tar.gz -o ./out">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Limit worker threads on low-RAM hardware</span>
-                  <code>zipr --threads 2 x archive.7z -o ./out</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr --threads 2 x archive.7z -o ./out">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Verify checksums in memory (zero disk writes)</span>
-                  <code>zipr t archive.zip</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="zipr t archive.zip">Copy</button>
-              </div>
-              <div class="cmd-row">
-                <div>
-                  <span class="cmd-label">Pass archive password safely via stdin</span>
-                  <code>printf '%s' "$PW" | zipr t --password-stdin secret.zipr</code>
-                </div>
-                <button type="button" class="btn-mini-copy" data-copy="printf '%s' &quot;$PW&quot; | zipr t --password-stdin secret.zipr">Copy</button>
-              </div>
-              <p class="copy-status" id="cmdCopyStatus" role="status" aria-live="polite"></p>
-            </div>
-          </div>
-
-          <div id="demoEngineering" role="tabpanel" hidden>
-            <div class="eng-ledger">
-              <div class="eng-col">
-                <h3>Real-tool interoperability</h3>
-                <p>Every CI build runs an end-to-end compatibility script against real <code>zip</code>, <code>unzip</code>, <code>tar</code>, <code>gzip</code>, <code>xz</code>, <code>zstd</code>, <code>bzip2</code>, <code>7z</code>, and <code>rar</code> (RAR5) binaries — including Unicode names, spaces, empty folders, and truncated files.</p>
-                <p class="eng-meta">scripts/interop_test.sh · Automated on every PR</p>
-              </div>
-              <div class="eng-col">
-                <h3>Built for low-RAM devices</h3>
-                <p>Compound tar streams decode through a bounded single-pass pipeline, header pre-allocations stop at 64 MiB, LZMA2 dictionaries clamp to 128 MiB, Argon2id caps at 256 MiB, and <code>--threads</code> limits CPU and memory pressure.</p>
-                <p class="eng-meta">Zero-disk verify · Streaming extract · Partial cleanup</p>
-              </div>
-              <div class="eng-col">
-                <h3>Native GPUI desktop app</h3>
-                <p><code>zipr-gui</code> keeps the UI responsive by running extract, verify, previews, and nested archive navigation off the main thread, with safe <code>Skip</code> defaults, live <code>Cmd/Ctrl+F</code> search, and a <code>Cmd/Ctrl+K</code> command palette.</p>
-                <p class="eng-meta">Linux · macOS · Windows · Author ARYAN007H</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- SECTION 3: Searchable 59-Format Directory -->
-      <section class="section section-paper section-bordered" id="formats" aria-labelledby="formats-heading">
-        <div class="container">
-          <div class="section-header">
-            <div>
-              <h2 class="section-title" id="formats-heading">Opens 59 formats.</h2>
-              <p class="section-sub">Search by file extension or format name to check what zipR reads, writes, and encrypts.</p>
-            </div>
-            <div class="search-field">
-              <label class="sr-only" for="formatSearch">Search supported formats</label>
-              <input
-                id="formatSearch"
-                type="search"
-                placeholder="Search (e.g. zip, rar, iso, dmg)..."
-              />
-            </div>
-          </div>
-
-          <div class="format-cats" id="formatCats" role="tablist" aria-label="Format categories"></div>
-          <p class="format-count" id="formatCountLabel" aria-live="polite">Showing 59 of 59 formats</p>
-          <div class="format-grid" id="formatGrid"></div>
-        </div>
-      </section>
-
-      <!-- Clean Open Source Banner -->
-      <section class="cta-band" aria-labelledby="cta-heading">
-        <div class="container cta-inner">
-          <div>
-            <h2 class="cta-title" id="cta-heading">Free, open-source, and safe to inspect.</h2>
-            <p class="cta-sub">Zero telemetry. Clean-room RAR5. Built and maintained by ARYAN007H.</p>
-          </div>
-          <div class="cta-actions">
-            <a
-              class="btn btn-primary btn-lg"
-              href="https://github.com/ARYAN007H/zipR/releases/latest"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Download v0.1.0 ↗
-            </a>
-            <a
-              class="btn btn-outline btn-lg"
-              href="https://github.com/ARYAN007H/zipR"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Star on GitHub ↗
-            </a>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <footer class="site-footer">
-      <div class="container footer-row">
-        <div>
-          <p class="footer-brand">zipR by ARYAN007H</p>
-          <p class="footer-note">Open source under MIT OR Apache-2.0.</p>
-        </div>
-        <nav class="footer-links" aria-label="Footer">
-          <a href="https://github.com/ARYAN007H/zipR/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="https://github.com/ARYAN007H/zipR/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
-          <a href="https://github.com/ARYAN007H/zipR/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
-          <a href="https://github.com/ARYAN007H/zipR/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
-          <a href="https://github.com/ARYAN007H/zipR/actions/runs/50701470139" target="_blank" rel="noopener noreferrer">CI Run</a>
-          <a href="#top">Back to top ↑</a>
-        </nav>
+      <div class="lane z">
+        <div class="lane-head"><span>zipR</span><span id="tz">0.000s</span></div>
+        <div class="track"><span class="box" id="bz">zR</span></div>
       </div>
-      <div class="footer-wordmark" aria-hidden="true">zipR</div>
-    </footer>
+      <div class="lane">
+        <div class="lane-head"><span id="baseLabel">7-Zip 26.00</span><span id="ts">0.000s</span></div>
+        <div class="track"><span class="box" id="bs">7z</span></div>
+      </div>
 
-    <script type="module" src="./app.js"></script>
-  </body>
+      <p id="win" aria-live="polite"></p>
+      <p class="race-note" id="raceNote"></p>
+    </section>
+
+    <!-- ==================== 2. REAL BROWSER VACUUM-PACKER ==================== -->
+    <section class="s" id="press">
+      <h2>Vacuum-pack<br>a file</h2>
+      <p class="lead">Drop any file onto the bay. This demo runs your browser’s real Deflate stream (not zipR), and nothing ever leaves this tab.</p>
+      <div class="row">
+        <button id="pick" type="button">Choose a file</button>
+        <button id="self" type="button">Pack this page</button>
+        <button id="sampleBtn" type="button">Pack sample.zipr (19 KB)</button>
+        <input type="file" id="file" hidden />
+      </div>
+
+      <div id="bed" tabindex="0" role="button" aria-label="Drop a file here to compress it with browser Deflate">
+        <div id="ram-top" class="piston"></div>
+        <div id="blk">Drop a file here</div>
+        <div id="ram-bot" class="piston"></div>
+      </div>
+      <p id="out" aria-live="polite"></p>
+    </section>
+
+    <!-- ==================== 3. 59-FORMAT MAGNETIC LOCKER WALL ==================== -->
+    <section class="s" id="formats">
+      <h2>59 formats,<br>one tool</h2>
+      <p class="lead" id="fmtLead">10 full read/write, 32 extract-only, and 17 identify-only formats. Type to isolate one, or stack all 59 together.</p>
+      <div class="fmt-bar">
+        <input id="find" type="search" placeholder="Type iso, rar, zst, dmg..." aria-label="Find a format" />
+        <button id="zb" type="button" aria-pressed="false">Stack into .zipr</button>
+      </div>
+      <p id="ans" aria-live="polite"></p>
+      <div id="pile"></div>
+    </section>
+
+    <!-- ==================== 4. REAL SPRING-BALANCE MEMORY SCALE ==================== -->
+    <section class="s" id="scale">
+      <h2>Held under<br>128 MiB</h2>
+      <p class="lead">Measured peak VmHWM while streaming 2.50 GiB with swap turned off (CI run #50825744917). Pick a real run and watch the spring scale settle.</p>
+
+      <div class="scale-layout">
+        <div class="dial-wrap" aria-hidden="true">
+          <svg id="dialSvg" viewBox="0 0 360 220" class="dial-svg">
+            <path d="M 38 188 A 142 142 0 0 1 322 188" fill="none" stroke="rgba(10,20,64,0.16)" stroke-width="26" />
+            <path d="M 38 188 A 142 142 0 0 1 322 188" fill="none" stroke="#0a1440" stroke-width="3" />
+            <path id="dialDangerArc" d="M 284 96 A 142 142 0 0 1 322 188" fill="none" stroke="#1633d8" stroke-width="10" stroke-dasharray="6 4" />
+            <g id="dialTicks"></g>
+            <g id="dialNeedle" style="transform-origin:180px 188px;transform:rotate(-86deg)">
+              <polygon points="174,188 180,58 186,188" fill="#0a1440" />
+              <circle cx="180" cy="188" r="14" fill="#dfff3b" stroke="#0a1440" stroke-width="3" />
+            </g>
+            <text x="42" y="210" class="dial-txt">0 MiB</text>
+            <text x="180" y="34" text-anchor="middle" class="dial-txt">64 MiB</text>
+            <text x="318" y="210" text-anchor="end" class="dial-txt">128 MiB limit</text>
+          </svg>
+          <div class="dial-readout">
+            <strong id="dialVal">5.6 MiB</strong>
+            <span id="dialMeta">RssAnon 0.8 + RssFile 4.8 MiB</span>
+          </div>
+        </div>
+
+        <div class="scale-controls" id="scaleBtns" role="group" aria-label="Recorded 2.50 GiB runs"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 5. SEVEN CRATES ACCORDION ==================== -->
+    <section class="s" id="crates">
+      <h2>Seven crates<br>inside</h2>
+      <p class="lead">Select a spine to pull it open. Everything runs safely: Zip-Slip checks, decompression bomb limits, disguised name sanitizing, and ZRL4 allocation guards.</p>
+      <div id="crateShelf"></div>
+    </section>
+
+    <!-- ==================== 6. SHORT COMMANDS & SHA-256 INSTALL ==================== -->
+    <section class="s" id="cli">
+      <h2>Short commands</h2>
+      <p class="lead">Select any line to copy it straight to your clipboard. Works like 7z, verifies SHA-256 on install.</p>
+      <div id="cmds"></div>
+    </section>
+
+    <!-- ==================== 7. TAKE IT HOME ==================== -->
+    <section class="s" id="get">
+      <h2>Take it home</h2>
+      <div id="dls"></div>
+      <p class="get-meta">
+        <a href="https://github.com/ARYAN007H/zipR/releases/latest/download/SHA256SUMS.txt">SHA-256 sums</a>
+        <a href="https://github.com/ARYAN007H/zipR/blob/main/install.sh">install.sh</a>
+        <a href="https://github.com/ARYAN007H/zipR/actions/runs/50826532573">CI run #50826532573</a>
+        <a href="https://github.com/ARYAN007H/zipR">Source on GitHub</a>
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    Built in Rust by ARYAN007H. MIT or Apache-2.0. Zero telemetry.
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
 </html>

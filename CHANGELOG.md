@@ -2,37 +2,32 @@
 
 All notable changes to **zipR** by **ARYAN007H**.
 
-## `0.1.0` (Latest `main` — Waves 1–20)
+## `0.1.0` (Latest — Waves 1–21 + Production Overhaul)
 
-### Recent Highlights (Waves 15–20)
-- **Wave 20 (Low-RAM Output Cache & Streaming Input Advise)**: Added pipelined Linux `OutputCacheFlusher` (`sync_file_range` + `POSIX_FADV_DONTNEED`, auto-tuning aggressively inside tight cgroup v2 memory limits) + `DropCacheBufWriter` + `AdvisingSliceReader` for streaming compressed `.zip` entries + cached `page_size`, keeping both input `mmap` and dirty output cache bounded under strict `MemoryMax=128M, MemorySwapMax=0` limits with zero overhead on normal 1 GiB workloads. Added CLI `after_help` alias guide and swapped-argument hint on `zipr a`.
-- **Wave 19 (SSD-Speed Parallel Pipelines & 7-Zip-Style CLI Aliases)**: Added parallel 1 MiB independent-block Deflate for large `.zip` files (fixed 1 MiB/batch `spare_pool` leak, dropping `RssAnon` `335.1 → 14.9 MiB`), parallel multi-chunk `.zipr` extraction with single-pass `file_blake3` (`2.50 GiB` JSONL extract `7.83s → 2.36s` / `1,086.5 MiB/s`), zero-copy `Store` chunks, page-aligned `MADV_DONTNEED`, and short aliases (`x`/`e`, `a`/`add`/`c`, `l`/`ls`, `t`/`test`/`v`, `p`/`cat`, `b`, `f`) with extension-based format auto-detection.
-- **Wave 18 (Zip-Bomb Hardening & `ZRL4` Raw LZ4 Blocks)**: Blocked recursive `42.zip` bombs (0 bytes written), cleaned up newly created partial bomb files even under `-y`, added `--max-ratio 0` guidance, and introduced `ZRL4` raw LZ4 block chunks in `.zipr` (`5.8×` faster JSON extract vs legacy frame format).
-- **Waves 15–17 (Syscall/Cache Speedups, Split Volumes & Fuzzing)**: Eliminated `ConflictPolicy::Skip` `statx` probes + Linux `fchmod`, parallelized 3,000-file `.tar` extraction (`0.127s → 0.058s`), added 32 MiB shared-chunk pre-decode cache, zero-copy mmap `Store`, multi-volume `.001+` split assembly, honest RAR4 `m1..m5` diagnostics, and standalone `fuzz/` targets.
+### Wave 21 (`f0ff1b0`) & Production Overhaul (Issue `#55`)
+- **WinZip AES-256 (AE-2) & `.7z` encryption**: O(1)-RAM streaming ZIP AES-256 encrypted packing with `Drop` secret zeroization, plus AES-256 `.7z` encryption with `--no-encrypt-header`.
+- **Streaming disk-image extraction**: Promoted `QCOW2` (v2/v3 with `incompatible_features` & alignment checks) and `VDI` v1.1 plus Dynamic `VHD` alongside Fixed `VHD` and Android Sparse (`256 MiB` in-memory cap, `64 GiB` virtual ceiling, `BombGuard`, `cancel_flag`).
+- **Single-stream read/write & safe mutation**: Promoted `XZ`, `BZip2`, `Brotli`, and `LZ4` to `Full` (`10 Full / 32 ExtractOnly / 17 IdentifyOnly`; 42 readable, 10 writable). Added `delete`/`rename`/`update` with streaming staging, atomic `create_new` reservation, and explicit symlink refusal.
+- **CLI, GPUI & fuzzing parity**: Added `-x`/`--exclude` globs, `-v` volume splits + `.001+` auto-routing, `zipr hash` (`h`), `@listfile` (`16 MiB` cap), `--stdout`, GPUI multi-select/cancel/zeroized password modal, 8 total `cargo-fuzz` targets, and **119 workspace tests + 5 site tests**.
+- **Zero compiler & manifest warnings**: Eliminated duplicate `#[inline]` / orphaned doc comment in `crates/zipr-core/src/vfs.rs`, unused `Status::Ok` initializer in `crates/zipr-codecs/src/codecs.rs`, unused dependencies, missing `workspace.package` inheritance in `zipr-cli`/`zipr-app`, and dead code in `zipr-app`.
+- **`ZRL4` pre-allocation hardening**: Bounded raw LZ4 block decompression to `block_input.len() * 256 + 4096` (clamped to `MAX_DECOMPRESS_LIMIT`) *before* allocating `out.resize(exp, 0)`, with regression test `zrl4_rejects_impossible_claimed_size_before_allocating`.
+- **SHA-256-verifying installer (`install.sh`)**: Added executable POSIX installer downloading `ARYAN007H/zipR` release assets (`zipr-x86_64-unknown-linux-gnu.zip`, `zipr-aarch64-apple-darwin.zip`), strictly verifying `SHA256SUMS.txt` before unpacking, and printing PATH guidance.
+- **Reproducible benchmark harness, data parity & GitHub Pages redesign**:
+  - Updated `benchmarks/run_suite.py` with `--ci-run-id`/`--ci-url`/`--git-sha`, `parse_codec_bench_stdout`, `codecs_16mb`, `corpus_note`, honest `rar5` missing-baseline handling (`baseline_available: false`), exact `speedup` reuse in `compute_per_format_proofs`, `page_cache_write_gib_s` floor for `tar_1gib_extract`, and unmasked `model_valid` reporting.
+  - Refreshed `docs/data/benchmarks.json` from CI Run [`#50826532573`](https://github.com/ARYAN007H/zipR/actions/runs/50826532573) (`bd873c3`, `AMD EPYC 9V74`, 4 vCPU) plus verbatim `low_ram_cgroup` block from Run [`#50825744917`](https://github.com/ARYAN007H/zipR/actions/runs/50825744917) (`36296c5`, `MemoryMax=128M, MemorySwapMax=0`).
+  - Synced `docs/data/formats.json` directly from Wave 21 `FormatId::support()` / `FormatId::descriptor()` (`10 Full`, `32 ExtractOnly`, `17 IdentifyOnly`; 42 readable, 10 writable).
+  - Replaced GitHub Pages with a zero-glassmorphism, zero-orange interactive freight/archive showcase backed by live JSON receipts, browser `CompressionStream` vacuum-packer, 59-format wall, and `pages.yml` test gate (`node --test tests/site.test.mjs`).
 
-## `0.1.0` (Waves 1–13)
+### Recent Engineering Waves (Waves 15–20)
+- **Wave 20 (Low-RAM Output Cache & Streaming Input Advise)**: Added pipelined Linux `OutputCacheFlusher` (`sync_file_range` + `POSIX_FADV_DONTNEED`, auto-tuning aggressively inside tight cgroup v2 memory limits), `DropCacheBufWriter`, and `AdvisingSliceReader` for streaming compressed `.zip` entries — achieving **`VmHWM 5.5–5.6 MiB`** on `2.50 GiB` JSONL and random-data extractions inside `MemoryMax=128M, MemorySwapMax=0` (Run `#50825744917`). Added CLI `after_help` alias guide and swapped-argument hint on `zipr a`.
+- **Wave 19 (SSD-Speed Parallel Pipelines & 7-Zip-Style CLI Aliases)**: Added parallel 1 MiB independent-block Deflate for large `.zip` files (fixed 1 MiB/batch `spare_pool` leak, dropping `RssAnon` `335.1 → 14.9 MiB`), parallel multi-chunk `.zipr` extraction with single-pass `file_blake3`, zero-copy `Store` chunks, page-aligned `MADV_DONTNEED`, and short aliases (`x`/`e`, `a`/`add`/`c`, `l`/`ls`, `t`/`test`/`v`, `p`/`cat`, `b`, `f`) with extension-based format auto-detection.
+- **Wave 18 (Zip-Bomb Hardening & `ZRL4` Raw LZ4 Blocks)**: Blocked recursive `42.zip` bombs (0 bytes written), introduced `OpenedTarget { created_new }` to clean up newly created partial bomb files even under `-y`, added `--max-ratio 0` guidance, and introduced `ZRL4` raw LZ4 block chunks in `.zipr`.
+- **Waves 15–17 (Syscall/Cache Speedups, Split Volumes & Fuzzing)**: Eliminated `ConflictPolicy::Skip` `statx` probes + Linux `fchmod`, parallelized 3,000-file `.tar` extraction (`0.061s` / `12,951` syscalls vs `45,293` in `#50826532573`), added 32 MiB shared-chunk pre-decode cache, zero-copy mmap `Store`, multi-volume `.001+` split assembly, honest RAR4 `m1..m5` diagnostics, and standalone `fuzz/` targets.
 
-### New Features & Performance
-- **Zero-disk `verify_all`**: Added container-specific streaming/parallel integrity verification across `CompoundTarContainer`, `SingleStreamContainer`, `TarContainer`, `ZipContainer` (Rayon CRC32 + cached `ZipArchive`), `SevenZContainer` (single-pass per solid block), and `ZiprContainer` (parallel unique-chunk AEAD/BLAKE3 + multi-chunk file BLAKE3).
-- **Single-pass `CompoundTarContainer`**: Unified `.tar.gz`, `.tar.xz`, `.tar.zst`, and `.tar.bz2` streaming extraction with `PrefixedReader`, bounded `flume::bounded(8)` background decode thread (>= 2 MiB), symlink-safe directory cache, `BombGuard`, permissions, mtimes, and `--no-unwrap-tar`.
-- **`.zipr` v2 Authenticated Encryption**: Added `ZIPR\x02\x00`/`RPIZ\x02\x00` with Argon2id (default 64 MiB, header-stored params bounded 1–256 MiB), derived subkeys, keyed BLAKE3, and XChaCha20-Poly1305 AEAD.
-- **Expanded CLI & Low-RAM Controls**: Added `--threads`, `--password-stdin`, `--strip-components`, `--no-unwrap-tar`, entry filters, `--format tar.xz` / `tar.bz2`, working `-l`/`--level` across `zip`, `tar.zst`, `tar.gz`, `tar.xz`, and `tar.bz2`, plus per-file TTY conflict prompts (`[y/n/A/N/r/R]`).
-- **Format & Metadata Accuracy**:
-  - Full CFB/MSI DIFAT + FAT + mini-FAT chain traversal with cycle detection, 64-bit v4 stream sizes, `MsiMiniChain` extraction, and removal of the 1,024-entry cap.
-  - NTFS parser reads true `record_size`, applies USA sector fixups, raises record limit to 65,536, and prefers Win32/POSIX `$FILE_NAME` over DOS 8.3 names.
-  - Fixed LZH magic detection, tightened ARJ validation, and validated Android sparse headers.
-  - Added reverse-depth symlink-safe `restore_dir_mtimes` (Unix + Windows `FILE_FLAG_BACKUP_SEMANTICS`), 7z `NtTime` parsing, and Unix extension mode bits (`0x8000`).
-- **Async GPUI Desktop Workbench (`zipr-app`)**: Moved extract, verify, 4 MiB benchmark, preview (with stale-selection guard), and nested diving off the UI thread; replaced temp extract path with `<archive_parent>/<stem>`; added conflict toggle, `Verify` button, live `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette.
-- **Real-Tool Interop CI Suite**: Added `scripts/interop_test.sh` verifying zipR end-to-end against real `zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, and `rar` (RAR5).
-
-### Security & Hardening
-- Safe `ConflictPolicy::Skip` default, OS-gated attributes, Windows mtime restoration, and `open_target_for_policy_with_path` across ZIP Store & Deflate <= 2 MiB paths.
-- Partial-file cleanup on failed/interrupted extractions and symlink-safe `fallback_dirs`.
-- Path sanitization blocking Zip Slip (`..`), leading roots, drive/UNC prefixes, NTFS ADS (`:`), control bytes, Unicode BiDi overrides, and Windows reserved device names.
-- Header pre-allocations capped at `64 MiB`, in-memory single-buffer decode capped at `2 GiB`, LZMA mem limit `256 MiB`, LZMA2 dictionary clamped to `128 MiB`, Argon2id capped at `256 MiB`, and RAR5 `kdf_count <= 24`.
-- Recursive bomb & quine defense via `RecursiveGuard` (per-branch BLAKE3 cycle detection, depth/file/byte limits).
-- Terminal escape neutralization in `zipr list` and `zipr preview`.
-
-### Benchmarks & Docs
-- Updated verified CI receipt to Run [`#50701470139`](https://github.com/ARYAN007H/zipR/actions/runs/50701470139) (`111bdaa`, `AMD EPYC 9V45`, 4 vCPU): `1.00 GiB .tar` at **`7,820.7 MiB/s` (`0.131s`)**, `1.00 GiB .zip` at **`2,577.5 MiB/s` (`0.397s`)**, `solid_random_seek_100x` at **`3.3 ms` (`460.42×`)**.
-- Refreshed `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `walkthrough.md`, and the GitHub Pages site (`docs/`).
+### Core Foundation (Waves 1–13)
+- **Zero-disk `verify_all`**: Container-specific streaming/parallel integrity verification across `CompoundTarContainer`, `SingleStreamContainer`, `TarContainer`, `ZipContainer`, `SevenZContainer`, and `ZiprContainer`.
+- **Single-pass `CompoundTarContainer`**: Unified `.tar.gz`, `.tar.xz`, `.tar.zst`, and `.tar.bz2` streaming extraction with `PrefixedReader`, bounded `flume::bounded(8)` background decode thread (>= 2 MiB), `BombGuard`, permissions, mtimes, and `--no-unwrap-tar`.
+- **`.zipr` v2 Authenticated Encryption**: `ZIPR\x02\x00`/`RPIZ\x02\x00` with Argon2id (default 64 MiB, bounded `1–256 MiB`), derived subkeys, keyed BLAKE3, and XChaCha20-Poly1305 AEAD.
+- **Format & Metadata Accuracy**: Full CFB/MSI DIFAT+FAT+mini-FAT with cycle detection & 64-bit v4 sizes; NTFS true `record_size`, USA fixups, 65,536-record ceiling & Win32/POSIX names; fixed LZH magic, tightened ARJ & Android sparse validation; reverse-depth symlink-safe `restore_dir_mtimes` (Unix + Windows).
+- **Async GPUI Desktop Workbench (`zipr-app`)**: Off-thread extract, verify, 4 MiB benchmark, preview (stale-selection guard), nested diving, `<archive_parent>/<stem>` default extract dir, conflict toggle, `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette.
+- **Security & Interop**: `ConflictPolicy::Skip` default, Zip-Slip/BiDi/ADS/reserved-name sanitization, `MAX_PREALLOC_CAP = 64 MiB`, `MAX_DECOMPRESS_LIMIT = 2 GiB`, `RecursiveGuard`, terminal escape neutralization, and CI `scripts/interop_test.sh` against real `zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, and `rar` (RAR5).

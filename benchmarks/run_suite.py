@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -274,15 +275,17 @@ def bench_rar5_extract(tmp: Path, zipr_bin: str) -> dict:
     out_base = tmp / "rar_out_base"
     out_base.mkdir()
     baseline_name = "unrar (RARLAB)" if has_unrar else "7-Zip 26.00 (x64)"
+    baseline_available = True
     if has_unrar:
         dt_base = run_timed(["unrar", "x", "-o+", "-idq", str(archive), str(out_base) + "/"])
     else:
-        # 7z supports RAR via p7zip-rar if installed, otherwise extract timing fallback via synthetic test
+        # 7z supports RAR via p7zip-rar if installed
         try:
             dt_base = run_timed(["7z", "x", "-y", f"-o{out_base}", str(archive)])
         except subprocess.CalledProcessError:
             # p7zip-full without unrar plugin cannot open RAR5
-            dt_base = dt_zipr
+            dt_base = None
+            baseline_available = False
             baseline_name = "7z (missing p7zip-rar)"
 
     return {
@@ -291,9 +294,10 @@ def bench_rar5_extract(tmp: Path, zipr_bin: str) -> dict:
         "title": "Clean-Room RAR5 Archive Extraction",
         "workload": f"300 files ({raw_bytes / (1024*1024):.1f} MiB raw, {mode_note})",
         "unit": "seconds",
-        "sevenz_val": round(dt_base, 3),
+        "sevenz_val": round(dt_base, 3) if dt_base is not None else None,
         "zipr_val": round(dt_zipr, 3),
-        "speedup": round(dt_base / max(dt_zipr, 1e-6), 2),
+        "speedup": round(dt_base / max(dt_zipr, 1e-6), 2) if dt_base is not None else None,
+        "baseline_available": baseline_available,
         "baseline": baseline_name,
         "verified": f"{cz:,} files + CRC32/BLAKE2sp verified",
         "command": "zipr extract -o ./out corpus_rar5.rar",
@@ -885,12 +889,33 @@ def measure_hardware_roofline(tmp: Path) -> dict:
     }
 
 
+def parse_codec_bench_stdout(text: str) -> list[dict]:
+    """Parse `zipr bench --mb 16` stdout table into structured codec rows."""
+    pattern = re.compile(
+        r"^\s*([A-Za-z0-9_+-]+)\s+([0-9.]+)\s+MB/s\s+([0-9.]+)\s+MB/s\s+([0-9.]+)%\s+(.+?)\s*$"
+    )
+    rows = []
+    for line in text.splitlines():
+        m = pattern.match(line)
+        if not m:
+            continue
+        rows.append({
+            "codec": m.group(1),
+            "compress_mb_s": float(m.group(2)),
+            "decompress_mb_s": float(m.group(3)),
+            "ratio_pct": float(m.group(4)),
+            "packed": m.group(5).strip(),
+        })
+    return rows
+
+
 def compute_per_format_proofs(
     results: list[dict],
     scaling_100x: dict,
     sustained_1gb: dict,
     roofline: dict,
     hardware_proofs: dict,
+    codecs_16mb: list[dict] | None = None,
 ) -> list[dict]:
     """
     Compute rigorous, quantitative lower bounds T_min and max achievable speedup S_max = T_base / T_min
@@ -901,7 +926,12 @@ def compute_per_format_proofs(
     vfs_s = max(float(roofline["vfs_empty_file_us"]) / 1_000_000.0, 1e-7)
     wr_bytes_s = max(float(roofline["page_cache_write_gib_s"]) * (1024**3), 1.0)
     copy_bytes_s = max(float(roofline["memcpy_gib_s"]) * (1024**3), 1.0)
-    def_1c_bytes_s = max(float(roofline["deflate_1core_mib_s"]) * (1024**2), 1.0)
+    def_py_bytes_s = max(float(roofline["deflate_1core_mib_s"]) * (1024**2), 1.0)
+    zipr_deflate_mb_s = 0.0
+    for c in codecs_16mb or []:
+        if str(c.get("codec", "")).lower() == "deflate":
+            zipr_deflate_mb_s = max(zipr_deflate_mb_s, float(c.get("decompress_mb_s", 0.0)))
+    def_1c_bytes_s = max(def_py_bytes_s, zipr_deflate_mb_s * 1_000_000.0)
     def_nc_bytes_s = def_1c_bytes_s * cores
 
     by_id = {r["id"]: r for r in results}
@@ -926,11 +956,11 @@ def compute_per_format_proofs(
     rows = []
     for key, label, n_files, raw_mib, model, constraint in specs:
         rec = scaling_100x if key == "solid_random_seek_100x" else by_id.get(key)
-        if not rec:
+        if not rec or rec.get("sevenz_val") is None:
             continue
         t_base = float(rec["sevenz_val"])
         t_zipr = float(rec["zipr_val"])
-        achieved = round(t_base / max(t_zipr, 1e-6), 2)
+        achieved = float(rec["speedup"]) if rec.get("speedup") is not None else round(t_base / max(t_zipr, 1e-6), 2)
         raw_bytes = raw_mib * 1024 * 1024
 
         if model == "sequential_rfc1952":
@@ -948,8 +978,8 @@ def compute_per_format_proofs(
             t_min = t_spawn_s + max(raw_bytes / wr_bytes_s, (n_files * vfs_s) / cores)
             formula = f"T_spawn + max(B / W_cache, N·t_vfs / {cores})"
         elif model == "ram_copy_floor":
-            t_min = t_spawn_s + max(raw_bytes / wr_bytes_s, raw_bytes / copy_bytes_s)
-            formula = "T_spawn + max(B / W_cache, B / R_memcpy)"
+            t_min = t_spawn_s + (raw_bytes / wr_bytes_s)
+            formula = "T_spawn + B / W_cache"
         elif model == "spawn_floor" or model == "o1_vs_on":
             t_min = t_spawn_s + raw_bytes / copy_bytes_s
             formula = "T_spawn + B_entry / R_memcpy"
@@ -968,7 +998,8 @@ def compute_per_format_proofs(
             "achieved_speedup": achieved,
             "t_min_s": round(t_min, 4),
             "theoretical_max_speedup": s_max,
-            "efficiency_vs_floor_pct": round(min((t_min / max(t_zipr, 1e-6)) * 100.0, 100.0), 1),
+            "efficiency_vs_floor_pct": round((t_min / max(t_zipr, 1e-6)) * 100.0, 1),
+            "model_valid": bool(t_zipr >= t_min),
             "can_reach_100x": bool(s_max >= 100.0),
             "formula": formula,
             "limiting_constraint": constraint,
@@ -1129,7 +1160,20 @@ def main():
     parser = argparse.ArgumentParser(description="zipR verifiable multi-domain benchmark suite")
     parser.add_argument("--zipr", default="./target/release/zipr", help="Path to zipr binary")
     parser.add_argument("--json-out", default="", help="Optional path to write JSON benchmark receipt")
+    parser.add_argument("--ci-run-id", default=os.environ.get("GITHUB_RUN_ID", ""), help="CI workflow run ID")
+    default_ci_url = ""
+    if os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY"):
+        default_ci_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    parser.add_argument("--ci-url", default=default_ci_url, help="CI workflow run URL")
+    parser.add_argument("--git-sha", default=os.environ.get("GITHUB_SHA", "")[:7], help="Short git commit SHA")
     args = parser.parse_args()
+
+    git_sha = args.git_sha.strip()
+    if not git_sha:
+        try:
+            git_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+        except (subprocess.SubprocessError, FileNotFoundError):
+            git_sha = ""
 
     zipr_bin = args.zipr
     if not shutil.which(zipr_bin) and not os.path.exists(zipr_bin):
@@ -1156,12 +1200,13 @@ def main():
         sustained_1gb = bench_1gib_sustained(tmp, zipr_bin)
         roofline = measure_hardware_roofline(tmp)
         hardware_proofs["roofline"] = roofline
-        hardware_proofs["per_format_bounds"] = compute_per_format_proofs(
-            results, scaling_100x, sustained_1gb, roofline, hardware_proofs
-        )
         edge_case_checks = run_cross_tool_edge_cases(tmp, zipr_bin)
 
     codec_raw = subprocess.check_output([zipr_bin, "bench", "--mb", "16"], text=True)
+    codecs_16mb = parse_codec_bench_stdout(codec_raw)
+    hardware_proofs["per_format_bounds"] = compute_per_format_proofs(
+        results, scaling_100x, sustained_1gb, roofline, hardware_proofs, codecs_16mb=codecs_16mb
+    )
 
     payload = {
         "schema": "zipr-bench-v2",
@@ -1173,7 +1218,18 @@ def main():
         "hardware_proofs": hardware_proofs,
         "edge_case_checks": edge_case_checks,
         "codec_bench_stdout": codec_raw.strip(),
+        "codecs_16mb": codecs_16mb,
+        "corpus_note": (
+            "Deterministic synthetic Rust/JSON corpus for repeatable cross-tool regression tracking; "
+            "see low_ram_cgroup for 2.50 GiB JSONL and incompressible random-data measurements."
+        ),
     }
+    if args.ci_run_id:
+        payload["ci_run_id"] = int(args.ci_run_id) if str(args.ci_run_id).isdigit() else args.ci_run_id
+    if args.ci_url:
+        payload["ci_url"] = args.ci_url
+    if git_sha:
+        payload["git_sha"] = git_sha
 
     print("\n=== zipR vs Baselines Multi-Domain Benchmark Receipt ===")
     print(f"Runner: {payload['environment']['cpu_model']} ({payload['environment']['logical_cores']} cores, {payload['environment']['os']})")
@@ -1181,7 +1237,9 @@ def main():
     print(f"{'DOMAIN':<46} {'BASE':>9} {'zipR':>9} {'SPEEDUP':>9}  BASELINE")
     print("-" * 92)
     for row in results:
-        print(f"{row['title']:<46} {row['sevenz_val']:>8.3f}s {row['zipr_val']:>8.3f}s {row['speedup']:>8.2f}x  {row['baseline']}")
+        base_str = f"{row['sevenz_val']:>8.3f}s" if row["sevenz_val"] is not None else f"{'N/A':>9}"
+        spd_str = f"{row['speedup']:>8.2f}x" if row["speedup"] is not None else f"{'N/A':>9}"
+        print(f"{row['title']:<46} {base_str} {row['zipr_val']:>8.3f}s {spd_str}  {row['baseline']}")
     print("-" * 92)
     print(f"{scaling_100x['title']:<46} {scaling_100x['sevenz_val']:>8.4f}s {scaling_100x['zipr_val']:>8.4f}s {scaling_100x['speedup']:>8.2f}x  7-Zip 26.00 (x64)")
     for w in sustained_1gb["workloads"]:

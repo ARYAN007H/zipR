@@ -6,11 +6,12 @@
       "zipr"
     ],
     "category": "ParallelNextGen",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": true,
     "solid": true,
-    "notes": "Chunk-indexed O(1) tail directory, BLAKE3 Merkle tags, Argon2id + XChaCha20-Poly1305"
+    "notes": "Chunk-indexed O(1) tail directory, BLAKE3 Merkle tags, ZRL4 raw LZ4 & Zstd, Argon2id + XChaCha20-Poly1305 v2"
   },
   {
     "id": "SevenZ",
@@ -19,11 +20,12 @@
       "7z"
     ],
     "category": "CoreArchive",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": true,
     "solid": true,
-    "notes": "LZMA2/LZMA/PPMd/BZip2/Zstd/BCJ with solid-block seek cache"
+    "notes": "LZMA2/LZMA/PPMd/BZip2/Zstd/BCJ with solid-block seek cache + AES-256 encrypted packing & header encryption"
   },
   {
     "id": "Zip",
@@ -40,11 +42,12 @@
       "epub"
     ],
     "category": "CoreArchive",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": true,
     "solid": false,
-    "notes": "Zero-copy O(1) offset table + SIMD zlib-rs Deflate, Zstd, LZMA, WinZip AES-256"
+    "notes": "Zero-copy O(1) offset table + parallel Deflate, Zstd, LZMA, WinZip AES-256 (AE-2) encrypted packing"
   },
   {
     "id": "Tar",
@@ -53,6 +56,7 @@
       "tar"
     ],
     "category": "CoreArchive",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
@@ -67,11 +71,12 @@
       "txz"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
     "solid": true,
-    "notes": "LZMA2 container stream with CRC64"
+    "notes": "Single-stream LZMA2 container with CRC64 (read/write)"
   },
   {
     "id": "Lzma",
@@ -81,8 +86,9 @@
       "tlz"
     ],
     "category": "CompressionStream",
+    "support": "ExtractOnly",
     "read": true,
-    "write": true,
+    "write": false,
     "encryption": false,
     "solid": false,
     "notes": "Raw LZMA1 stream"
@@ -96,6 +102,7 @@
       "svgz"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
@@ -111,11 +118,12 @@
       "tbz"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
     "solid": false,
-    "notes": "Burrows-Wheeler block stream"
+    "notes": "Burrows-Wheeler block stream (read/write)"
   },
   {
     "id": "Zstd",
@@ -125,6 +133,7 @@
       "tzst"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
@@ -138,11 +147,12 @@
       "br"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
     "solid": false,
-    "notes": "RFC 7932 stream"
+    "notes": "RFC 7932 single-stream format (read/write)"
   },
   {
     "id": "Lz4",
@@ -151,11 +161,12 @@
       "lz4"
     ],
     "category": "CompressionStream",
+    "support": "Full",
     "read": true,
     "write": true,
     "encryption": false,
     "solid": false,
-    "notes": "Ultra-fast LZ4 frame format"
+    "notes": "Ultra-fast LZ4 frame format (read/write)"
   },
   {
     "id": "CompressZ",
@@ -165,6 +176,7 @@
       "taz"
     ],
     "category": "CompressionStream",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -179,6 +191,7 @@
       "pem"
     ],
     "category": "CompressionStream",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -192,11 +205,12 @@
       "001"
     ],
     "category": "CoreArchive",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Multi-part .001/.002 virtual concatenation"
+    "notes": "Multi-volume .001+ auto-routing and -v split archive creation"
   },
   {
     "id": "Rar4",
@@ -205,11 +219,12 @@
       "rar"
     ],
     "category": "CoreArchive",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": true,
     "solid": true,
-    "notes": "Clean-room RAR v2/v3 parser & extractor from public format specs"
+    "notes": "Clean-room RAR v2/v3 parser (Store m0); compressed m1..m5 return an explicit unsupported error"
   },
   {
     "id": "Rar5",
@@ -218,6 +233,7 @@
       "rar"
     ],
     "category": "CoreArchive",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": true,
@@ -233,11 +249,12 @@
       "esd"
     ],
     "category": "InstallerAndPackage",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": true,
-    "notes": "WIM header, lookup table, XML manifest & resource streams"
+    "notes": "Identify-only: WIM/ESD signature detection; archive extraction not yet implemented"
   },
   {
     "id": "Cab",
@@ -246,6 +263,7 @@
       "cab"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -261,11 +279,12 @@
       "chq"
     ],
     "category": "InstallerAndPackage",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": true,
-    "notes": "ITSF/ITSP directory tree + LZX content section"
+    "notes": "Identify-only: ITSF/ITSP signature detection; CHM extraction not yet implemented"
   },
   {
     "id": "MsiCom",
@@ -279,6 +298,7 @@
       "ppt"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -292,11 +312,12 @@
       "exe"
     ],
     "category": "InstallerAndPackage",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": true,
-    "notes": "Nullsoft Scriptable Install System container"
+    "notes": "Identify-only: NSIS overlay signature detection; extraction not yet implemented"
   },
   {
     "id": "Ar",
@@ -307,6 +328,7 @@
       "lib"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -321,6 +343,7 @@
       "udeb"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -334,6 +357,7 @@
       "rpm"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -347,6 +371,7 @@
       "cpio"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -360,6 +385,7 @@
       "arj"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -374,6 +400,7 @@
       "lha"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -388,11 +415,12 @@
       "pkg"
     ],
     "category": "InstallerAndPackage",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "xar! header, zlib XML TOC, heap stream extraction"
+    "notes": "Identify-only: xar! header signature detection; extraction not yet implemented"
   },
   {
     "id": "Dmg",
@@ -401,11 +429,12 @@
       "dmg"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "UDIF koly trailer & XML blkx partition/chunk runs"
+    "notes": "Identify-only: UDIF koly footer detection; DMG extraction not yet implemented"
   },
   {
     "id": "Mslz",
@@ -416,6 +445,7 @@
       "sy_"
     ],
     "category": "InstallerAndPackage",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -430,6 +460,7 @@
       "ihex"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -443,6 +474,7 @@
       "swf"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -456,6 +488,7 @@
       "flv"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -470,6 +503,7 @@
       "img"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -485,6 +519,7 @@
       "o"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -501,6 +536,7 @@
       "efi"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -515,6 +551,7 @@
       "macho"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -528,6 +565,7 @@
       "fat"
     ],
     "category": "ExecutableAndBinary",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -541,6 +579,7 @@
       "iso"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -555,11 +594,12 @@
       "iso"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "ECMA-167 Universal Disk Format directory & file sets"
+    "notes": "Identify-only: ECMA-167 UDF optical image detection; extraction not yet implemented"
   },
   {
     "id": "Gpt",
@@ -570,6 +610,7 @@
       "raw"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -584,6 +625,7 @@
       "img"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -597,6 +639,7 @@
       "apm"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -612,6 +655,7 @@
       "ima"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -626,6 +670,7 @@
       "img"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
@@ -642,11 +687,12 @@
       "img"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Superblock 0xEF53, inode table, extents & direct blocks"
+    "notes": "Identify-only: EXT2/3/4 superblock 0xEF53 detection; extraction not yet implemented"
   },
   {
     "id": "Hfs",
@@ -656,11 +702,12 @@
       "hfsx"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "HFS+ Volume Header & Catalog B-Tree traversal"
+    "notes": "Identify-only: HFS/HFS+ volume signature detection; extraction not yet implemented"
   },
   {
     "id": "Apfs",
@@ -669,11 +716,12 @@
       "apfs"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "NXSB container & APSB volume object map"
+    "notes": "Identify-only: NXSB container signature detection; extraction not yet implemented"
   },
   {
     "id": "SquashFs",
@@ -684,11 +732,12 @@
       "snap"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "SquashFS v4.0 superblock, metadata blocks & zlib/xz/zstd/lz4"
+    "notes": "Identify-only: SquashFS superblock signature detection; extraction not yet implemented"
   },
   {
     "id": "CramFs",
@@ -697,11 +746,12 @@
       "cramfs"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Compressed ROM filesystem superblock & zlib blocks"
+    "notes": "Identify-only: CramFS superblock signature detection; extraction not yet implemented"
   },
   {
     "id": "Vhd",
@@ -710,11 +760,12 @@
       "vhd"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Fixed & Dynamic 'conectix' virtual disk container"
+    "notes": "Streaming Fixed & Dynamic conectix virtual disk extraction"
   },
   {
     "id": "Vhdx",
@@ -723,11 +774,12 @@
       "vhdx"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Hyper-V VHDX 2.0 region table & BAT virtual disk"
+    "notes": "Identify-only: VHDX file signature detection; extraction not yet implemented"
   },
   {
     "id": "Vdi",
@@ -736,11 +788,12 @@
       "vdi"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "VDI 1.1 block map exposing inner partition image"
+    "notes": "Streaming dynamic and fixed VirtualBox VDI v1.1 extraction (zero-filled sparse blocks)"
   },
   {
     "id": "Vmdk",
@@ -749,11 +802,12 @@
       "vmdk"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "KDMV sparse extent & descriptor disk container"
+    "notes": "Identify-only: KDMV sparse container detection; extraction not yet implemented"
   },
   {
     "id": "Qcow2",
@@ -763,11 +817,12 @@
       "qcow2"
     ],
     "category": "DiskAndFilesystem",
+    "support": "ExtractOnly",
     "read": true,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "QFI (0x514649FB) L1/L2 cluster mapping with zlib/zstd clusters"
+    "notes": "Streaming QEMU QCOW2 v2/v3 extraction (raw, zero, Deflate/Zstd clusters, incompatible_features & alignment checks)"
   },
   {
     "id": "Uefi",
@@ -778,11 +833,12 @@
       "cap"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "EFI Firmware Volume (_FVH) FFS parser"
+    "notes": "Identify-only: EFI Firmware Volume signature detection; extraction not yet implemented"
   },
   {
     "id": "Avb",
@@ -792,11 +848,12 @@
       "img"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "AVB0 vbmeta & footer inspector"
+    "notes": "Identify-only: AVB0 vbmeta header detection; extraction not yet implemented"
   },
   {
     "id": "Lvm",
@@ -805,11 +862,12 @@
       "lvm"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "LVM2 LABELONE physical volume metadata"
+    "notes": "Identify-only: LVM2 LABELONE metadata detection; extraction not yet implemented"
   },
   {
     "id": "Lp",
@@ -819,10 +877,11 @@
       "lp"
     ],
     "category": "DiskAndFilesystem",
-    "read": true,
+    "support": "IdentifyOnly",
+    "read": false,
     "write": false,
     "encryption": false,
     "solid": false,
-    "notes": "Android super.img liblp partition metadata"
+    "notes": "Identify-only: Android liblp super partition detection; extraction not yet implemented"
   }
 ]

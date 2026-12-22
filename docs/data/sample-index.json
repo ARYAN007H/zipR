@@ -1,0 +1,150 @@
+{
+  "file": "docs/data/sample.zipr",
+  "file_bytes": 19260,
+  "header_magic": "ZIPR\\x01\\x00",
+  "footer_magic": "RPIZ\\x01\\x00",
+  "flags": 2,
+  "dir_offset": 18656,
+  "dir_len": 540,
+  "zdir_raw_len": 1137,
+  "dir_blake3_prefix": "651b1d30ee379353",
+  "header_hex_preview": "5a 49 50 52 01 00 02 00 00 00 00 00 00 00 00 00",
+  "footer_hex_preview": "52 50 49 5a 01 00 00 00 e0 48 00 00 00 00 00 00",
+  "chunks": [
+    {
+      "index": 0,
+      "offset": 64,
+      "packed_len": 819,
+      "raw_len": 1652,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "76d62b616cd43725"
+    },
+    {
+      "index": 1,
+      "offset": 883,
+      "packed_len": 1245,
+      "raw_len": 3107,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "a5ce4e2013d23d56"
+    },
+    {
+      "index": 2,
+      "offset": 2128,
+      "packed_len": 1976,
+      "raw_len": 3638,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "173ccc80963577d1"
+    },
+    {
+      "index": 3,
+      "offset": 4104,
+      "packed_len": 3181,
+      "raw_len": 5709,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "2e974b3f3f03a8f6"
+    },
+    {
+      "index": 4,
+      "offset": 7285,
+      "packed_len": 2820,
+      "raw_len": 4995,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "9aac55752c343a80"
+    },
+    {
+      "index": 5,
+      "offset": 10105,
+      "packed_len": 3454,
+      "raw_len": 6452,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "8f2988d67fc1c299"
+    },
+    {
+      "index": 6,
+      "offset": 13559,
+      "packed_len": 5097,
+      "raw_len": 11225,
+      "codec": "Zstd",
+      "encrypted": false,
+      "blake3_prefix": "9cac54e8d2dc3a2a"
+    }
+  ],
+  "entries": [
+    {
+      "id": 0,
+      "path": "Cargo.toml",
+      "size": 1652,
+      "is_dir": false,
+      "file_blake3_prefix": "76d62b616cd43725",
+      "chunk_indices": [
+        0
+      ]
+    },
+    {
+      "id": 1,
+      "path": "install.sh",
+      "size": 3107,
+      "is_dir": false,
+      "file_blake3_prefix": "a5ce4e2013d23d56",
+      "chunk_indices": [
+        1
+      ]
+    },
+    {
+      "id": 2,
+      "path": "CONTRIBUTING.md",
+      "size": 3638,
+      "is_dir": false,
+      "file_blake3_prefix": "173ccc80963577d1",
+      "chunk_indices": [
+        2
+      ]
+    },
+    {
+      "id": 3,
+      "path": "CHANGELOG.md",
+      "size": 5709,
+      "is_dir": false,
+      "file_blake3_prefix": "2e974b3f3f03a8f6",
+      "chunk_indices": [
+        3
+      ]
+    },
+    {
+      "id": 4,
+      "path": "SECURITY.md",
+      "size": 4995,
+      "is_dir": false,
+      "file_blake3_prefix": "9aac55752c343a80",
+      "chunk_indices": [
+        4
+      ]
+    },
+    {
+      "id": 5,
+      "path": "ARCHITECTURE.md",
+      "size": 6452,
+      "is_dir": false,
+      "file_blake3_prefix": "8f2988d67fc1c299",
+      "chunk_indices": [
+        5
+      ]
+    },
+    {
+      "id": 6,
+      "path": "README.md",
+      "size": 11225,
+      "is_dir": false,
+      "file_blake3_prefix": "9cac54e8d2dc3a2a",
+      "chunk_indices": [
+        6
+      ]
+    }
+  ]
+}

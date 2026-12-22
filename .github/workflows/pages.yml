@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'tests/site.test.mjs'
+      - 'install.sh'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -32,6 +34,14 @@ jobs:
           AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
           git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
           git checkout FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Pages schema & integrity tests
+        run: node --test tests/site.test.mjs
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

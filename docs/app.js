@@ -1,544 +1,676 @@
-import {
-  CATEGORY_LABELS,
-  filterFormats,
-  countByCategory,
-  formatSeconds,
-  computeCodecBarWidth,
-} from './logic.js';
+/**
+ * zipR V5 — Playable Parcel Band-Cutter & Freight Room
+ * Zero SaaS chrome. Zero orange hues. Live verified CI data from docs/data/*.json.
+ */
 
-const state = {
-  bench: null,
-  formats: [],
-  perfTab: 'throughput',
-  demoTab: 'seek',
-  selectedChunk: 27,
-  formatCat: 'ALL',
-  formatQuery: '',
+const $ = (s) => document.querySelector(s);
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const FALLBACK_JOBS = [
+  { id: 'solid_random_seek_100x', label: 'Solid tail seek', z: 0.0046, s: 2.0404, base: '7-Zip 26.00', x: 446.7, note: '2,800 unique files (350.1 MiB raw). Ratio from unrounded CI timer.' },
+  { id: 'parallel_zip_pack', label: 'Pack .zip', z: 0.118, s: 1.589, base: '7-Zip 26.00', x: 13.51, note: '3,000 source files (155.3 MiB raw), parallel Deflate.' },
+  { id: 'zip_1gib_extract', label: '1 GiB .zip', z: 0.66, s: 3.931, base: '7-Zip 26.00', x: 5.96, note: '16 × 64 MiB shards, 1,552.5 MiB/s sustained.' },
+  { id: 'normal_zip_extract', label: 'Extract .zip', z: 0.063, s: 0.323, base: '7-Zip 26.00', x: 5.15, note: '400 Deflate files (293.1 MiB raw), CRC32 verified.' },
+  { id: 'rar5_extract', label: 'Extract .rar', z: 0.055, s: 0.183, base: 'unrar 7.20', x: 3.35, note: '300 compressed RAR5 files, clean-room decoder.' },
+  { id: 'tar_1gib_extract', label: '1 GiB .tar', z: 0.162, s: 0.361, base: '7-Zip 26.00', x: 2.23, note: '16 × 64 MiB shards, 6,321.7 MiB/s page-cache I/O.' },
+];
+
+const FALLBACK_RUNS = [
+  { id: 'json_zipr_zstd_4t_ext_128m', title: 'JSONL .zipr extract (128M cap)', v: 5.6, anon: 0.8, file: 4.8, mib_s: 112.8 },
+  { id: 'rand_zipr_zstd_4t_ext_128m', title: 'Random .zipr extract (128M cap)', v: 5.5, anon: 0.8, file: 4.8, mib_s: 124.8 },
+  { id: 'json_zip_l6_4t_ext_128m', title: 'JSONL .zip extract (128M cap)', v: 5.6, anon: 0.8, file: 4.8, mib_s: 109.7 },
+  { id: 'json_zip_l6_4t_ext_unrestricted', title: 'JSONL .zip extract (open)', v: 23.4, anon: 1.0, file: 21.5, mib_s: 325.0 },
+  { id: 'json_zipr_zstd_4t_ext_unrestricted', title: 'JSONL .zipr extract (open)', v: 33.2, anon: 16.9, file: 16.3, mib_s: 790.9 },
+  { id: 'rand_zipr_zstd_4t_pack', title: 'Random .zipr pack (open)', v: 46.7, anon: 41.1, file: 5.3, mib_s: 240.0 },
+];
+
+/* ==================== CONFETTI BURST ==================== */
+function burst(el) {
+  if (still || !el) return;
+  const cols = ['#dfff3b', '#b8f2d8', '#1633d8', '#ffffff'];
+  for (let i = 0; i < 24; i += 1) {
+    const s = document.createElement('i');
+    const a = (i / 24) * Math.PI * 2;
+    s.className = 'bit';
+    s.style.background = cols[i % cols.length];
+    el.append(s);
+    const dx = Math.cos(a) * (150 + Math.random() * 140);
+    const dy = Math.sin(a) * (90 + Math.random() * 80) - 40;
+    s.animate(
+      [{ opacity: 1, transform: 'translate(0,0) rotate(0deg)' }, { opacity: 0, transform: `translate(${dx}px,${dy}px) rotate(${i * 42}deg)` }],
+      { duration: 780, easing: 'cubic-bezier(.1,.8,.3,1)' },
+    ).onfinish = () => s.remove();
+  }
+}
+
+/* ==================== HERO: PLAYABLE PARCEL BAND-CUTTER ==================== */
+const canvas = $('#c');
+const ctx = canvas.getContext('2d');
+const hero = $('#hero');
+let W = 1280;
+let H = 720;
+let heroP = 0;
+let dragY = null;
+
+function roundRect(c, x, y, w, h, r) {
+  c.beginPath();
+  c.roundRect(x, y, w, h, r);
+}
+
+function sizeHero() {
+  const d = Math.min(2, window.devicePixelRatio || 1);
+  W = canvas.clientWidth || window.innerWidth;
+  H = canvas.clientHeight || window.innerHeight - 52;
+  canvas.width = Math.round(W * d);
+  canvas.height = Math.round(H * d);
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  drawHero();
+}
+
+function drawHero() {
+  const maxScroll = Math.max(1, hero.offsetHeight - window.innerHeight);
+  heroP = Math.min(1, Math.max(0, window.scrollY / (maxScroll * 0.86)));
+  ctx.clearRect(0, 0, W, H);
+
+  // When fully sliced open, leave clean stage exposing giant 446.7× underneath
+  if (heroP >= 0.995) {
+    canvas.style.pointerEvents = 'none';
+    $('#cue').hidden = true;
+    return;
+  }
+  canvas.style.pointerEvents = heroP > 0.85 ? 'none' : 'auto';
+  $('#cue').hidden = heroP > 0.42;
+
+  // Curtain vault doors split cleanly open with crisp chartreuse trim edges
+  const splitGap = Math.pow(heroP, 1.45) * (W * 0.62);
+  ctx.fillStyle = '#0a1440';
+  if (heroP < 0.015) {
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    const leftW = Math.max(0, W / 2 - splitGap);
+    const rightX = Math.min(W, W / 2 + splitGap);
+    ctx.fillRect(0, 0, leftW, H);
+    ctx.fillRect(rightX, 0, W - rightX, H);
+    ctx.fillStyle = '#dfff3b';
+    if (leftW > 0) ctx.fillRect(leftW - 3, 0, 3, H);
+    if (rightX < W) ctx.fillRect(rightX, 0, 3, H);
+  }
+
+  // Subtle diagonal freight twill on closed flaps
+  ctx.save();
+  ctx.strokeStyle = 'rgba(184, 242, 216, 0.065)';
+  ctx.lineWidth = 1;
+  const step = 28;
+  for (let i = -H; i < W / 2 - splitGap; i += step) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + H * 0.45, H);
+    ctx.stroke();
+  }
+  for (let i = W / 2 + splitGap; i < W + H; i += step) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i - H * 0.45, H);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Towering stack of 7 crisp archive cartons strapped along outer flanks
+  const layers = 7;
+  const stackW = Math.min(W * 0.88, 760);
+  const stackH = Math.min(H * 0.44, 340);
+  const layerH = stackH / layers;
+  const cx = W / 2;
+  const wordSz = Math.min(W * 0.19, H * 0.19, 148);
+  const topY = Math.max(wordSz * 0.92 + 24, H * 0.54 - stackH * 0.42);
+  const slabColors = ['#1633d8', '#1e3fe6', '#1633d8', '#b8f2d8', '#1633d8', '#1e3fe6', '#1633d8'];
+  const layerNames = ['2.50 GiB stream', 'Zstd chunks', 'Deflate 4t', '5.6 MiB peak cap', 'RAR5 decoder', 'ZDIR tail index', 'RPIZ footer'];
+
+  // Blade slices down from top of stack to bottom
+  const bladeY = topY - 36 + (stackH + 110) * Math.min(1, heroP * 1.15);
+
+  for (let i = 0; i < layers; i += 1) {
+    const ly = topY + i * layerH;
+    const cutProgress = Math.max(0, Math.min(1, (bladeY - (ly + layerH * 0.5)) / 135));
+    const ease = cutProgress * cutProgress * (3 - 2 * cutProgress);
+    const dir = i % 2 === 0 ? -1 : 1;
+    const tx = dir * ease * (W * 0.78);
+    const ty = (i - 3) * ease * 18;
+    const rot = dir * ease * (0.14 + (i % 3) * 0.06);
+    const w = stackW - Math.abs(i - 3) * 10;
+    const h = layerH - 6;
+
+    ctx.save();
+    ctx.translate(cx + tx, ly + layerH / 2 + ty);
+    ctx.rotate(rot);
+
+    // Offset graphic block shadow
+    ctx.fillStyle = '#05091d';
+    roundRect(ctx, -w / 2 + 7, -h / 2 + 7, w, h, 10);
+    ctx.fill();
+
+    // Carton plate
+    ctx.fillStyle = slabColors[i];
+    ctx.strokeStyle = '#0a1440';
+    ctx.lineWidth = 3;
+    roundRect(ctx, -w / 2, -h / 2, w, h, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    // Carton label centered cleanly in the wide unobstructed gap between straps!
+    const lightText = slabColors[i] !== '#b8f2d8';
+    ctx.fillStyle = lightText ? '#f0f4f8' : '#0a1440';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const fs = Math.max(14, Math.min(24, w * 0.036));
+    ctx.font = `900 ${fs}px 'Gabarito', system-ui, sans-serif`;
+    ctx.fillText(layerNames[i], 0, 1);
+
+    // Outer edge stencil numbers (clear of the freight straps)
+    ctx.textAlign = 'left';
+    ctx.font = `700 ${Math.max(11, Math.min(14, w * 0.022))}px 'Space Mono', monospace`;
+    ctx.fillStyle = lightText ? '#dfff3b' : '#0a1440';
+    ctx.fillText(`0${i + 1}`, -w / 2 + 16, 1);
+    ctx.textAlign = 'right';
+    ctx.fillText('zR', w / 2 - 16, 1);
+
+    ctx.restore();
+  }
+
+  // Two taut chartreuse freight straps pinned along outer flanks (zero text collision!)
+  for (const side of [-1, 1]) {
+    const sx = cx + side * (stackW * 0.36);
+    const strapW = Math.max(14, Math.min(26, stackW * 0.036));
+
+    // Intact bottom half
+    if (bladeY < topY + stackH + 10) {
+      const y0 = Math.max(topY - 8, bladeY);
+      const y1 = topY + stackH + 8;
+      if (y1 > y0) {
+        ctx.fillStyle = '#dfff3b';
+        ctx.strokeStyle = '#0a1440';
+        ctx.lineWidth = 3;
+        ctx.fillRect(sx - strapW / 2, y0, strapW, y1 - y0);
+        ctx.strokeRect(sx - strapW / 2, y0, strapW, y1 - y0);
+      }
+    }
+
+    // Snapped upper half recoiling & curling outward!
+    const snapAmt = Math.max(0, Math.min(1, (bladeY - topY) / (stackH * 0.72)));
+    if (snapAmt > 0.02) {
+      ctx.save();
+      ctx.translate(sx, topY);
+      ctx.rotate(side * snapAmt * 0.92);
+      const curlH = Math.min(stackH * 0.44, Math.max(24, (bladeY - topY) * 0.55));
+      ctx.fillStyle = '#dfff3b';
+      ctx.strokeStyle = '#0a1440';
+      ctx.lineWidth = 3;
+      ctx.fillRect(-strapW / 2, -curlH * 0.75, strapW, curlH * 0.75);
+      ctx.strokeRect(-strapW / 2, -curlH * 0.75, strapW, curlH * 0.75);
+      ctx.restore();
+    }
+  }
+
+  // Crisp giant wordmark ABOVE the strapped stack (zero overlap with carton labels!)
+  const badgeFade = Math.max(0, 1 - heroP * 2.6);
+  if (badgeFade > 0.02) {
+    ctx.save();
+    ctx.globalAlpha = badgeFade;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const liftY = topY - 18 - heroP * 60;
+    ctx.font = `900 ${wordSz}px 'Gabarito', system-ui, sans-serif`;
+    ctx.fillStyle = '#f0f4f8';
+    ctx.fillText('zipR', cx, liftY);
+
+    ctx.textBaseline = 'top';
+    const tagY = topY + stackH + Math.min(34, H * 0.048);
+    ctx.font = `700 ${Math.max(15, Math.min(24, W * 0.032))}px 'Gabarito', system-ui, sans-serif`;
+    ctx.fillStyle = '#b8f2d8';
+    ctx.fillText('Archives, opened in parallel. Scroll or drag to slice.', cx, tagY);
+    ctx.restore();
+  }
+
+  // Crisp chartreuse horizontal shear blade bar following bladeY
+  if (heroP > 0.005 && bladeY < H + 30) {
+    const bw = Math.min(W * 0.88, stackW + 90);
+    ctx.save();
+    ctx.fillStyle = '#dfff3b';
+    ctx.strokeStyle = '#0a1440';
+    ctx.lineWidth = 3;
+    roundRect(ctx, cx - bw / 2, bladeY - 6, bw, 12, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse') {
+    dragY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (dragY !== null) {
+    window.scrollBy({ top: (e.clientY - dragY) * 3.8, behavior: 'instant' });
+    dragY = e.clientY;
+  }
+});
+canvas.addEventListener('pointerup', () => { dragY = null; });
+canvas.addEventListener('pointercancel', () => { dragY = null; });
+$('#cue').addEventListener('click', () => window.scrollTo({ top: hero.offsetHeight - window.innerHeight + 2 }));
+
+/* ==================== TAPE & SCROLL RAIL ==================== */
+$('#t1').textContent = 'Extract. Pack. Verify. Preview. '.repeat(8);
+$('#t2').textContent = '59 FORMATS  446.7× SEEK  5.6 MiB PEAK  RAR5  ZSTD  '.repeat(6);
+
+let scrollTick = false;
+function updateScrollFX() {
+  const doc = document.documentElement;
+  const max = Math.max(1, doc.scrollHeight - window.innerHeight);
+  doc.style.setProperty('--p', String(window.scrollY / max));
+  if (!still) {
+    const d = $('.tape').getBoundingClientRect().top;
+    doc.style.setProperty('--x', `${d * 0.55 - 640}px`);
+    doc.style.setProperty('--y', `${-d * 0.55 - 760}px`);
+  }
+  drawHero();
+  scrollTick = false;
+}
+window.addEventListener('scroll', () => {
+  if (!scrollTick) {
+    scrollTick = true;
+    requestAnimationFrame(updateScrollFX);
+  }
+}, { passive: true });
+window.addEventListener('resize', sizeHero);
+
+/* ==================== 1. LIVE RACE ==================== */
+let JOBS = FALLBACK_JOBS;
+let curJob = 0;
+let raceRaf = null;
+let raceSeen = false;
+
+function buildRaceTabs() {
+  const box = $('#tabs');
+  box.innerHTML = '';
+  JOBS.forEach((j, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = j.label;
+    b.setAttribute('aria-pressed', String(i === curJob));
+    b.onclick = () => {
+      curJob = i;
+      [...box.children].forEach((n, k) => n.setAttribute('aria-pressed', String(k === i)));
+      runRace();
+    };
+    box.append(b);
+  });
+}
+
+function runRace() {
+  cancelAnimationFrame(raceRaf);
+  const job = JOBS[curJob];
+  const { z, s, base, x, note } = job;
+  $('#baseLabel').textContent = base;
+  $('#bs').textContent = base.toLowerCase().includes('unrar') ? 'rar' : '7z';
+  $('#raceNote').textContent = note || '';
+  $('#win').textContent = '';
+
+  const T = still ? 1 : 2200;
+  const t0 = performance.now();
+  const decZ = z < 0.01 ? 4 : 3;
+  const decS = s < 0.01 ? 4 : 3;
+
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / T);
+    for (const [id, time, dec] of [['z', z, decZ], ['s', s, decS]]) {
+      const q = still ? 1 : Math.min(1, (k * s) / time);
+      const box = $(`#b${id}`);
+      box.style.left = `calc(${q * 100}% - ${q * 68}px)`;
+      $(`#t${id}`).textContent = `${(q * time).toFixed(dec)}s`;
+    }
+    if (k < 1 && !still) {
+      raceRaf = requestAnimationFrame(step);
+    } else {
+      $('#win').textContent = `${x >= 100 ? x.toFixed(1) : x.toFixed(2)}× faster`;
+      burst($('#win'));
+    }
+  };
+  raceRaf = requestAnimationFrame(step);
+}
+
+new IntersectionObserver(([e]) => {
+  if (e.isIntersecting && !raceSeen) {
+    raceSeen = true;
+    runRace();
+  }
+}, { threshold: 0.4 }).observe($('#bs'));
+
+/* ==================== 2. REAL BROWSER VACUUM-PACKER ==================== */
+const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`);
+let packJob = 0;
+
+async function crush(file) {
+  if (!file) return;
+  const me = ++packJob;
+  const out = $('#out');
+  const topP = $('#ram-top');
+  const botP = $('#ram-bot');
+  const blk = $('#blk');
+  if (!file.size) {
+    out.textContent = 'That file is empty. Pick another one.';
+    return;
+  }
+  topP.style.height = '28px';
+  botP.style.height = '28px';
+  blk.style.height = '230px';
+  blk.style.width = '62%';
+  blk.textContent = file.name;
+  out.textContent = 'Vacuum-packing…';
+
+  try {
+    let packed = 0;
+    const reader = file.stream().pipeThrough(new CompressionStream('deflate')).getReader();
+    for (let chunk; !(chunk = await reader.read()).done;) packed += chunk.value.length;
+    if (me !== packJob) return;
+    const r = Math.min(1, packed / file.size);
+    const ht = Math.max(46, Math.round(230 * r));
+    const pistonH = Math.round((334 - ht) / 2);
+    blk.style.height = `${ht}px`;
+    blk.style.width = `${Math.round(62 + (1 - r) * 20)}%`;
+    topP.style.height = `${pistonH}px`;
+    botP.style.height = `${pistonH}px`;
+    const bed = $('#bed');
+    bed.classList.remove('hit');
+    void bed.offsetWidth;
+    bed.classList.add('hit');
+    setTimeout(() => {
+      if (me !== packJob) return;
+      burst(bed);
+      const pct = Math.round((1 - r) * 100);
+      out.textContent = `${fmtBytes(file.size)} → ${fmtBytes(packed)}. ${r > 0.96 ? 'Already packed tight.' : `${pct}% smaller.`}`;
+    }, still ? 0 : 820);
+  } catch {
+    out.textContent = 'Could not compress here. Try another file or browser.';
+  }
+}
+
+$('#pick').onclick = () => $('#file').click();
+$('#file').onchange = (e) => {
+  crush(e.target.files[0]);
+  e.target.value = '';
 };
-
-const getEl = (id) => document.getElementById(id);
-
-function esc(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/* Mobile Navigation Drawer */
-function initMobileNav() {
-  const toggle = getEl('menuToggle');
-  const nav = getEl('mobileNav');
-  if (!toggle || !nav) return;
-
-  const setOpen = (open) => {
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.setAttribute('aria-label', open ? 'Close navigation menu' : 'Open navigation menu');
-    nav.hidden = !open;
-  };
-
-  toggle.addEventListener('click', () => {
-    setOpen(toggle.getAttribute('aria-expanded') !== 'true');
-  });
-
-  nav.querySelectorAll('a').forEach((link) => {
-    link.addEventListener('click', () => setOpen(false));
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !nav.hidden) {
-      setOpen(false);
-      toggle.focus();
-    }
-  });
-}
-
-/* Copy Buttons */
-async function copyText(text, statusEl, message) {
+$('#self').onclick = () => crush(new File([document.documentElement.outerHTML], 'this-page.html'));
+$('#sampleBtn').onclick = async () => {
   try {
-    await navigator.clipboard.writeText(text);
-    if (statusEl) statusEl.textContent = message;
+    const blob = await (await fetch('data/sample.zipr')).blob();
+    crush(new File([blob], 'sample.zipr'));
   } catch {
-    if (statusEl) statusEl.textContent = 'Select the command and press Ctrl+C / Cmd+C.';
+    $('#out').textContent = 'sample.zipr unavailable in this preview.';
   }
-  window.setTimeout(() => {
-    if (statusEl) statusEl.textContent = '';
-  }, 2400);
-}
+};
+const bed = $('#bed');
+bed.onclick = () => $('#file').click();
+bed.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#file').click(); } };
+bed.ondragover = (e) => e.preventDefault();
+bed.ondrop = (e) => { e.preventDefault(); crush(e.dataTransfer.files[0]); };
 
-/* Constant Full-Page Theme Toggle (light top-to-bottom OR dark top-to-bottom) */
-function effectiveTheme() {
-  const explicit = document.documentElement.getAttribute('data-theme');
-  if (explicit === 'light' || explicit === 'dark') return explicit;
-  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
-    ? 'dark'
-    : 'light';
-}
+/* ==================== 3. 59-FORMAT LOCKER WALL ==================== */
+function renderFormatsWall(formats) {
+  const pile = $('#pile');
+  pile.innerHTML = '';
+  const rw = formats.filter((f) => f.support === 'Full').length;
+  const ex = formats.filter((f) => f.support === 'ExtractOnly').length;
+  const id = formats.filter((f) => f.support === 'IdentifyOnly').length;
+  $('#fmtLead').textContent = `${rw} full read/write, ${ex} extract-only, and ${id} identify-only formats. Search to isolate any format, or stack all ${formats.length} together.`;
 
-function initThemeToggle() {
-  const btn = getEl('themeToggle');
-  if (!btn) return;
-  const syncLabel = () => {
-    const cur = effectiveTheme();
-    const next = cur === 'dark' ? 'light' : 'dark';
-    btn.textContent = cur === 'dark' ? 'Light' : 'Dark';
-    btn.setAttribute('aria-label', `Switch to ${next} mode`);
-    btn.setAttribute('aria-pressed', String(cur === 'dark'));
-  };
-  syncLabel();
-  btn.addEventListener('click', () => {
-    const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    try {
-      localStorage.setItem('zipr-theme', next);
-    } catch {
-      // Ignore storage errors in private browsing
+  for (const f of formats) {
+    const s = document.createElement('span');
+    s.textContent = f.name;
+    s.title = (f.extensions || []).map((e) => `.${e}`).join(' ');
+    s.dataset.search = `${f.name} ${f.id} ${(f.extensions || []).join(' ')}`.toLowerCase();
+    s.dataset.tier = f.support;
+    if (f.support === 'Full') s.className = 'rw';
+    else if (f.support === 'IdentifyOnly') s.className = 'id';
+    pile.append(s);
+  }
+
+  $('#find').oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase().replace(/^\./, '');
+    if (pile.classList.contains('zip')) toggleStack(false);
+    const hits = [];
+    for (const s of pile.children) {
+      const m = Boolean(q) && s.dataset.search.includes(q);
+      s.classList.toggle('hit', m);
+      s.classList.toggle('off', Boolean(q) && !m);
+      if (m) hits.push(s);
     }
-    syncLabel();
-  });
-}
-
-function initCopyButtons() {
-  const cmdEl = getEl('installCmd');
-  const fb = getEl('copyFeedback');
-  const copyInstall = () => {
-    if (cmdEl) copyText(cmdEl.textContent.trim(), fb, 'Install command copied.');
-  };
-  getEl('copyInstallBtn')?.addEventListener('click', copyInstall);
-  getEl('copyIconBtn')?.addEventListener('click', copyInstall);
-
-  const cmdStatus = getEl('cmdCopyStatus');
-  const qsStatus = getEl('qsCopyStatus');
-  document.querySelectorAll('[data-copy]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.closest('.hero-quickstart') ? qsStatus : cmdStatus;
-      copyText(btn.dataset.copy, target, target === qsStatus ? 'Copied.' : `Copied: ${btn.dataset.copy}`);
-    });
-  });
-}
-
-/* Hero Metrics (zipR own measurements only) */
-function hydrateHero() {
-  const b = state.bench;
-  if (!b) return;
-  const runId = b.ci_run_id || 'verified';
-  const ciUrl = b.ci_url || 'https://github.com/ARYAN007H/zipR/actions';
-
-  const artRun = getEl('artRunLabel');
-  if (artRun) {
-    artRun.textContent = `CI Run #${runId} ↗`;
-    if (artRun.tagName === 'A') artRun.href = ciUrl;
-  }
-  const ciLink = getEl('ciReceiptLink');
-  if (ciLink) ciLink.href = ciUrl;
-
-  const sust = Object.fromEntries((b.sustained_1gb?.workloads || []).map((w) => [w.id, w]));
-  if (sust.tar_1gib_extract) {
-    getEl('statTar1g').textContent = `${(sust.tar_1gib_extract.zipr_mb_s / 1024).toFixed(2)} GiB/s`;
-    getEl('statTar1gDetail').textContent = `${sust.tar_1gib_extract.zipr_val.toFixed(3)}s · 16 shards`;
-  }
-  if (sust.zip_1gib_extract) {
-    getEl('statZip1g').textContent = `${(sust.zip_1gib_extract.zipr_mb_s / 1024).toFixed(2)} GiB/s`;
-    getEl('statZip1gDetail').textContent = `${sust.zip_1gib_extract.zipr_val.toFixed(3)}s · CRC32 verified`;
-  }
-  const byId = Object.fromEntries((b.benchmarks || []).map((r) => [r.id, r]));
-  if (byId.parallel_zip_pack) {
-    getEl('statPack').textContent = formatSeconds(byId.parallel_zip_pack.zipr_val);
-    getEl('statPackDetail').textContent = byId.parallel_zip_pack.workload;
-  }
-  if (b.scaling_100x) {
-    getEl('statSeek').textContent = `${(b.scaling_100x.zipr_val * 1000).toFixed(1)} ms`;
-    getEl('statSeekDetail').textContent = '2,800-file solid archive';
-  }
-}
-
-/* Performance Workspace (zero competitor comparisons) */
-function renderPerfPanel() {
-  const panel = getEl('perfPanel');
-  const b = state.bench;
-  if (!panel || !b) return;
-
-  if (state.perfTab === 'throughput') {
-    const sust = b.sustained_1gb?.workloads || [];
-    const byId = Object.fromEntries((b.benchmarks || []).map((r) => [r.id, r]));
-    const items = [
-      ...sust.map((w) => ({
-        title: w.title,
-        workload: w.workload,
-        rate: w.zipr_mb_s,
-        rateLabel: `${w.zipr_mb_s.toFixed(1)} MiB/s`,
-        elapsed: `${w.zipr_val.toFixed(3)}s elapsed`,
-        verified: w.verified,
-      })),
-      byId.normal_zip_extract && {
-        title: 'Mainstream .zip Extraction',
-        workload: byId.normal_zip_extract.workload,
-        rate: 293.1 / byId.normal_zip_extract.zipr_val,
-        rateLabel: `${(293.1 / byId.normal_zip_extract.zipr_val).toFixed(0)} MiB/s`,
-        elapsed: `${formatSeconds(byId.normal_zip_extract.zipr_val)} elapsed`,
-        verified: byId.normal_zip_extract.verified,
-      },
-      byId.rar5_extract && {
-        title: 'Clean-Room RAR5 Extraction',
-        workload: byId.rar5_extract.workload,
-        rate: 210.2 / byId.rar5_extract.zipr_val,
-        rateLabel: `${(210.2 / byId.rar5_extract.zipr_val).toFixed(0)} MiB/s`,
-        elapsed: `${formatSeconds(byId.rar5_extract.zipr_val)} elapsed`,
-        verified: byId.rar5_extract.verified,
-      },
-    ].filter(Boolean);
-
-    const maxRate = Math.max(...items.map((x) => x.rate), 1);
-
-    panel.innerHTML = `
-      <div class="tp-grid">
-        ${items
-          .map(
-            (item) => `
-            <article class="tp-card">
-              <h3>${esc(item.title)}</h3>
-              <span class="cell-sub">${esc(item.workload)}</span>
-              <span class="tp-rate">${esc(item.rateLabel)}</span>
-              <div class="tp-bar"><span style="width:${Math.max(8, Math.round((item.rate / maxRate) * 100))}%"></span></div>
-              <p class="tp-meta">${esc(item.elapsed)} · ${esc(item.verified)}</p>
-            </article>`,
-          )
-          .join('')}
-      </div>
-      <p class="panel-note">Hardware: ${esc(b.environment?.cpu_model || 'Linux x86_64')} (${b.environment?.logical_cores || 4} vCPU). All payloads are checksum-verified after extraction.</p>`;
-    return;
-  }
-
-  if (state.perfTab === 'all') {
-    panel.innerHTML = `
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Workload</th>
-              <th>Size / Files</th>
-              <th>zipR Time</th>
-              <th>Verification</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${(b.benchmarks || [])
-              .map(
-                (r) => `
-                <tr>
-                  <td class="cell-title">${esc(r.title)}</td>
-                  <td class="cell-sub">${esc(r.workload)}</td>
-                  <td class="cell-accent">${formatSeconds(r.zipr_val)}</td>
-                  <td>${esc(r.verified)}</td>
-                </tr>`,
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </div>
-      <p class="panel-note">Command examples: <code>zipr extract</code>, <code>zipr pack -f zip</code>, and <code>zipr preview</code>. See the raw CI receipt for full run logs.</p>`;
-    return;
-  }
-
-  if (state.perfTab === 'codecs') {
-    const codecs = b.codecs_16mb || [];
-    const maxDec = Math.max(...codecs.map((c) => c.decompress_mb_s), 1);
-    const maxEnc = Math.max(...codecs.map((c) => c.compress_mb_s), 1);
-    panel.innerHTML = `
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Codec</th>
-              <th>Compress (MB/s)</th>
-              <th>Decompress (MB/s)</th>
-              <th>16 MiB Packed</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${codecs
-              .map(
-                (c) => `
-                <tr>
-                  <td class="cell-title">${esc(c.codec)}</td>
-                  <td class="cell-mono">
-                    ${c.compress_mb_s.toFixed(1)} MB/s
-                    <div class="mbar is-light"><span style="width:${computeCodecBarWidth(c.compress_mb_s, maxEnc)}%"></span></div>
-                  </td>
-                  <td class="cell-mono">
-                    ${c.decompress_mb_s.toFixed(1)} MB/s
-                    <div class="mbar"><span style="width:${computeCodecBarWidth(c.decompress_mb_s, maxDec)}%"></span></div>
-                  </td>
-                  <td class="cell-mono">${esc(c.packed)} (${c.ratio_pct.toFixed(1)}%)</td>
-                </tr>`,
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </div>
-      <p class="panel-note">Measured on a 16 MiB payload using native SIMD codecs built directly into zipR.</p>`;
-    return;
-  }
-
-  if (state.perfTab === 'safety') {
-    const checks = b.edge_case_checks?.checks || [];
-    const hp = b.hardware_proofs || {};
-    panel.innerHTML = `
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Result</th>
-              <th>Safety test</th>
-              <th>Verified behavior</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${checks
-              .map(
-                (c) => `
-                <tr>
-                  <td><span class="status-tag">${c.passed ? 'Pass' : 'Fail'}</span></td>
-                  <td class="cell-mono">${esc(c.name)}</td>
-                  <td>${esc(c.detail)}</td>
-                </tr>`,
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </div>
-      <p class="panel-note">
-        <strong>Physical limits:</strong> On this ${esc(b.environment?.cpu_model || 'Linux x86_64')} (${hp.logical_cores || 4}-vCPU) runner, OS process startup takes ${hp.process_spawn_min_ms ?? '—'} ms minimum and measured 1.00 GiB <code>.tar</code> throughput reached <strong>${(() => {
-          const w = (b.sustained_1gb?.workloads || []).find((x) => x.id === 'tar_1gib_extract');
-          return w ? `${(w.zipr_mb_s / 1024).toFixed(2)} GiB/s` : '—';
-        })()}</strong>. Single-stream gzip (RFC 1952) cannot be split across cores.
-      </p>`;
-  }
-}
-
-function initPerfTabs() {
-  const bar = getEl('perfTabs');
-  if (!bar) return;
-  const tabs = Array.from(bar.querySelectorAll('.tab-btn'));
-
-  const activate = (btn) => {
-    state.perfTab = btn.dataset.tab;
-    tabs.forEach((t) => {
-      const on = t === btn;
-      t.classList.toggle('is-active', on);
-      t.setAttribute('aria-selected', String(on));
-    });
-    renderPerfPanel();
+    if (!q) $('#ans').textContent = '';
+    else if (!hits.length) $('#ans').textContent = 'No matching format.';
+    else if (hits.length > 1) $('#ans').textContent = `${hits.length} matches.`;
+    else {
+      const tier = hits[0].dataset.tier;
+      $('#ans').textContent = tier === 'Full'
+        ? `zipR reads and writes ${hits[0].textContent}.`
+        : tier === 'ExtractOnly'
+          ? `zipR extracts ${hits[0].textContent}.`
+          : `zipR identifies ${hits[0].textContent}.`;
+    }
   };
 
-  tabs.forEach((btn, idx) => {
-    btn.addEventListener('click', () => activate(btn));
-    btn.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
-        next.focus();
-        activate(next);
+  function toggleStack(force) {
+    const on = typeof force === 'boolean' ? force : !pile.classList.contains('zip');
+    pile.classList.toggle('zip', on);
+    $('#zb').setAttribute('aria-pressed', String(on));
+    $('#zb').textContent = on ? 'Unpack them' : 'Stack into .zipr';
+    [...pile.children].forEach((s, i) => {
+      s.style.transitionDelay = still ? '0ms' : `${i * 7}ms`;
+      if (on) {
+        const dx = pile.clientWidth / 2 - s.offsetLeft - s.offsetWidth / 2 + ((i % 5) - 2) * 5;
+        const dy = pile.clientHeight / 2 - s.offsetTop - s.offsetHeight / 2 - (i % 7) * 2;
+        s.style.transform = `translate(${dx}px, ${dy}px) rotate(${((i % 7) - 3) * 3}deg)`;
+      } else {
+        s.style.transform = '';
       }
     });
-  });
+  }
+  $('#zb').onclick = () => toggleStack();
 }
 
-/* Guide Tabs (Indexed Lookup + Commands) */
-function initDemoTabs() {
-  const bar = getEl('demoTabs');
-  if (!bar) return;
-  const tabs = Array.from(bar.querySelectorAll('.tab-btn'));
-  const seek = getEl('demoSeek');
-  const cmds = getEl('demoCommands');
-  const eng = getEl('demoEngineering');
+/* ==================== 4. SPRING-BALANCE MEMORY SCALE ==================== */
+function initScale(runs) {
+  const ticks = $('#dialTicks');
+  if (ticks) {
+    let html = '';
+    for (let v = 0; v <= 128; v += 16) {
+      const ang = ((v / 128) * 180 - 180) * (Math.PI / 180);
+      const r1 = v % 32 === 0 ? 124 : 132;
+      const r2 = 148;
+      html += `<line x1="${(180 + Math.cos(ang) * r1).toFixed(1)}" y1="${(188 + Math.sin(ang) * r1).toFixed(1)}" x2="${(180 + Math.cos(ang) * r2).toFixed(1)}" y2="${(188 + Math.sin(ang) * r2).toFixed(1)}" stroke="#0a1440" stroke-width="${v % 32 === 0 ? 3 : 1.5}" />`;
+    }
+    ticks.innerHTML = html;
+  }
 
-  const activate = (btn) => {
-    state.demoTab = btn.dataset.demo;
-    tabs.forEach((t) => {
-      const on = t === btn;
-      t.classList.toggle('is-active', on);
-      t.setAttribute('aria-selected', String(on));
-    });
-    if (seek) seek.hidden = state.demoTab !== 'seek';
-    if (cmds) cmds.hidden = state.demoTab !== 'commands';
-    if (eng) eng.hidden = state.demoTab !== 'engineering';
+  const box = $('#scaleBtns');
+  const setRun = (idx) => {
+    const r = runs[idx];
+    const deg = -90 + Math.min(1, r.v / 128) * 180;
+    $('#dialNeedle').style.transform = `rotate(${deg.toFixed(1)}deg)`;
+    $('#dialVal').textContent = `${r.v.toFixed(1)} MiB`;
+    $('#dialMeta').textContent = `RssAnon ${r.anon.toFixed(1)} + RssFile ${r.file.toFixed(1)} MiB at ${r.mib_s.toFixed(1)} MiB/s`;
+    [...box.children].forEach((b, k) => b.setAttribute('aria-pressed', String(k === idx)));
   };
 
-  tabs.forEach((btn, idx) => {
-    btn.addEventListener('click', () => activate(btn));
-    btn.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
-        next.focus();
-        activate(next);
-      }
-    });
+  box.innerHTML = '';
+  runs.forEach((r, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'run-btn';
+    b.innerHTML = `<span>${r.title}</span><span>${r.v.toFixed(1)} MiB</span>`;
+    b.onclick = () => setRun(i);
+    box.append(b);
   });
+  setRun(0);
 }
 
-function renderChunkSeek() {
-  const grid = getEl('chunkGrid');
-  const seek = state.bench?.scaling_100x;
-  if (!grid || !seek) return;
-  const sel = state.selectedChunk;
+/* ==================== 5. SEVEN CRATES ACCORDION ==================== */
+const CRATES = [
+  ['core', 'Memory-mapped I/O, OutputCacheFlusher page-cache eviction, Zip-Slip path blocking, BombGuard limits, and atomic create_new staging.'],
+  ['codecs', 'Parallel Deflate, Zstd, LZ4 (with ZRL4 allocation guard), LZMA2, BZip2, Brotli, BLAKE3, WinZip AE-2, 7z AES-256, and XChaCha20-Poly1305.'],
+  ['format', 'The native .zipr container: 1 MiB parallel chunks, content-addressed deduplication, O(1) tail index, and v2 AEAD.'],
+  ['rar', 'Clean-room RAR5 extraction verified against unrar 7.20, plus stored RAR4 entries.'],
+  ['formats', '59 formats (10 read/write, 32 extract, 17 identify), streaming QCOW2/VDI/Dynamic VHD, single-stream packing, and safe archive mutation (delete/rename/update).'],
+  ['cli', 'Drop-in 7z commands (x/a/l/t/p/b/f/h), zipr hash, -x excludes, -v splits, @listfile (16 MiB cap), and --stdout.'],
+  ['app', 'GPUI desktop workbench with multi-select, cancel, zeroized password modal, instant previews, and zero temp clutter.'],
+];
+const shelf = $('#crateShelf');
+CRATES.forEach(([name, desc], i) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.innerHTML = `<b>zipr-${name}</b><span>${desc}</span>`;
+  b.setAttribute('aria-pressed', String(i === 0));
+  b.onclick = () => [...shelf.children].forEach((k) => k.setAttribute('aria-pressed', String(k === b)));
+  shelf.append(b);
+});
 
-  grid.innerHTML = Array.from({ length: 28 }, (_, i) => {
-    const label = String(i).padStart(2, '0');
-    const on = i === sel;
-    return `<button type="button" class="chunk-btn ${on ? 'is-active' : ''}" data-chunk="${i}" aria-pressed="${on}" aria-label="Chunk ${label}">${label}</button>`;
-  }).join('');
-
-  grid.querySelectorAll('.chunk-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.selectedChunk = Number(btn.dataset.chunk);
-      renderChunkSeek();
-    });
-  });
-
-  getEl('seekFirstBtn')?.classList.toggle('is-active', sel === 0);
-  getEl('seekTailBtn')?.classList.toggle('is-active', sel === 27);
-  getEl('seekRandBtn')?.classList.toggle('is-active', sel !== 0 && sel !== 27);
-
-  const file = `pkg_${String(sel).padStart(2, '0')}/file_${String(sel * 100 + 99).padStart(4, '0')}.txt`;
-  getEl('seekPath').textContent = file;
-  getEl('seekTime').textContent = `${(seek.zipr_val * 1000).toFixed(1)} ms`;
-  getEl('seekDesc').innerHTML =
-    `zipR reads the footer index and jumps straight to <strong>chunk ${String(sel).padStart(2, '0')}</strong> — skipping the other <strong>27 chunks (96.4%)</strong> completely.`;
-
-  getEl('readBar').style.width = `${Math.round((1 / 28) * 100)}%`;
-  getEl('skipBar').style.width = `${Math.round((27 / 28) * 100)}%`;
-  getEl('readCount').textContent = '1 chunk';
-  getEl('skipCount').textContent = '27 chunks';
+/* ==================== 6. COMMANDS & DOWNLOADS ==================== */
+const CMDS = [
+  ['curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh', 'Install with SHA-256 verification'],
+  ['zipr x archive.zip', 'Extract here'],
+  ['zipr x archive.rar -o ./out', 'Extract RAR5 to a folder'],
+  ['zipr a ./folder backup.zipr', 'Pack with dedup and tail index'],
+  ['zipr p backup.zipr src/main.rs', 'Preview one file in O(1)'],
+  ['zipr l archive.7z', 'List archive contents'],
+  ['zipr t archive.zip', 'Verify integrity without extracting'],
+  ['zipr h archive.zip', 'Hash archive entries (BLAKE3 / SHA-256)'],
+  ['zipr b', 'Benchmark codecs on your CPU'],
+];
+const cmdsBox = $('#cmds');
+for (const [cmd, desc] of CMDS) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'cmd';
+  b.innerHTML = `<code>${cmd}</code><span>${desc}</span>`;
+  b.onclick = () => navigator.clipboard?.writeText(cmd).then(() => {
+    b.lastChild.textContent = 'Copied';
+    setTimeout(() => { b.lastChild.textContent = desc; }, 1300);
+  }, () => {});
+  cmdsBox.append(b);
 }
 
-function initSeekButtons() {
-  getEl('seekFirstBtn')?.addEventListener('click', () => {
-    state.selectedChunk = 0;
-    renderChunkSeek();
-  });
-  getEl('seekTailBtn')?.addEventListener('click', () => {
-    state.selectedChunk = 27;
-    renderChunkSeek();
-  });
-  getEl('seekRandBtn')?.addEventListener('click', () => {
-    let next = state.selectedChunk;
-    while (next === state.selectedChunk) {
-      next = Math.floor(Math.random() * 26) + 1;
-    }
-    state.selectedChunk = next;
-    renderChunkSeek();
-  });
+const DLS = [
+  ['Linux x86_64', 'x86_64-unknown-linux-gnu'],
+  ['macOS Apple silicon', 'aarch64-apple-darwin'],
+  ['Windows x86_64', 'x86_64-pc-windows-msvc'],
+];
+for (const [name, target] of DLS) {
+  $('#dls').insertAdjacentHTML(
+    'beforeend',
+    `<a class="dl" href="https://github.com/ARYAN007H/zipR/releases/latest/download/zipr-${target}.zip"><span>${name}</span><span aria-hidden="true">↓</span></a>`,
+  );
 }
 
-/* 59-Format Searchable Directory */
-function renderFormatCategories() {
-  const bar = getEl('formatCats');
-  if (!bar) return;
-  const counts = countByCategory(state.formats);
-  const keys = Object.keys(CATEGORY_LABELS).filter((k) => k === 'ALL' || (counts[k] || 0) > 0);
-  bar.innerHTML = keys
-    .map(
-      (k) => `
-      <button type="button" role="tab" aria-selected="${state.formatCat === k}" class="cat-btn ${state.formatCat === k ? 'is-active' : ''}" data-cat="${esc(k)}">
-        ${esc(CATEGORY_LABELS[k])} (${counts[k] || 0})
-      </button>`,
-    )
+/* ==================== CTRL+K QUICK JUMP ==================== */
+const JUMP = [
+  ['Race 7-Zip', 'race'],
+  ['Vacuum-pack a file', 'press'],
+  ['59 formats', 'formats'],
+  ['128 MiB memory scale', 'scale'],
+  ['Seven crates', 'crates'],
+  ['Short commands', 'cli'],
+  ['Download zipR 0.1.0', 'get'],
+];
+const pal = $('#pal');
+const qInput = $('#q');
+const listJump = () => {
+  const term = qInput.value.toLowerCase();
+  $('#res').innerHTML = JUMP
+    .filter(([label]) => label.toLowerCase().includes(term))
+    .map(([label, id]) => `<a href="#${id}">${label}</a>`)
     .join('');
-
-  bar.querySelectorAll('.cat-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.formatCat = btn.dataset.cat;
-      renderFormatCategories();
-      renderFormats();
-    });
-  });
-}
-
-function renderFormats() {
-  const grid = getEl('formatGrid');
-  const count = getEl('formatCountLabel');
-  if (!grid) return;
-
-  const list = filterFormats(state.formats, state.formatCat, state.formatQuery);
-  if (count) {
-    count.textContent = `Showing ${list.length} of ${state.formats.length} formats`;
+};
+const togglePal = () => {
+  if (pal.open) return pal.close();
+  qInput.value = '';
+  listJump();
+  pal.showModal();
+};
+$('#kb').onclick = togglePal;
+qInput.oninput = listJump;
+qInput.onkeydown = (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    $('#res a')?.click();
   }
-
-  if (!list.length) {
-    grid.innerHTML = `<div class="empty-state">No formats match "${esc(state.formatQuery)}". Try searching for zip, rar, tar, or iso.</div>`;
-    return;
+};
+$('#res').onclick = () => pal.close();
+addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    togglePal();
   }
+});
 
-  const cards = list
-    .map((f) => {
-      const caps = [
-        f.read ? 'Read' : null,
-        f.write ? 'Write' : null,
-        f.encryption ? 'Encrypt' : null,
-        f.solid ? 'Solid' : null,
-      ].filter(Boolean);
-      const exts = (f.extensions || []).map((e) => `.${e}`).join(' ');
-      return `
-        <article class="fmt-card">
-          <span class="fmt-name">${esc(f.name)}</span>
-          <span class="fmt-exts">${esc(exts || 'auto-detect')}</span>
-          <p class="fmt-notes">${esc(f.notes || '')}</p>
-          <div class="fmt-caps">${caps.map((c) => `<span>${c}</span>`).join(' · ')}</div>
-        </article>`;
-    })
-    .join('');
-
-  const filler =
-    state.formatCat === 'ALL' && !state.formatQuery.trim() && list.length % 3 === 2
-      ? `<article class="fmt-card is-summary">
-          <span class="fmt-name">Automatic format detection</span>
-          <span class="fmt-exts">59 formats built in</span>
-          <p class="fmt-notes">zipR inspects file headers directly, so even renamed or extensionless files open safely.</p>
-        </article>`
-      : '';
-
-  grid.innerHTML = cards + filler;
-}
-
-function initFormatSearch() {
-  getEl('formatSearch')?.addEventListener('input', (e) => {
-    state.formatQuery = e.target.value;
-    renderFormats();
-  });
-}
-
+/* ==================== BOOT & HYDRATE REAL CI JSON ==================== */
 async function boot() {
-  initThemeToggle();
-  initMobileNav();
-  initCopyButtons();
-  initPerfTabs();
-  initDemoTabs();
-  initSeekButtons();
-  initFormatSearch();
+  buildRaceTabs();
+  initScale(FALLBACK_RUNS);
+  sizeHero();
+  updateScrollFX();
+  document.fonts?.ready?.then(drawHero);
 
-  try {
-    const [benchRes, fmtRes] = await Promise.all([
-      fetch('./data/benchmarks.json'),
-      fetch('./data/formats.json'),
-    ]);
-    if (!benchRes.ok || !fmtRes.ok) throw new Error('Data fetch failed');
-    state.bench = await benchRes.json();
-    state.formats = await fmtRes.json();
-  } catch {
-    const panel = getEl('perfPanel');
-    if (panel) panel.textContent = 'Could not load performance data. Please reload the page.';
-    return;
+  const [bRes, fRes] = await Promise.allSettled([
+    fetch('data/benchmarks.json').then((r) => r.json()),
+    fetch('data/formats.json').then((r) => r.json()),
+  ]);
+
+  if (bRes.status === 'fulfilled') {
+    const b = bRes.value;
+    const seek = b.scaling_100x;
+    if (seek?.speedup) $('#heroGiant').textContent = `${seek.speedup.toFixed(1)}×`;
+
+    const findB = (id) => b.benchmarks?.find((r) => r.id === id);
+    const findW = (id) => b.sustained_1gb?.workloads?.find((r) => r.id === id);
+    const pZip = findB('parallel_zip_pack');
+    const eZip = findB('normal_zip_extract');
+    const rar = findB('rar5_extract');
+    const gZip = findW('zip_1gib_extract');
+    const gTar = findW('tar_1gib_extract');
+
+    JOBS = [
+      seek && { id: 'seek', label: 'Solid tail seek', z: seek.zipr_val, s: seek.sevenz_val, base: '7-Zip 26.00', x: seek.speedup, note: `${seek.workload}. Ratio from unrounded CI timer.` },
+      pZip && { id: 'pack', label: 'Pack .zip', z: pZip.zipr_val, s: pZip.sevenz_val, base: pZip.baseline, x: pZip.speedup, note: `${pZip.workload}. ${pZip.verified}.` },
+      gZip && { id: 'zip1g', label: '1 GiB .zip', z: gZip.zipr_val, s: gZip.sevenz_val, base: gZip.baseline, x: gZip.speedup, note: `${gZip.workload}. ${gZip.zipr_mb_s.toFixed(1)} MiB/s sustained.` },
+      eZip && { id: 'ext', label: 'Extract .zip', z: eZip.zipr_val, s: eZip.sevenz_val, base: eZip.baseline, x: eZip.speedup, note: `${eZip.workload}. ${eZip.verified}.` },
+      rar && { id: 'rar', label: 'Extract .rar', z: rar.zipr_val, s: rar.sevenz_val, base: 'unrar 7.20', x: rar.speedup, note: `${rar.workload}. ${rar.verified}.` },
+      gTar && { id: 'tar1g', label: '1 GiB .tar', z: gTar.zipr_val, s: gTar.sevenz_val, base: gTar.baseline, x: gTar.speedup, note: `${gTar.workload}. ${gTar.zipr_mb_s.toFixed(1)} MiB/s sustained.` },
+    ].filter(Boolean);
+    buildRaceTabs();
+
+    const cgRuns = b.low_ram_cgroup?.runs || [];
+    const pick = [
+      'json_zipr_zstd_4t_ext_128m',
+      'rand_zipr_zstd_4t_ext_128m',
+      'json_zip_l6_4t_ext_128m',
+      'json_zip_l6_4t_ext_unrestricted',
+      'json_zipr_zstd_4t_ext_unrestricted',
+      'rand_zipr_zstd_4t_pack',
+    ].map((id) => cgRuns.find((r) => r.id === id)).filter(Boolean).map((r) => ({
+      id: r.id,
+      title: r.label.replace(/^2\.50 GiB /, ''),
+      v: r.vm_hwm_mib,
+      anon: r.rss_anon_mib,
+      file: r.rss_file_mib,
+      mib_s: r.mib_s,
+    }));
+    if (pick.length) initScale(pick);
   }
 
-  hydrateHero();
-  renderPerfPanel();
-  renderChunkSeek();
-  renderFormatCategories();
-  renderFormats();
+  if (fRes.status === 'fulfilled' && Array.isArray(fRes.value)) {
+    renderFormatsWall(fRes.value);
+  }
 }
 
 boot();

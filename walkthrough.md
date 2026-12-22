@@ -1,41 +1,54 @@
 # zipR — Production Hardening & Benchmark Walkthrough
 
 Author: **ARYAN007H**
-Latest Verified `main`: `111bdaa` (GitHub Actions Run [`#50701470139`](https://github.com/ARYAN007H/zipR/actions/runs/50701470139))
+Verified `main` Benchmark Receipt: Run [`#50826532573`](https://github.com/ARYAN007H/zipR/actions/runs/50826532573) (`bd873c3`, `AMD EPYC 9V74`, 4 vCPU)
+Verified Low-RAM Cgroup Receipt: Run [`#50825744917`](https://github.com/ARYAN007H/zipR/actions/runs/50825744917) (`36296c5`, `MemoryMax=128M, MemorySwapMax=0`)
 
-## Summary of Engineering Waves (Waves 8–13)
+## Summary of Engineering Waves
 
-| PR | Commit | Scope |
-| --- | --- | --- |
-| PR #33 | `4d39a94` | Symlink-safe `fallback_dirs`, `BombGuard` parity, partial-file cleanup, TAR/ZIP/pack fixes |
-| PR #34 | `8f997dd` | Zero-disk verify foundations, low-RAM caps, CLI filters/`--password-stdin`/`--threads`, O(N) `ZipArchive` cache |
-| PR #35 | `42a70fb` | `CompoundTarContainer` & `--no-unwrap-tar` |
-| PR #39 | `0cef91a` | Container-specific fast zero-disk `verify_all`, single-pass pipelined `extract_compound_tar_streaming`, `--strip-components`, working `--level` across `zip`/`tar.zst`/`tar.gz`/`tar.xz`/`tar.bz2` |
-| PR #41 | `ef7109e` | NTFS real `record_size` + USA fixups + Win32/POSIX names; LZH/ARJ/Android Sparse fixes; full CFB/MSI DIFAT+FAT+mini-FAT & `MsiMiniChain`; reverse-depth `restore_dir_mtimes` + 7z `NtTime`/Unix mode; per-file CLI conflict prompt `[y/n/A/N/r/R]` |
-| PR #42 | `9fe0000` | Async off-thread GPUI desktop workbench (`extract`, `verify_all`, benchmark, preview with stale-selection guard, nested dive), `<parent>/<stem>` default extract dir, conflict toggle, `Cmd/Ctrl+F` search, `Cmd/Ctrl+K` command palette |
-| PR #43 | `111bdaa` | Real-tool end-to-end interop suite (`scripts/interop_test.sh`) verified in CI against `zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, and `rar` (RAR5) |
+| Wave / PR | Focus |
+| --- | --- |
+| Waves 8–13 (PRs #33–#43) | Symlink safety, `BombGuard`, zero-disk `verify_all`, `CompoundTarContainer`, CFB/MSI & NTFS hardening, reverse-depth `restore_dir_mtimes`, async GPUI workbench, real-tool `scripts/interop_test.sh` |
+| Waves 15–17 | Eliminated `ConflictPolicy::Skip` `statx` probes + Linux `fchmod`, parallel `.tar` extraction, 32 MiB shared-chunk cache, zero-copy `Store`, split `.001+` volumes, honest RAR4 `m1..m5` diagnostics, standalone `fuzz/` targets |
+| Wave 18 | Blocked recursive `42.zip` bombs (0 B written), `OpenedTarget { created_new }` cleanup even under `-y`, `--max-ratio 0` guidance, `ZRL4` raw LZ4 blocks in `.zipr` |
+| Wave 19 | Parallel 1 MiB independent-block Deflate writer for `.zip`, parallel multi-chunk `.zipr` extract with single-pass `file_blake3`, `MADV_DONTNEED`, 7-Zip-style CLI aliases (`x`/`a`/`l`/`t`/`p`/`b`/`f`) |
+| Wave 20 | `OutputCacheFlusher` (`sync_file_range` + `POSIX_FADV_DONTNEED`), `DropCacheBufWriter`, `AdvisingSliceReader`, cgroup v2 auto-tuning (`VmHWM 5.5–5.6 MiB` at `2.50 GiB` in `128M` cgroup) |
+| Wave 21 (`f0ff1b0`) & Overhaul (`#55`) | WinZip AES-256 (AE-2) & `.7z` encryption, streaming QCOW2/VDI/Dynamic VHD (`256 MiB` cap, `64 GiB` virtual ceiling), archive mutation (`delete`/`rename`/`update`), single-stream R/W (`10/32/17`), `-x`/`-v`/`@listfile`/`--stdout`/`zipr hash`, GPUI multi-select/cancel/zeroized password modal, 8 `cargo-fuzz` targets, zero warnings, `ZRL4` pre-alloc guard, `install.sh`, `run_suite.py`, `119` Rust + `5` site tests, redesigned GitHub Pages |
 
-## Benchmark Progression (`#50375641984` on EPYC 9V74 vs `#50701470139` on EPYC 9V45)
+## Verified Multi-Domain Benchmarks (`#50826532573` · `AMD EPYC 9V74`, 4 vCPU)
 
-*Note: CI runner CPU generation changed between runs (`EPYC 9V74` -> `EPYC 9V45`), so both raw zipR elapsed times and same-run baseline speedups are reported.*
+| Workload | Baseline | Baseline Time | zipR (`#50826532573`) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Solid Tail Seek (2,800 files) | `7-Zip 26.00` | `2.0404s` | **`0.0046s`** | **446.70×** |
+| 1.00 GiB `.zip` Extract | `7-Zip 26.00` | `3.931s` (`260.5 MiB/s`) | **`0.660s`** (**`1,552.5 MiB/s`**) | **5.96×** |
+| 1.00 GiB `.tar` Extract | `7-Zip 26.00` | `0.361s` (`2,836.6 MiB/s`) | **`0.162s`** (**`6,321.7 MiB/s`**) | **2.23×** |
+| Normal `.zip` Extract (400) | `7-Zip 26.00` | `0.323s` | **`0.063s`** | **5.15×** |
+| Normal `.zip` Pack (3,000) | `7-Zip 26.00` | `1.589s` | **`0.118s`** | **13.51×** |
+| Clean-Room RAR5 Extract (300) | `unrar 7.20` | `0.183s` | **`0.055s`** | **3.35×** |
+| `.tar.gz` Extract (1,500) | `GNU tar + gzip` | `0.316s` | **`0.102s`** | **3.10×** |
+| Nested `.zip` Unwrap (10,000) | `7-Zip 26.00` | `17.362s` | **`2.011s`** | **8.63×** |
+| O(1) Tail Preview | `7-Zip 26.00` | `0.059s` | **`0.004s`** | **15.85×** |
+| `.zipr` Dedup Pack (2,000) | `7-Zip 26.00` | `0.537s` | **`0.056s`** | **9.51×** |
+| `.zipr` Extract (2,000) | `7-Zip 26.00` | `0.219s` | **`0.141s`** | **1.55×** |
+| Mmap `.tar` Extract (3,000) | `7-Zip 26.00` | `0.280s` | **`0.061s`** | **4.58×** |
 
-| Workload | Old zipR (`#50375641984`) | New zipR (`#50701470139`) | Time / Throughput Change | Same-Run Baseline (`#50701470139`) | Speedup (`#50701470139`) |
-| --- | --- | --- | --- | --- | --- |
-| 1.00 GiB `.zip` Extract | `0.614s` (`1,668.1 MiB/s`) | **`0.397s`** (**`2,577.5 MiB/s`**) | **+54.5% MiB/s** (`-35.3%` time) | `2.962s` (`7-Zip 26.00`) | **7.46×** |
-| 1.00 GiB `.tar` Extract | `0.192s` (`5,320.3 MiB/s`) | **`0.131s`** (**`7,820.7 MiB/s`**) | **+47.0% MiB/s** (`-31.8%` time) | `0.270s` (`7-Zip 26.00`) | **2.06×** |
-| Solid Tail Seek (2,800 files) | `0.0042s` (`441.75×`) | **`0.0033s`** | `-21.4%` time | `1.5316s` (`7-Zip 26.00`) | **460.42×** |
-| Nested `.zip` Unwrap | `2.411s` (`6.53×`) | **`1.456s`** | **-39.6% time** | `13.047s` (`7-Zip 26.00`) | **8.96×** |
-| Normal `.zip` Pack (3,000) | `0.099s` (`14.65×`) | **`0.076s`** | **-23.2% time** | `1.047s` (`7-Zip 26.00`) | **13.71×** |
-| Normal `.zip` Extract (400) | `0.073s` (`8.35×`) | **`0.057s`** | **-21.9% time** | `0.248s` (`7-Zip 26.00`) | **4.32×** |
-| `.tar.gz` Extract (1,500) | `0.084s` (`3.15×`) | **`0.068s`** | **-19.0% time** | `0.236s` (`GNU tar + gzip`) | **3.46×** |
-| `.zipr` Extract (2,000) | `0.151s` (`1.36×`) | **`0.140s`** | `-7.3%` time | `0.183s` (`7-Zip 26.00`) | **1.30×** |
-| RAR5 Extract (300) | `0.048s` (`6.87×`) | **`0.048s`** | Unchanged | `0.285s` (`unrar 7.20`) | **5.99×** |
-| O(1) Tail Preview | `0.003s` (`15.35×`) | **`0.003s`** | Unchanged | `0.045s` (`7-Zip 26.00`) | **14.26×** |
-| Mmap `.tar` Extract (3,000) | `0.121s` (`2.17×`) | `0.127s` | `+5.0%` time (variance + mtime/fchmod) | `0.181s` (`7-Zip 26.00`) | **1.42×** |
-| `.zipr` Dedup Pack (2,000) | `0.069s` (`8.89×`) | `0.110s` | Regression (`+59.4%` time — v2 auth metadata / runner variance) | `0.399s` (`7-Zip 26.00`) | **3.63×** |
+Syscalls (`strace -f -c`): **`12,951` vs `45,293`** on 3,000 `.tar` files (**3.50× fewer**); **`2,350` vs `16,284`** on 400 `.zip` files (**6.93× fewer**). Edge cases: **9/9 passed**.
+
+## 2.50 GiB Low-RAM Cgroup Proof (`#50825744917` · `MemoryMax=128M, MemorySwapMax=0`)
+
+| Dataset | Format & Op | Mode | Time | Throughput | `RssAnon` | `VmHWM` |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| JSONL | `.zip` (l6, 4t) Extract | 128M Cgroup | `23.33s` | `109.7 MiB/s` | `0.8 MiB` | **`5.6 MiB`** |
+| JSONL | `.zipr` (Zstd l1, 4t) Extract | 128M Cgroup | `22.69s` | `112.8 MiB/s` | `0.8 MiB` | **`5.6 MiB`** |
+| Random | `.zipr` (Zstd l1, 4t) Extract | 128M Cgroup | `20.52s` | `124.8 MiB/s` | `0.8 MiB` | **`5.5 MiB`** |
+| Random | `.zip` (l6, 4t) Extract | 128M Cgroup | `23.31s` | `109.8 MiB/s` | `0.8 MiB` | **`5.6 MiB`** |
+
+*Full 10-run matrix (including unrestricted packs/extracts) is recorded in [`docs/data/benchmarks.json`](./docs/data/benchmarks.json).*
 
 ## Known Honest Scope Boundaries
 
 - **RAR4 compressed methods (`m1..m5`)**: Store (`m0`) is supported; compressed RAR3/4 methods return explicit unsupported errors rather than faking output.
-- **Identify-only formats**: 19 of the 59 recognized formats (including `WIM`, `CHM`, `NSIS`, `DMG`, `UDF`, `EXT`, `APFS`, `SquashFS`, `QCOW2`, etc.) are detected and classified without full extraction.
-- **`.zipr` vs `.7z` size**: On repetitive text corpora, `.7z` (solid LZMA2) packs smaller (`30.8 KiB`) than chunk-indexed `.zipr` (Zstd, `209.6 KiB`) — the trade-off that gives `.zipr` O(1) tail seek and parallel random access.
+- **VHD**: Both Fixed and Dynamic `conectix` VHD images are extractable (streaming, `256 MiB` in-memory cap, `64 GiB` virtual ceiling).
+- **Identify-only formats (17 / 59)**: `WIM`, `CHM`, `NSIS`, `XAR`, `DMG`, `UDF`, `EXT`, `HFS+`, `APFS`, `SquashFS`, `CramFS`, `VHDX`, `VMDK`, `UEFI`, `AVB`, `LVM`, and `LP` are detected and classified without extraction.
+- **`.zipr` vs `.7z` size**: On repetitive synthetic text corpora, solid `.7z` (LZMA2) packs smaller (`31.3 KiB`) than chunk-indexed `.zipr` (Zstd, `209.6 KiB`) — the trade-off enabling `.zipr`'s O(1) tail seek and parallel random access.
+- **Roofline model note**: Two rows (`normal_zip_extract`, `tar_1gib_extract`) carry `model_valid: false` in `per_format_bounds` because single-threaded Python 4 MiB sequential writes measured `4.25 GiB/s` while parallel Rust extraction exceeded that single-core estimate.
