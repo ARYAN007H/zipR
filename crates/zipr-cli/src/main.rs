@@ -657,8 +657,11 @@ fn main() -> Result<()> {
                     .iter()
                     .map(|p| zipr_core::normalize_vfs_path(p))
                     .collect();
-                let mut out_lock = std::io::stdout().lock();
+                let mut out_lock =
+                    std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock());
                 let mut matched_any = false;
+                let mut total_written = 0u64;
+                let mut total_files = 0u64;
                 for e in container.entries() {
                     if e.is_dir {
                         continue;
@@ -677,9 +680,31 @@ fn main() -> Result<()> {
                         continue;
                     }
                     matched_any = true;
-                    let data =
-                        container.read_entry_bytes(e.id, opts.password.as_deref(), None)?;
-                    out_lock.write_all(&data)?;
+                    total_files = total_files.saturating_add(1);
+                    if let Some(max_f) = opts.bomb_limits.max_total_files
+                        && total_files > max_f
+                    {
+                        anyhow::bail!(
+                            "extraction bomb limit exceeded: file count {total_files} > max {max_f}"
+                        );
+                    }
+                    let mut entry_limits = opts.bomb_limits;
+                    if let Some(max_b) = opts.bomb_limits.max_total_bytes {
+                        let rem = max_b.checked_sub(total_written).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "extraction bomb limit exceeded: total bytes {total_written} > max {max_b}"
+                            )
+                        })?;
+                        entry_limits.max_total_bytes = Some(rem);
+                    }
+                    let written = container.write_entry_to(
+                        e.id,
+                        opts.password.as_deref(),
+                        &entry_limits,
+                        None,
+                        &mut out_lock,
+                    )?;
+                    total_written = total_written.saturating_add(written);
                 }
                 out_lock.flush()?;
                 if !matched_any {
@@ -946,9 +971,16 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false)))?;
             if stdout {
                 use std::io::Write;
-                let data = container.read_entry_bytes(found.id, password.as_deref(), None)?;
-                let mut out_lock = std::io::stdout().lock();
-                out_lock.write_all(&data)?;
+                let limits = zipr_core::BombLimits::default();
+                let mut out_lock =
+                    std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock());
+                container.write_entry_to(
+                    found.id,
+                    password.as_deref(),
+                    &limits,
+                    None,
+                    &mut out_lock,
+                )?;
                 out_lock.flush()?;
                 return Ok(());
             }

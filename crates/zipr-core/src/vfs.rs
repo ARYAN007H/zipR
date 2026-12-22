@@ -488,6 +488,45 @@ pub trait ArchiveContainer: Send + Sync {
         Ok(Arc::new(self.read_entry_bytes(entry_id, password, None)?))
     }
 
+    /// Streams a single entry's decoded bytes directly into `out` while enforcing `limits`
+    /// (`BombGuard`) and `cancel_flag`, returning total bytes written.
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn io::Write,
+    ) -> Result<u64> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ZiprError::Cancelled);
+        }
+        let entry = self
+            .entries()
+            .iter()
+            .find(|e| e.id == entry_id)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if entry.is_dir {
+            return Ok(0);
+        }
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let cap = limits
+            .max_total_bytes
+            .map(|m| usize::try_from(m.saturating_add(1)).unwrap_or(usize::MAX));
+        let data = self.read_entry_bytes(entry_id, password, cap)?;
+        let len = data.len() as u64;
+        guard.record_bytes(len)?;
+        guard.check_ratio(&entry.path, len, entry.packed_size)?;
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ZiprError::Cancelled);
+        }
+        if !data.is_empty() {
+            out.write_all(&data)?;
+        }
+        Ok(len)
+    }
+
     /// Optional zero-copy borrow of an unencrypted Store entry payload backed by mmap/memory.
     fn try_borrow_store_slice(&self, _entry_id: u64) -> Option<&[u8]> {
         None
@@ -1130,6 +1169,19 @@ fn fadvise_dontneed_range(fd: libc::c_int, offset: u64, len: u64) {
             libc::POSIX_FADV_DONTNEED,
         );
     }
+}
+
+/// Releases clean page-cache pages for `[offset, offset + len)` on a file descriptor
+/// (Linux `POSIX_FADV_DONTNEED`, no-op on other platforms).
+#[inline]
+pub fn advise_file_dontneed(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        fadvise_dontneed_range(file.as_raw_fd(), offset, len);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
 }
 
 /// Pipelined Linux dirty-output page-cache flusher.

@@ -28,7 +28,7 @@ use zipr_core::{
     verify_existing_dir_not_symlink,
 };
 use zipr_format::{ZiprContainer, ZiprPackOptions, ZiprPackStats};
-use zipr_rar::open_rar_with_password;
+use zipr_rar::{open_rar_path, open_rar_with_password};
 
 pub use detect::{detect_format, is_extractable_nested_archive};
 pub use mutate::{
@@ -47,6 +47,13 @@ impl ZiprRegistry {
                 || detect_format(source.as_bytes(), Some(source.name()))? == FormatId::Split)
         {
             return Ok(Arc::new(core_archives::SplitVolumeContainer::open_path(path)?));
+        }
+        if matches!(
+            detect_format(source.as_bytes(), Some(source.name()))?,
+            FormatId::Rar5
+        ) && zipr_rar::parse_rar_part_path(path).is_some_and(|(_, _, n, _)| n == 1)
+        {
+            return Ok(Arc::from(open_rar_path(path, password)?));
         }
         self.open_source(source, password)
     }

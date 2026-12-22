@@ -7,7 +7,7 @@ pub use error::{Result, ZiprError};
 pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId, FormatSupport};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
-    AdvisingSliceReader, ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy, DropCacheBufWriter, OutputCacheFlusher, is_tight_memory_budget, should_drop_source_cache,
+    AdvisingSliceReader, ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy, DropCacheBufWriter, OutputCacheFlusher, advise_file_dontneed, is_tight_memory_budget, should_drop_source_cache,
     ExtractOptions, ExtractSummary, ProgressUpdate, SolidBlockCache, VfsEntry, VfsMountStack,
     has_duplicate_target_paths, has_unsafe_path_chars, human_size, is_clean_rel_vfs,
     is_windows_reserved_segment, normalize_vfs_path, open_or_replace_safe_file,

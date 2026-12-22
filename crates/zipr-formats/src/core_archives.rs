@@ -16,7 +16,7 @@ use zipr_codecs::{
     decompress_raw_deflate_into,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ExtractOptions,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, ExtractOptions,
     ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
     has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
     open_target_for_policy_checked, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
@@ -531,6 +531,186 @@ impl ArchiveContainer for ZipContainer {
             })?
         };
         Ok(read_to_end_capped(&mut file, max_bytes)?)
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let meta = self
+            .metas
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let bytes = self.source.as_bytes();
+        let packed_size = meta.compressed_size as u64;
+        let expected_crc = entry.crc32;
+
+        if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
+            let data_start = meta.data_start(bytes)?;
+            let end = data_start
+                .checked_add(meta.compressed_size)
+                .ok_or_else(|| ZiprError::CorruptHeader("ZIP entry offset overflow".into()))?;
+            if end > bytes.len() {
+                return Err(ZiprError::CorruptHeader(
+                    "ZIP entry compressed slice out of bounds".into(),
+                ));
+            }
+            let raw = &bytes[data_start..end];
+            let (written, actual_crc) = match meta.method {
+                FastZipMethod::Store => {
+                    if raw.len() != meta.uncompressed_size {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "ZIP size mismatch for '{}': expected {}, got {}",
+                            entry.path,
+                            meta.uncompressed_size,
+                            raw.len()
+                        )));
+                    }
+                    let mut total = 0u64;
+                    let mut hasher = expected_crc.map(|_| crc32fast::Hasher::new());
+                    let chunk_size = 256 * 1024usize;
+                    let drop_cache = should_drop_source_cache(self.source.len(), raw.len());
+                    for (chunk_idx, chunk) in raw.chunks(chunk_size).enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(ZiprError::Cancelled);
+                        }
+                        let next_total = total.saturating_add(chunk.len() as u64);
+                        guard.record_bytes(chunk.len() as u64)?;
+                        guard.check_ratio(&entry.path, next_total, packed_size)?;
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(chunk);
+                        }
+                        out.write_all(chunk)?;
+                        total = next_total;
+                        if drop_cache && (chunk_idx + 1).is_multiple_of(16) {
+                            let off = data_start + (chunk_idx + 1).saturating_sub(16) * chunk_size;
+                            self.source.advise_dontneed(off, 16 * chunk_size);
+                        }
+                    }
+                    if drop_cache {
+                        self.source.advise_dontneed(data_start, raw.len());
+                    }
+                    (total, hasher.map(|h| h.finalize()))
+                }
+                FastZipMethod::Deflate => {
+                    let reader = flate2::read::DeflateDecoder::new(AdvisingSliceReader::new(
+                        &self.source,
+                        data_start,
+                        raw,
+                    ));
+                    stream_copy_guarded(
+                        reader,
+                        out,
+                        &entry.path,
+                        packed_size,
+                        Some(meta.uncompressed_size as u64),
+                        expected_crc.is_some(),
+                        cancel,
+                        &guard,
+                    )?
+                }
+                FastZipMethod::Zstd => {
+                    let reader = zstd::stream::read::Decoder::new(AdvisingSliceReader::new(
+                        &self.source,
+                        data_start,
+                        raw,
+                    ))
+                    .map_err(|e| ZiprError::Codec {
+                        codec: "Zstd".into(),
+                        message: e.to_string(),
+                    })?;
+                    stream_copy_guarded(
+                        reader,
+                        out,
+                        &entry.path,
+                        packed_size,
+                        Some(meta.uncompressed_size as u64),
+                        expected_crc.is_some(),
+                        cancel,
+                        &guard,
+                    )?
+                }
+                FastZipMethod::Bzip2 => {
+                    let reader = bzip2::read::BzDecoder::new(AdvisingSliceReader::new(
+                        &self.source,
+                        data_start,
+                        raw,
+                    ));
+                    stream_copy_guarded(
+                        reader,
+                        out,
+                        &entry.path,
+                        packed_size,
+                        Some(meta.uncompressed_size as u64),
+                        expected_crc.is_some(),
+                        cancel,
+                        &guard,
+                    )?
+                }
+                FastZipMethod::Fallback => unreachable!(),
+            };
+            if let (Some(exp), Some(act)) = (expected_crc, actual_crc)
+                && act != exp
+            {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry.path.clone(),
+                    expected: format!("{exp:08x}"),
+                    actual: format!("{act:08x}"),
+                });
+            }
+            return Ok(written);
+        }
+
+        // Encrypted or fallback path via `zip` crate (streaming).
+        let mut archive = ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| ZiprError::CorruptHeader(format!("ZIP open error: {e}")))?;
+        let file = if meta.encrypted {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            archive
+                .by_index_decrypt(idx, pw.as_bytes())
+                .map_err(|_| ZiprError::InvalidPassword)?
+        } else {
+            archive.by_index(idx).map_err(|e| ZiprError::Codec {
+                codec: "ZIP".into(),
+                message: e.to_string(),
+            })?
+        };
+        let (written, actual_crc) = stream_copy_guarded(
+            file,
+            out,
+            &entry.path,
+            packed_size,
+            Some(meta.uncompressed_size as u64),
+            expected_crc.is_some(),
+            cancel,
+            &guard,
+        )?;
+        if let (Some(exp), Some(act)) = (expected_crc, actual_crc)
+            && act != exp
+        {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: entry.path.clone(),
+                expected: format!("{exp:08x}"),
+                actual: format!("{act:08x}"),
+            });
+        }
+        Ok(written)
     }
 
     /// Zero-allocation thread-local parallel ZIP extraction:
@@ -1488,6 +1668,143 @@ impl ArchiveContainer for SevenZContainer {
         out.ok_or_else(|| ZiprError::EntryNotFound(target_name.clone()))
     }
 
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if entry.is_dir {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let target_name = &self.entry_names[idx];
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let packed_size = self.source.len() as u64;
+        let bytes = self.source.as_bytes();
+        let pw = password
+            .map(SevenZPassword::from)
+            .unwrap_or_else(SevenZPassword::empty);
+
+        if let Some(block_idx) = self.entry_block_index[idx] {
+            let mut cursor = Cursor::new(bytes);
+            let dec = BlockDecoder::new(1, block_idx, &self.archive, &pw, &mut cursor);
+            let mut written_opt: Option<u64> = None;
+            let mut inner_err: Option<ZiprError> = None;
+            let res = dec.for_each_entries(&mut |ae, reader| {
+                if ae.is_directory {
+                    return Ok(true);
+                }
+                if ae.name == *target_name {
+                    match stream_copy_guarded(
+                        reader,
+                        &mut *out,
+                        &entry.path,
+                        packed_size,
+                        Some(entry.size),
+                        entry.crc32.is_some(),
+                        cancel,
+                        &guard,
+                    ) {
+                        Ok((w, actual_crc)) => {
+                            if let (Some(exp), Some(act)) = (entry.crc32, actual_crc)
+                                && act != exp
+                            {
+                                inner_err = Some(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: format!("{exp:08x}"),
+                                    actual: format!("{act:08x}"),
+                                });
+                                return Ok(false);
+                            }
+                            written_opt = Some(w);
+                        }
+                        Err(e) => {
+                            inner_err = Some(e);
+                        }
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            });
+            if let Some(err) = inner_err {
+                return Err(err);
+            }
+            if let Err(e) = res {
+                return Err(ZiprError::Codec {
+                    codec: "7z".into(),
+                    message: e.to_string(),
+                });
+            }
+            if let Some(w) = written_opt {
+                return Ok(w);
+            }
+        }
+
+        let mut written_opt: Option<u64> = None;
+        let mut inner_err: Option<ZiprError> = None;
+        let res = sevenz_rust2::decompress_with_extract_fn_and_password(
+            Cursor::new(bytes),
+            ".",
+            pw,
+            |e, reader, _| {
+                if e.name == *target_name {
+                    match stream_copy_guarded(
+                        reader,
+                        &mut *out,
+                        &entry.path,
+                        packed_size,
+                        Some(entry.size),
+                        entry.crc32.is_some(),
+                        cancel,
+                        &guard,
+                    ) {
+                        Ok((w, actual_crc)) => {
+                            if let (Some(exp), Some(act)) = (entry.crc32, actual_crc)
+                                && act != exp
+                            {
+                                inner_err = Some(ZiprError::ChecksumMismatch {
+                                    entry: entry.path.clone(),
+                                    expected: format!("{exp:08x}"),
+                                    actual: format!("{act:08x}"),
+                                });
+                                return Ok(false);
+                            }
+                            written_opt = Some(w);
+                        }
+                        Err(err) => {
+                            inner_err = Some(err);
+                        }
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        );
+        if let Some(err) = inner_err {
+            return Err(err);
+        }
+        if let Err(e) = res {
+            return Err(ZiprError::Codec {
+                codec: "7z".into(),
+                message: e.to_string(),
+            });
+        }
+        written_opt.ok_or_else(|| ZiprError::EntryNotFound(target_name.clone()))
+    }
+
     /// Single-pass solid-block extraction: decodes each `.7z` solid block ONCE across Rayon
     /// cores and streams entries directly to disk instead of re-decoding per file.
     fn extract_to(
@@ -2094,6 +2411,65 @@ impl ArchiveContainer for TarContainer {
         Ok(bytes[span.offset..span.offset + take].to_vec())
     }
 
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let span = self
+            .spans
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir || span.is_special {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let bytes = self.source.as_bytes();
+        let end = span
+            .offset
+            .checked_add(span.size)
+            .ok_or_else(|| ZiprError::CorruptHeader("TAR span offset overflow".into()))?;
+        if end > bytes.len() {
+            return Err(ZiprError::CorruptHeader(format!(
+                "TAR entry '{}' truncated: expected {} bytes, archive ended early",
+                entry.path, span.size
+            )));
+        }
+        let slice = &bytes[span.offset..end];
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let chunk_size = 256 * 1024usize;
+        let drop_cache = should_drop_source_cache(self.source.len(), slice.len());
+        let mut total = 0u64;
+        for (chunk_idx, chunk) in slice.chunks(chunk_size).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let next_total = total.saturating_add(chunk.len() as u64);
+            guard.record_bytes(chunk.len() as u64)?;
+            guard.check_ratio(&entry.path, next_total, entry.packed_size)?;
+            out.write_all(chunk)?;
+            total = next_total;
+            if drop_cache && (chunk_idx + 1).is_multiple_of(16) {
+                let off = span.offset + (chunk_idx + 1).saturating_sub(16) * chunk_size;
+                self.source.advise_dontneed(off, 16 * chunk_size);
+            }
+        }
+        if drop_cache {
+            self.source.advise_dontneed(span.offset, slice.len());
+        }
+        Ok(total)
+    }
+
     /// Adaptive zero-copy TAR extraction: keeps sequential archive order for many small files
     /// (zero VFS inode lock contention), while using Rayon + kernel-to-kernel `copy_file_range`
     /// across cores on Linux for large multi-megabyte shards (avoiding mmap page faults and
@@ -2665,6 +3041,59 @@ impl ArchiveContainer for SingleStreamContainer {
         self.decode_all()
     }
 
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        if entry_id != 0 {
+            return Err(ZiprError::EntryNotFound(entry_id.to_string()));
+        }
+        let entry = &self.entries[0];
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let packed_size = self.source.len() as u64;
+        match self.format {
+            FormatId::CompressZ | FormatId::Base64 => {
+                let decoded = self.decode_all()?;
+                let mut total = 0u64;
+                for chunk in decoded.chunks(256 * 1024) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    let next_total = total.saturating_add(chunk.len() as u64);
+                    guard.record_bytes(chunk.len() as u64)?;
+                    guard.check_ratio(&entry.path, next_total, packed_size)?;
+                    out.write_all(chunk)?;
+                    total = next_total;
+                }
+                Ok(total)
+            }
+            format => {
+                let reader = open_stream_reader(format, self.source.as_bytes())?;
+                let (written, _) = stream_copy_guarded(
+                    reader,
+                    out,
+                    &entry.path,
+                    packed_size,
+                    None,
+                    false,
+                    cancel,
+                    &guard,
+                )?;
+                Ok(written)
+            }
+        }
+    }
+
     fn extract_to(
         &self,
         options: &ExtractOptions,
@@ -3084,6 +3513,60 @@ impl ArchiveContainer for CompoundTarContainer {
         Err(ZiprError::EntryNotFound(entry_id.to_string()))
     }
 
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let target_idx = entry_id as usize;
+        let meta = self
+            .entries
+            .get(target_idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if meta.is_dir
+            || meta.is_symlink
+            || self.is_special.get(target_idx).copied().unwrap_or(false)
+        {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let packed_size = self.source.len() as u64;
+        let reader = open_stream_reader(self.format, self.source.as_bytes())?;
+        let mut tar = TarArchive::new(reader);
+        let iter = tar
+            .entries()
+            .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
+        for (i, item) in iter.enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let entry = item.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
+            if i == target_idx {
+                let (written, _) = stream_copy_guarded(
+                    entry,
+                    out,
+                    &meta.path,
+                    packed_size,
+                    Some(meta.size),
+                    false,
+                    cancel,
+                    &guard,
+                )?;
+                return Ok(written);
+            }
+        }
+        Err(ZiprError::EntryNotFound(entry_id.to_string()))
+    }
+
     fn extract_to(
         &self,
         options: &ExtractOptions,
@@ -3394,4 +3877,113 @@ pub fn extract_compound_tar_streaming(
         skipped,
         elapsed_ms: start.elapsed().as_millis() as u64,
     }))
+}
+
+#[cfg(test)]
+mod streaming_write_tests {
+    use super::*;
+    use zipr_core::BombLimits;
+
+    #[test]
+    fn write_entry_to_streams_accurately_and_blocks_bombs() {
+        let payload = vec![b'Z'; 400_000]; // highly compressible ~400 KiB
+
+        // 1. Deflate ZIP
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("bomb.txt", opts).unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip = ZipContainer::open(ArchiveSource::from_bytes("t.zip", zip_buf.into_inner()))
+            .unwrap();
+        let mut out = Vec::new();
+        let n = zip
+            .write_entry_to(0, None, &BombLimits::default(), None, &mut out)
+            .unwrap();
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(out, payload);
+
+        // Enforce byte limit before emitting unbounded bytes
+        let mut limited_out = Vec::new();
+        let byte_cap = BombLimits {
+            max_total_bytes: Some(100_000),
+            ..Default::default()
+        };
+        let err = zip
+            .write_entry_to(0, None, &byte_cap, None, &mut limited_out)
+            .unwrap_err();
+        assert!(err.to_string().contains("bomb limit"), "{err}");
+        assert!(limited_out.len() <= 100_000);
+
+        // Enforce ratio limit before emitting unbounded bytes
+        let mut ratio_out = Vec::new();
+        let ratio_cap = BombLimits {
+            max_compression_ratio: Some(2.0),
+            ratio_check_min_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let err = zip
+            .write_entry_to(0, None, &ratio_cap, None, &mut ratio_out)
+            .unwrap_err();
+        assert!(err.to_string().contains("bomb"), "{err}");
+        assert!(ratio_out.len() < payload.len());
+
+        // 2. TAR
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, "raw.bin", &payload[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let tarc = TarContainer::open(ArchiveSource::from_bytes("t.tar", tar_buf.clone())).unwrap();
+        let mut tar_out = Vec::new();
+        assert_eq!(
+            tarc.write_entry_to(0, None, &BombLimits::default(), None, &mut tar_out)
+                .unwrap(),
+            payload.len() as u64
+        );
+        assert_eq!(tar_out, payload);
+
+        // 3. Single-stream GZIP + Compound TAR.GZ
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_enc.write_all(&tar_buf).unwrap();
+        let tgz_bytes = gz_enc.finish().unwrap();
+
+        let single = SingleStreamContainer::open(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("t.tar.gz", tgz_bytes.clone()),
+        )
+        .unwrap();
+        let mut single_out = Vec::new();
+        assert_eq!(
+            single
+                .write_entry_to(0, None, &BombLimits::default(), None, &mut single_out)
+                .unwrap(),
+            tar_buf.len() as u64
+        );
+        assert_eq!(single_out, tar_buf);
+
+        let compound = CompoundTarContainer::try_open(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("t.tar.gz", tgz_bytes),
+        )
+        .unwrap()
+        .unwrap();
+        let mut comp_out = Vec::new();
+        assert_eq!(
+            compound
+                .write_entry_to(0, None, &BombLimits::default(), None, &mut comp_out)
+                .unwrap(),
+            payload.len() as u64
+        );
+        assert_eq!(comp_out, payload);
+    }
 }

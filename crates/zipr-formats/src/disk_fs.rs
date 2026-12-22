@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, CodecId, DropCacheBufWriter, ExtractOptions,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter, ExtractOptions,
     ExtractSummary, FormatId, FormatSupport, ProgressUpdate, Result, VfsEntry, ZiprError,
     open_target_for_policy_checked, prepare_extract_targets, set_file_mtime_safe,
     set_file_permissions_safe,
@@ -55,7 +55,7 @@ fn validate_virtual_disk_size(codec: &str, virtual_size: u64) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_write_slice<W: Write>(
+fn stream_write_slice<W: Write + ?Sized>(
     writer: &mut W,
     data: &[u8],
     entry_name: &str,
@@ -78,7 +78,7 @@ fn stream_write_slice<W: Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_write_zeros<W: Write>(
+fn stream_write_zeros<W: Write + ?Sized>(
     writer: &mut W,
     mut remaining: u64,
     zero_buf: &[u8],
@@ -104,7 +104,7 @@ fn stream_write_zeros<W: Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_write_fill<W: Write>(
+fn stream_write_fill<W: Write + ?Sized>(
     writer: &mut W,
     pattern: [u8; 4],
     mut remaining: u64,
@@ -410,6 +410,193 @@ impl ArchiveContainer for DiskImageContainer {
             out.truncate(limit);
         }
         Ok(out)
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let span = self
+            .spans
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let bomb_guard = BombGuard::new(*limits);
+        bomb_guard.record_file()?;
+        let bytes = self.source.as_bytes();
+        let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES];
+        let mut fill_scratch = vec![0u8; STREAM_SCRATCH_BYTES];
+        let mut entry_written = 0u64;
+
+        match span {
+            DiskSpan::Raw { offset, len } => {
+                if *offset > bytes.len() {
+                    return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
+                }
+                let end = offset.saturating_add(*len).min(bytes.len());
+                stream_write_slice(
+                    out,
+                    &bytes[*offset..end],
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::Extents(runs) => {
+                for &(off, len) in runs {
+                    if off < bytes.len() {
+                        let end = off.saturating_add(len).min(bytes.len());
+                        stream_write_slice(
+                            out,
+                            &bytes[off..end],
+                            &entry.path,
+                            entry.packed_size,
+                            &mut entry_written,
+                            &bomb_guard,
+                            cancel,
+                        )?;
+                    }
+                }
+            }
+            DiskSpan::Synthetic(v) => {
+                stream_write_slice(
+                    out,
+                    v,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::AndroidSparse { runs, total_bytes } => {
+                stream_android_sparse(
+                    bytes,
+                    runs,
+                    *total_bytes,
+                    out,
+                    &zero_buf,
+                    &mut fill_scratch,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::DynamicVhd {
+                table_offset,
+                max_entries,
+                block_size,
+                bitmap_size,
+                virtual_size,
+            } => {
+                stream_dynamic_vhd(
+                    bytes,
+                    *table_offset,
+                    *max_entries,
+                    *block_size,
+                    *bitmap_size,
+                    *virtual_size,
+                    out,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::Qcow2 {
+                cluster_bits,
+                cluster_size,
+                l1_offset,
+                l1_size,
+                compression_type,
+                virtual_size,
+            } => {
+                stream_qcow2(
+                    bytes,
+                    *cluster_bits,
+                    *cluster_size,
+                    *l1_offset,
+                    *l1_size,
+                    *compression_type,
+                    *virtual_size,
+                    out,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::Vdi {
+                image_type,
+                offset_blocks,
+                offset_data,
+                block_size,
+                blocks_in_hdd,
+                virtual_size,
+            } => {
+                stream_vdi(
+                    bytes,
+                    *image_type,
+                    *offset_blocks,
+                    *offset_data,
+                    *block_size,
+                    *blocks_in_hdd,
+                    *virtual_size,
+                    out,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+            DiskSpan::Vhdx {
+                bat_offset,
+                bat_len,
+                block_size,
+                logical_sector_size,
+                virtual_size,
+            } => {
+                stream_vhdx(
+                    bytes,
+                    *bat_offset,
+                    *bat_len,
+                    *block_size,
+                    *logical_sector_size,
+                    *virtual_size,
+                    out,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
+        }
+        Ok(entry_written)
     }
 
     fn extract_to(
@@ -1364,7 +1551,7 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_android_sparse<W: Write>(
+fn stream_android_sparse<W: Write + ?Sized>(
     bytes: &[u8],
     runs: &[SparseRun],
     total_bytes: u64,
@@ -1454,7 +1641,7 @@ fn stream_android_sparse<W: Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_dynamic_vhd<W: Write>(
+fn stream_dynamic_vhd<W: Write + ?Sized>(
     bytes: &[u8],
     table_offset: usize,
     max_entries: usize,
@@ -1836,7 +2023,7 @@ fn parse_qcow2(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_qcow2<W: Write>(
+fn stream_qcow2<W: Write + ?Sized>(
     bytes: &[u8],
     cluster_bits: u32,
     cluster_size: usize,
@@ -2208,7 +2395,7 @@ fn parse_vdi(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_vdi<W: Write>(
+fn stream_vdi<W: Write + ?Sized>(
     bytes: &[u8],
     image_type: u32,
     offset_blocks: usize,
@@ -2619,7 +2806,7 @@ fn parse_vhdx(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_vhdx<W: Write>(
+fn stream_vhdx<W: Write + ?Sized>(
     bytes: &[u8],
     bat_offset: usize,
     bat_len: usize,

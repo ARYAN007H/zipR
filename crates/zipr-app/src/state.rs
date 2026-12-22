@@ -10,6 +10,9 @@ use zipr_core::{
 };
 use zipr_formats::ZiprRegistry;
 
+/// Maximum nested archive size allowed for in-memory GUI dive inspection (128 MiB).
+pub const MAX_NESTED_ARCHIVE_DIVE_BYTES: u64 = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
     Name,
@@ -143,13 +146,24 @@ impl WorkbenchModel {
             self.select_first_visible();
             return Ok(());
         }
+        if entry.size > MAX_NESTED_ARCHIVE_DIVE_BYTES {
+            let msg = format!(
+                "Nested archive '{}' ({}) exceeds {} MiB in-memory dive limit; extract it to disk to open",
+                entry.name,
+                zipr_core::human_size(entry.size),
+                MAX_NESTED_ARCHIVE_DIVE_BYTES / (1024 * 1024)
+            );
+            self.status_banner = msg.clone();
+            return Err(zipr_core::ZiprError::CorruptHeader(msg));
+        }
         let Some(stack) = &self.mount_stack else {
             return Ok(());
         };
-        let bytes =
-            stack
-                .current()
-                .read_entry_bytes(entry.id, self.password.as_deref(), None)?;
+        let bytes = stack.current().read_entry_bytes(
+            entry.id,
+            self.password.as_deref(),
+            Some(MAX_NESTED_ARCHIVE_DIVE_BYTES as usize),
+        )?;
         let child = self.registry.open_source(
             ArchiveSource::from_bytes(entry.name.clone(), bytes),
             self.password.as_deref(),
@@ -549,5 +563,15 @@ mod tests {
         assert!(model.password_draft.is_empty());
         model.clear_password();
         assert!(model.password.is_none());
+    }
+
+    #[test]
+    fn nested_archive_dive_rejects_entries_above_128_mib_cap() {
+        let mut model = WorkbenchModel::new();
+        let mut huge = VfsEntry::from_raw_path(0, "huge.zip", false);
+        huge.size = MAX_NESTED_ARCHIVE_DIVE_BYTES + 1;
+        let err = model.dive_into_entry(&huge).unwrap_err();
+        assert!(err.to_string().contains("128 MiB"), "unexpected error: {err}");
+        assert!(model.status_banner.contains("128 MiB"));
     }
 }

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -18,9 +18,11 @@ use zipr_codecs::{
     encrypt_xchacha20_aad, fill_csprng,
 };
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, CodecId, ExtractOptions,
-    ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    OutputCacheFlusher, has_duplicate_target_paths, open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
+    ExtractOptions, ExtractSummary, FormatId, OutputCacheFlusher, ProgressUpdate, Result, VfsEntry,
+    ZiprError, advise_file_dontneed, has_duplicate_target_paths, is_tight_memory_budget,
+    open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets,
+    restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -717,7 +719,7 @@ struct PendingChunk {
 
 #[allow(clippy::too_many_arguments)]
 fn flush_chunk_batch(
-    writer: &mut BufWriter<fs::File>,
+    writer: &mut DropCacheBufWriter,
     pos: &mut u64,
     batch_bytes: &[u8],
     pending: &mut Vec<PendingChunk>,
@@ -838,7 +840,12 @@ pub fn write_zipr_archive_streaming(
     sources: &[ZiprPackSource],
     opts: &ZiprPackOptions,
 ) -> Result<ZiprPackStats> {
-    const BATCH_TARGET_BYTES: usize = 32 * 1024 * 1024;
+    let tight_mem = is_tight_memory_budget();
+    let batch_target_bytes: usize = if tight_mem {
+        4 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
     let chunk_size = opts.chunk_size.max(4096);
     let crypto = ZiprV2Crypto::plan(opts)?;
     let digest = match crypto.as_ref() {
@@ -848,7 +855,10 @@ pub fn write_zipr_archive_streaming(
 
     let file = open_or_replace_safe_file(dest)?
         .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
-    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut writer = DropCacheBufWriter::new(BufWriter::with_capacity(
+        if tight_mem { 256 * 1024 } else { 1024 * 1024 },
+        file,
+    ));
 
     let header = build_zipr_header(crypto.as_ref(), opts);
     writer.write_all(&header)?;
@@ -857,7 +867,7 @@ pub fn write_zipr_archive_streaming(
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_descs: Vec<ZiprChunkDesc> = Vec::new();
     let mut entries: Vec<ZiprEntryMeta> = Vec::with_capacity(sources.len());
-    let mut batch_bytes: Vec<u8> = vec![0u8; BATCH_TARGET_BYTES + chunk_size];
+    let mut batch_bytes: Vec<u8> = vec![0u8; batch_target_bytes + chunk_size];
     let mut batch_filled: usize = 0;
     let mut pending: Vec<PendingChunk> = Vec::new();
 
@@ -876,7 +886,7 @@ pub fn write_zipr_archive_streaming(
 
     #[allow(clippy::too_many_arguments)]
     fn flush_small_file_batch(
-        writer: &mut BufWriter<fs::File>,
+        writer: &mut DropCacheBufWriter,
         pos: &mut u64,
         small_batch: &mut Vec<SmallPackItem>,
         sources: &[ZiprPackSource],
@@ -1117,7 +1127,7 @@ pub fn write_zipr_archive_streaming(
                 file_len,
             });
             small_batch_bytes = small_batch_bytes.saturating_add(file_len);
-            if small_batch_bytes >= BATCH_TARGET_BYTES {
+            if small_batch_bytes >= batch_target_bytes {
                 let (r, c) = flush_small_file_batch(
                     &mut writer,
                     &mut pos,
@@ -1161,6 +1171,12 @@ pub fn write_zipr_archive_streaming(
         let mut input = fs::File::open(&src.source_path)?;
         let mut file_hasher = digest.hasher();
         let mut size: u64 = 0;
+        let mut advised_up_to: u64 = 0;
+        let advise_window: u64 = if tight_mem {
+            4 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         loop {
             let to_read = hinted_len
                 .map(|l| l.saturating_sub(size).min(chunk_size as u64) as usize)
@@ -1186,13 +1202,17 @@ pub fn write_zipr_archive_streaming(
             file_hasher.update(&batch_bytes[start..start + got]);
             size += got as u64;
             raw_bytes += got as u64;
+            if size.saturating_sub(advised_up_to) >= advise_window {
+                advise_file_dontneed(&input, advised_up_to, size - advised_up_to);
+                advised_up_to = size;
+            }
             pending.push(PendingChunk {
                 start,
                 len: got,
                 entry_idx,
             });
             total_chunks += 1;
-            if batch_filled >= BATCH_TARGET_BYTES {
+            if batch_filled >= batch_target_bytes {
                 flush_chunk_batch(
                     &mut writer,
                     &mut pos,
@@ -1207,6 +1227,9 @@ pub fn write_zipr_archive_streaming(
                 )?;
                 batch_filled = 0;
             }
+        }
+        if size > advised_up_to && size >= advise_window {
+            advise_file_dontneed(&input, advised_up_to, size - advised_up_to);
         }
         entries[entry_idx].size = size;
         entries[entry_idx].file_blake3 = file_hasher.finalize().into();
@@ -1273,7 +1296,7 @@ pub fn write_zipr_archive_streaming(
     footer[32..64].copy_from_slice(&dir_blake3);
     writer.write_all(&footer)?;
     pos += FOOTER_SIZE as u64;
-    writer.flush()?;
+    let _ = writer.finish()?;
 
     Ok(ZiprPackStats {
         files: file_count,
@@ -1747,6 +1770,101 @@ impl ArchiveContainer for ZiprContainer {
             out.extend_from_slice(&chunk[..take]);
         }
         Ok(out)
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let meta = self
+            .dir
+            .entries
+            .get(entry_id as usize)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if meta.is_dir {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let needs_key = meta.chunk_indices.iter().any(|&idx| {
+            self.dir
+                .chunks
+                .get(idx as usize)
+                .is_some_and(|c| c.encrypted)
+        });
+        let v1_key = if needs_key && self.v2_subkeys.is_none() {
+            let k = self.resolve_v1_key(password)?;
+            if k.is_none() {
+                return Err(ZiprError::PasswordRequired);
+            }
+            k
+        } else {
+            None
+        };
+
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let packed_size = self
+            .entries
+            .get(entry_id as usize)
+            .map(|e| e.packed_size)
+            .unwrap_or(0);
+        let large_archive = should_drop_source_cache(self.source.len(), meta.size as usize);
+        let mut zstd_dec = ZstdBulkDecompressor::new();
+        let mut scratch = Vec::new();
+        let mut file_hasher = self.file_hasher();
+        let mut written = 0u64;
+
+        for &cidx in &meta.chunk_indices {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            if written >= meta.size {
+                break;
+            }
+            self.decode_chunk_into(cidx, v1_key.as_ref(), true, &mut zstd_dec, &mut scratch)?;
+            let remaining = meta.size - written;
+            let take = remaining.min(scratch.len() as u64) as usize;
+            let slice = &scratch[..take];
+            let next_total = written.saturating_add(take as u64);
+            guard.record_bytes(take as u64)?;
+            guard.check_ratio(&meta.path, next_total, packed_size)?;
+            file_hasher.update(slice);
+            out.write_all(slice)?;
+            written = next_total;
+            if large_archive
+                && let Some(desc) = self.dir.chunks.get(cidx as usize)
+                && let Ok(off) = usize::try_from(desc.offset)
+            {
+                self.source.advise_dontneed(off, desc.packed_len as usize);
+            }
+        }
+        if written != meta.size {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                meta.path, meta.size, written
+            )));
+        }
+        if *file_hasher.finalize().as_bytes() != meta.file_blake3 {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: meta.path.clone(),
+                expected: if self.is_v2 {
+                    "blake3-keyed"
+                } else {
+                    "blake3"
+                }
+                .into(),
+                actual: "mismatch".into(),
+            });
+        }
+        Ok(written)
     }
 
     /// Zero-contention parallel `.zipr` extraction:
@@ -2611,5 +2729,43 @@ mod tests {
         assert!(decode_binary_dir(&zdir_cidx_boom).is_err());
 
         let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn write_entry_to_streams_and_enforces_bomb_limits() {
+        let payload = b"streaming-zipr-entry-payload-".repeat(20_000); // ~580 KiB
+        let encoded = encode_zipr_bytes(
+            &[ZiprInputFile {
+                vfs_path: "big.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: payload.clone(),
+            }],
+            &ZiprPackOptions {
+                chunk_size: 128 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = ZiprContainer::open(ArchiveSource::from_bytes("s.zipr", encoded)).unwrap();
+
+        let mut out = Vec::new();
+        let written = c
+            .write_entry_to(0, None, &zipr_core::BombLimits::default(), None, &mut out)
+            .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(out, payload);
+
+        let mut capped_out = Vec::new();
+        let limits = zipr_core::BombLimits {
+            max_total_bytes: Some(256 * 1024),
+            ..Default::default()
+        };
+        let err = c
+            .write_entry_to(0, None, &limits, None, &mut capped_out)
+            .unwrap_err();
+        assert!(err.to_string().contains("bomb limit"), "unexpected err: {err}");
+        assert!(capped_out.len() <= 256 * 1024);
     }
 }
