@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::{Compress, Compression as FlateLevel, FlushCompress, Status};
 use rayon::prelude::*;
-use zipr_codecs::{compress_raw_deflate_into, crc32_hash};
+use zipr_codecs::{WinZipAes256Encryptor, compress_raw_deflate_into, crc32_hash};
 use zipr_core::{Result, ZiprError, open_or_replace_safe_file};
 use zipr_format::ZiprInputFile;
 
@@ -14,14 +14,54 @@ const EOCD_SIG: u32 = 0x0605_4B50;
 const ZIP64_EOCD_SIG: u32 = 0x0606_4B50;
 const ZIP64_LOCATOR_SIG: u32 = 0x0706_4B50;
 const ZIP64_EXTRA_ID: u16 = 0x0001;
+const WINZIP_AES_EXTRA_ID: u16 = 0x9901;
 
 const METHOD_STORE: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
+const METHOD_AES: u16 = 99;
+const FLAG_ENCRYPTED: u16 = 1 << 0;
 const FLAG_UTF8: u16 = 1 << 11;
+const AE2_VENDOR_VERSION: u16 = 2;
+const AE2_STRENGTH_AES256: u8 = 3;
+
+fn encode_ae2_extra(actual_method: u16) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0..2].copy_from_slice(&WINZIP_AES_EXTRA_ID.to_le_bytes());
+    out[2..4].copy_from_slice(&7u16.to_le_bytes());
+    out[4..6].copy_from_slice(&AE2_VENDOR_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(b"AE");
+    out[8] = AE2_STRENGTH_AES256;
+    out[9..11].copy_from_slice(&actual_method.to_le_bytes());
+    out
+}
+
+fn encrypt_zip_payload(password: &str, mut payload: Vec<u8>) -> Result<Vec<u8>> {
+    let mut enc = WinZipAes256Encryptor::new(password)?;
+    let mut out = Vec::with_capacity(16 + 2 + payload.len() + 10);
+    out.extend_from_slice(enc.salt());
+    out.extend_from_slice(enc.pw_verify());
+    enc.encrypt_in_place(&mut payload);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&enc.finalize_auth_tag());
+    Ok(out)
+}
+
+fn write_maybe_encrypted<W: Write>(
+    w: &mut W,
+    aes: Option<&mut WinZipAes256Encryptor>,
+    data: &mut [u8],
+) -> Result<()> {
+    if let Some(enc) = aes {
+        enc.encrypt_in_place(data);
+    }
+    w.write_all(data)?;
+    Ok(())
+}
 
 struct PreparedZipEntry {
     name_bytes: Vec<u8>,
     method: u16,
+    aes_method: Option<u16>,
     crc32: u32,
     raw_size: u64,
     packed_bytes: Vec<u8>,
@@ -34,6 +74,7 @@ struct PreparedZipEntry {
 struct CentralRecord {
     name_bytes: Vec<u8>,
     method: u16,
+    aes_method: Option<u16>,
     crc32: u32,
     raw_size: u64,
     packed_size: u64,
@@ -64,6 +105,43 @@ impl<W: Write> Write for CountingWriter<W> {
         let n = self.inner.write(buf)?;
         self.written += n as u64;
         Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct CountingEncryptingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    aes: &'a mut WinZipAes256Encryptor,
+    scratch: Vec<u8>,
+    bytes_written: u64,
+}
+
+impl<'a, W: Write> CountingEncryptingWriter<'a, W> {
+    fn new(inner: &'a mut W, aes: &'a mut WinZipAes256Encryptor) -> Self {
+        Self {
+            inner,
+            aes,
+            scratch: vec![0u8; 64 * 1024],
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingEncryptingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut written = 0usize;
+        for chunk in buf.chunks(self.scratch.len()) {
+            let n = chunk.len();
+            self.scratch[..n].copy_from_slice(chunk);
+            self.aes.encrypt_in_place(&mut self.scratch[..n]);
+            self.inner.write_all(&self.scratch[..n])?;
+            self.bytes_written = self.bytes_written.saturating_add(n as u64);
+            written += n;
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -127,6 +205,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                     return Ok(PreparedZipEntry {
                         name_bytes: path.into_bytes(),
                         method: METHOD_STORE,
+                        aes_method: None,
                         crc32: 0,
                         raw_size: 0,
                         packed_bytes: Vec::new(),
@@ -155,6 +234,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
                 Ok(PreparedZipEntry {
                     name_bytes: path.into_bytes(),
                     method,
+                    aes_method: None,
                     crc32,
                     raw_size,
                     packed_bytes,
@@ -249,6 +329,7 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         .map(|meta| CentralRecord {
             name_bytes: meta.entry.name_bytes.clone(),
             method: meta.entry.method,
+            aes_method: meta.entry.aes_method,
             crc32: meta.entry.crc32,
             raw_size: meta.entry.raw_size,
             packed_size: meta.entry.packed_bytes.len() as u64,
@@ -280,14 +361,26 @@ fn write_central_directory_and_eocd<W: Write>(
 
         let z64_len =
             (usize::from(need_raw) + usize::from(need_comp) + usize::from(need_off)) * 8;
-        let extra_len: u16 = if need_z64 { (4 + z64_len) as u16 } else { 0 };
-        let version_needed: u16 = if need_z64 { 45 } else { 20 };
+        let aes_len: usize = if e.aes_method.is_some() { 11 } else { 0 };
+        let extra_len: u16 = ((if need_z64 { 4 + z64_len } else { 0 }) + aes_len) as u16;
+        let version_needed: u16 = if e.aes_method.is_some() {
+            51
+        } else if need_z64 {
+            45
+        } else {
+            20
+        };
+        let flags: u16 = if e.aes_method.is_some() {
+            FLAG_UTF8 | FLAG_ENCRYPTED
+        } else {
+            FLAG_UTF8
+        };
 
         let mut cdh = [0u8; 46];
         cdh[0..4].copy_from_slice(&CENTRAL_FILE_SIG.to_le_bytes());
         cdh[4..6].copy_from_slice(&version_made_by.to_le_bytes());
         cdh[6..8].copy_from_slice(&version_needed.to_le_bytes());
-        cdh[8..10].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+        cdh[8..10].copy_from_slice(&flags.to_le_bytes());
         cdh[10..12].copy_from_slice(&e.method.to_le_bytes());
         cdh[12..14].copy_from_slice(&e.dos_time.to_le_bytes());
         cdh[14..16].copy_from_slice(&e.dos_date.to_le_bytes());
@@ -321,6 +414,9 @@ fn write_central_directory_and_eocd<W: Write>(
             if need_off {
                 cd_buf.extend_from_slice(&e.local_offset.to_le_bytes());
             }
+        }
+        if let Some(actual_method) = e.aes_method {
+            cd_buf.extend_from_slice(&encode_ae2_extra(actual_method));
         }
     }
     let cd_size = cd_buf.len() as u64;
@@ -384,8 +480,20 @@ fn write_prepared_entry<W: Write>(
     }
     let packed_len = entry.packed_bytes.len() as u64;
     let need_zip64_local = entry.raw_size >= u32::MAX as u64 || packed_len >= u32::MAX as u64;
-    let version_needed: u16 = if need_zip64_local { 45 } else { 20 };
-    let extra_len: u16 = if need_zip64_local { 20 } else { 0 };
+    let aes_len: u16 = if entry.aes_method.is_some() { 11 } else { 0 };
+    let version_needed: u16 = if entry.aes_method.is_some() {
+        51
+    } else if need_zip64_local {
+        45
+    } else {
+        20
+    };
+    let flags: u16 = if entry.aes_method.is_some() {
+        FLAG_UTF8 | FLAG_ENCRYPTED
+    } else {
+        FLAG_UTF8
+    };
+    let extra_len: u16 = (if need_zip64_local { 20 } else { 0 }) + aes_len;
     let lfh_comp = if need_zip64_local {
         u32::MAX
     } else {
@@ -401,7 +509,7 @@ fn write_prepared_entry<W: Write>(
     let mut hdr = [0u8; 30];
     hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
     hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
-    hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+    hdr[6..8].copy_from_slice(&flags.to_le_bytes());
     hdr[8..10].copy_from_slice(&entry.method.to_le_bytes());
     hdr[10..12].copy_from_slice(&entry.dos_time.to_le_bytes());
     hdr[12..14].copy_from_slice(&entry.dos_date.to_le_bytes());
@@ -420,6 +528,9 @@ fn write_prepared_entry<W: Write>(
         z64[12..20].copy_from_slice(&packed_len.to_le_bytes());
         w.write_all(&z64)?;
     }
+    if let Some(actual_method) = entry.aes_method {
+        w.write_all(&encode_ae2_extra(actual_method))?;
+    }
     if !entry.packed_bytes.is_empty() {
         w.write_all(&entry.packed_bytes)?;
     }
@@ -428,6 +539,7 @@ fn write_prepared_entry<W: Write>(
     central.push(CentralRecord {
         name_bytes: entry.name_bytes,
         method: entry.method,
+        aes_method: entry.aes_method,
         crc32: entry.crc32,
         raw_size: entry.raw_size,
         packed_size: packed_len,
@@ -460,6 +572,7 @@ fn flush_small_batch<W: Write>(
     central: &mut Vec<CentralRecord>,
     batch: &mut Vec<&ZipPackSource>,
     level: u32,
+    password: Option<&str>,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
@@ -472,23 +585,33 @@ fn flush_small_batch<W: Write>(
             |(comp, scratch), src| -> Result<PreparedZipEntry> {
                 let raw = fs::read(&src.source_path)?;
                 let path = zipr_core::normalize_vfs_path(&src.vfs_path);
-                let crc32 = crc32_hash(&raw);
                 let raw_size = raw.len() as u64;
-                let (method, packed_bytes) = if raw.is_empty() {
+                let (actual_method, payload) = if raw.is_empty() {
                     (METHOD_STORE, Vec::new())
                 } else {
                     compress_raw_deflate_into(&raw, comp, scratch)?;
                     if scratch.len() < raw.len() {
                         (METHOD_DEFLATE, scratch.clone())
                     } else {
-                        (METHOD_STORE, raw)
+                        (METHOD_STORE, raw.clone())
                     }
+                };
+                let (method, aes_method, crc32, packed_bytes) = if let Some(pw) = password {
+                    (
+                        METHOD_AES,
+                        Some(actual_method),
+                        0u32,
+                        encrypt_zip_payload(pw, payload)?,
+                    )
+                } else {
+                    (actual_method, None, crc32_hash(&raw), payload)
                 };
                 let ext_attr = (0o100000u32 | (src.permissions.unwrap_or(0o644) & 0o777)) << 16;
                 let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
                 Ok(PreparedZipEntry {
                     name_bytes: path.into_bytes(),
                     method,
+                    aes_method,
                     crc32,
                     raw_size,
                     packed_bytes,
@@ -569,6 +692,7 @@ fn stream_large_file_deflate_parallel(
     hasher: &mut crc32fast::Hasher,
     raw_size: &mut u64,
     level: u32,
+    mut aes: Option<&mut WinZipAes256Encryptor>,
 ) -> Result<u64> {
     let flate_level = FlateLevel::new(level.clamp(1, 9));
     let batch_blocks = (rayon::current_num_threads() * 2).clamp(4, 16);
@@ -682,10 +806,10 @@ fn stream_large_file_deflate_parallel(
             .collect();
 
         for item in encoded {
-            let (ch, blk, out) = item?;
+            let (ch, blk, mut out) = item?;
             hasher.combine(&ch);
             *raw_size += blk.len() as u64;
-            w.write_all(&out)?;
+            write_maybe_encrypted(w, aes.as_deref_mut(), &mut out)?;
             packed_total += out.len() as u64;
             spare_pool.push(blk);
             out_pool.push(out);
@@ -703,6 +827,7 @@ fn stream_large_file(
     offset: &mut u64,
     central: &mut Vec<CentralRecord>,
     level: u32,
+    password: Option<&str>,
 ) -> Result<()> {
     let path = zipr_core::normalize_vfs_path(&src.vfs_path);
     let name_bytes = path.into_bytes();
@@ -718,7 +843,7 @@ fn stream_large_file(
     let first_len = read_chunk(&mut file, &mut first_buf)?;
 
     let sample_len = first_len.min(TRIAL_DEFLATE_BYTES);
-    let method = if sample_len == 0 {
+    let actual_method = if sample_len == 0 {
         METHOD_STORE
     } else {
         let mut trial_comp = Compress::new(FlateLevel::new(level.clamp(1, 9)), false);
@@ -735,37 +860,59 @@ fn stream_large_file(
         }
     };
 
+    let mut aes_enc = match password {
+        Some(pw) => Some(WinZipAes256Encryptor::new(pw)?),
+        None => None,
+    };
+    let is_aes = aes_enc.is_some();
+    let method = if is_aes { METHOD_AES } else { actual_method };
+    let aes_method = is_aes.then_some(actual_method);
+    let version_needed: u16 = if is_aes { 51 } else { 45 };
+    let flags: u16 = if is_aes {
+        FLAG_UTF8 | FLAG_ENCRYPTED
+    } else {
+        FLAG_UTF8
+    };
+    let extra_len: u16 = if is_aes { 20 + 11 } else { 20 };
+
     let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
     let ext_attr = (0o100000u32 | (src.permissions.unwrap_or(0o644) & 0o777)) << 16;
     let local_offset = *offset;
 
     let mut hdr = [0u8; 30];
     hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
-    hdr[4..6].copy_from_slice(&45u16.to_le_bytes()); // Zip64
-    hdr[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+    hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
+    hdr[6..8].copy_from_slice(&flags.to_le_bytes());
     hdr[8..10].copy_from_slice(&method.to_le_bytes());
     hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
     hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
-    // crc32 placeholder 0 (patched after streaming)
+    // crc32 placeholder 0 (kept 0 for WinZip AE-2; patched after streaming otherwise)
     hdr[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
     hdr[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
     hdr[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    hdr[28..30].copy_from_slice(&20u16.to_le_bytes());
+    hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
     w.write_all(&hdr)?;
     w.write_all(&name_bytes)?;
     let mut z64 = [0u8; 20];
     z64[0..2].copy_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
     z64[2..4].copy_from_slice(&16u16.to_le_bytes());
     w.write_all(&z64)?;
-    *offset += 30 + name_bytes.len() as u64 + 20;
+    if let Some(enc) = aes_enc.as_ref() {
+        w.write_all(&encode_ae2_extra(actual_method))?;
+        w.write_all(enc.salt())?;
+        w.write_all(enc.pw_verify())?;
+        *offset += 30 + name_bytes.len() as u64 + extra_len as u64 + 18;
+    } else {
+        *offset += 30 + name_bytes.len() as u64 + extra_len as u64;
+    }
 
     let mut hasher = crc32fast::Hasher::new();
     let mut raw_size = 0u64;
-    let packed_size = if method == METHOD_STORE {
+    let payload_bytes = if actual_method == METHOD_STORE {
         if first_len > 0 {
             hasher.update(&first_buf[..first_len]);
             raw_size += first_len as u64;
-            w.write_all(&first_buf[..first_len])?;
+            write_maybe_encrypted(w, aes_enc.as_mut(), &mut first_buf[..first_len])?;
         }
         if first_len == STREAM_BUF_SIZE {
             let mut chunk = vec![0u8; STREAM_BUF_SIZE];
@@ -776,7 +923,7 @@ fn stream_large_file(
                 }
                 hasher.update(&chunk[..n]);
                 raw_size += n as u64;
-                w.write_all(&chunk[..n])?;
+                write_maybe_encrypted(w, aes_enc.as_mut(), &mut chunk[..n])?;
             }
         }
         raw_size
@@ -788,7 +935,33 @@ fn stream_large_file(
             &mut hasher,
             &mut raw_size,
             level,
+            aes_enc.as_mut(),
         )?
+    } else if let Some(enc_ref) = aes_enc.as_mut() {
+        let mut cw = CountingEncryptingWriter::new(&mut *w, enc_ref);
+        {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(&mut cw, FlateLevel::new(level.clamp(1, 9)));
+            if first_len > 0 {
+                hasher.update(&first_buf[..first_len]);
+                raw_size += first_len as u64;
+                enc.write_all(&first_buf[..first_len])?;
+            }
+            if first_len == STREAM_BUF_SIZE {
+                let mut chunk = vec![0u8; STREAM_BUF_SIZE];
+                loop {
+                    let n = file.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&chunk[..n]);
+                    raw_size += n as u64;
+                    enc.write_all(&chunk[..n])?;
+                }
+            }
+            enc.finish()?;
+        }
+        cw.bytes_written
     } else {
         let mut cw = CountingWriter { inner: &mut *w, written: 0 };
         {
@@ -815,16 +988,26 @@ fn stream_large_file(
         }
         cw.written
     };
-    let crc32 = hasher.finalize();
-    *offset += packed_size;
+
+    let (crc32, packed_size) = if let Some(enc) = aes_enc {
+        let tag = enc.finalize_auth_tag();
+        w.write_all(&tag)?;
+        *offset += payload_bytes + 10;
+        (0u32, 16 + 2 + payload_bytes + 10)
+    } else {
+        *offset += payload_bytes;
+        (hasher.finalize(), payload_bytes)
+    };
     let end_offset = *offset;
 
-    // Patch the CRC32 and Zip64 (raw_size, packed_size) fields in-place.
+    // Patch the CRC32 (for unencrypted entries) and Zip64 (raw_size, packed_size) fields in-place.
     w.flush()?;
     {
         let f = w.get_mut();
-        f.seek(SeekFrom::Start(local_offset + 14))?;
-        f.write_all(&crc32.to_le_bytes())?;
+        if !is_aes {
+            f.seek(SeekFrom::Start(local_offset + 14))?;
+            f.write_all(&crc32.to_le_bytes())?;
+        }
         let z64_payload_off = local_offset + 30 + name_bytes.len() as u64 + 4;
         f.seek(SeekFrom::Start(z64_payload_off))?;
         f.write_all(&raw_size.to_le_bytes())?;
@@ -835,6 +1018,7 @@ fn stream_large_file(
     central.push(CentralRecord {
         name_bytes,
         method,
+        aes_method,
         crc32,
         raw_size,
         packed_size,
@@ -848,9 +1032,27 @@ fn stream_large_file(
 
 /// Bounded-memory parallel streaming ZIP writer: small/medium files (<= 8 MiB) are
 /// read + Deflated in parallel Rayon batches capped at 32 MiB raw bytes, while large
-/// files (> 8 MiB) are streamed directly from disk in 256 KiB chunks with in-place
-/// Zip64 header patching. Only lightweight `CentralRecord`s persist in memory.
+/// files (> 8 MiB) are streamed directly from disk with in-place Zip64 header patching.
 pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -> Result<u64> {
+    write_zip_streaming_with_password(dest, sources, level, None)
+}
+
+/// Same as `write_zip_streaming`, encrypting every file entry with WinZip AE-2 (AES-256)
+/// when `password` is `Some`. Directories remain unencrypted per WinZip/7-Zip convention.
+pub fn write_zip_streaming_with_password(
+    dest: &Path,
+    sources: &[ZipPackSource],
+    level: u32,
+    password: Option<&str>,
+) -> Result<u64> {
+    if let Some(pw) = password
+        && pw.is_empty()
+    {
+        return Err(ZiprError::Codec {
+            codec: "ZIP-AES256".into(),
+            message: "password cannot be empty for WinZip AES-256 encryption".into(),
+        });
+    }
     let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
         ZiprError::PathTraversal(dest.to_path_buf())
     })?;
@@ -868,6 +1070,7 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
                 &mut central,
                 &mut small_batch,
                 level,
+                password,
             )?;
             small_batch_bytes = 0;
             let mut path = zipr_core::normalize_vfs_path(&src.vfs_path);
@@ -879,6 +1082,7 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
             let entry = PreparedZipEntry {
                 name_bytes: path.into_bytes(),
                 method: METHOD_STORE,
+                aes_method: None,
                 crc32: 0,
                 raw_size: 0,
                 packed_bytes: Vec::new(),
@@ -900,6 +1104,7 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
                     &mut central,
                     &mut small_batch,
                     level,
+                    password,
                 )?;
                 small_batch_bytes = 0;
             }
@@ -912,9 +1117,10 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
                 &mut central,
                 &mut small_batch,
                 level,
+                password,
             )?;
             small_batch_bytes = 0;
-            stream_large_file(src, &mut w, &mut offset, &mut central, level)?;
+            stream_large_file(src, &mut w, &mut offset, &mut central, level, password)?;
         }
     }
     flush_small_batch(
@@ -923,6 +1129,7 @@ pub fn write_zip_streaming(dest: &Path, sources: &[ZipPackSource], level: u32) -
         &mut central,
         &mut small_batch,
         level,
+        password,
     )?;
     write_central_directory_and_eocd(&mut w, &central, offset)
 }
@@ -975,5 +1182,126 @@ mod tests {
         let mut got = Vec::with_capacity(expected.len());
         entry.read_to_end(&mut got).unwrap();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn winzip_aes256_roundtrips_small_and_large_via_zip_crate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().join("docs");
+        fs::create_dir_all(&dir_path).unwrap();
+        let small_path = dir_path.join("secret.txt");
+        let small_data = b"top-secret zip aes-256 payload! ".repeat(80);
+        fs::write(&small_path, &small_data).unwrap();
+
+        let big_path = tmp.path().join("big_secret.bin");
+        let big_data: Vec<u8> = (0..(9 * 1024 * 1024usize))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        fs::write(&big_path, &big_data).unwrap();
+
+        let zip_path = tmp.path().join("enc.zip");
+        write_zip_streaming_with_password(
+            &zip_path,
+            &[
+                ZipPackSource {
+                    vfs_path: "docs".into(),
+                    source_path: dir_path,
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: None,
+                    permissions: Some(0o755),
+                },
+                ZipPackSource {
+                    vfs_path: "docs/secret.txt".into(),
+                    source_path: small_path,
+                    is_dir: false,
+                    size: small_data.len() as u64,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+                ZipPackSource {
+                    vfs_path: "big_secret.bin".into(),
+                    source_path: big_path,
+                    is_dir: false,
+                    size: big_data.len() as u64,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+            ],
+            6,
+            Some("correct-horse-battery-staple"),
+        )
+        .unwrap();
+
+        let zf = File::open(&zip_path).unwrap();
+        let mut arch = zip::ZipArchive::new(zf).unwrap();
+        assert_eq!(arch.len(), 3);
+
+        // Wrong password must fail
+        assert!(
+            arch.by_name_decrypt("docs/secret.txt", b"wrong-password")
+                .is_err()
+        );
+
+        let mut s_entry = arch
+            .by_name_decrypt("docs/secret.txt", b"correct-horse-battery-staple")
+            .unwrap();
+        let mut got_small = Vec::new();
+        s_entry.read_to_end(&mut got_small).unwrap();
+        assert_eq!(got_small, small_data);
+        drop(s_entry);
+
+        let mut b_entry = arch
+            .by_name_decrypt("big_secret.bin", b"correct-horse-battery-staple")
+            .unwrap();
+        let mut got_big = Vec::with_capacity(big_data.len());
+        b_entry.read_to_end(&mut got_big).unwrap();
+        assert_eq!(got_big, big_data);
+    }
+
+    #[test]
+    fn winzip_aes256_single_thread_streaming_deflate_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big_path = tmp.path().join("big_compressible.txt");
+        let mut big_data = Vec::with_capacity(9 * 1024 * 1024);
+        while big_data.len() < 9 * 1024 * 1024 {
+            big_data.extend_from_slice(
+                b"zipR single-threaded streaming AES-256 deflate verification line!\n",
+            );
+        }
+        big_data.truncate(9 * 1024 * 1024);
+        fs::write(&big_path, &big_data).unwrap();
+
+        let zip_path = tmp.path().join("enc_1t.zip");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            write_zip_streaming_with_password(
+                &zip_path,
+                &[ZipPackSource {
+                    vfs_path: "big_compressible.txt".into(),
+                    source_path: big_path,
+                    is_dir: false,
+                    size: big_data.len() as u64,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                }],
+                6,
+                Some("single-thread-secret"),
+            )
+            .unwrap();
+        });
+
+        let zf = File::open(&zip_path).unwrap();
+        let mut arch = zip::ZipArchive::new(zf).unwrap();
+        assert_eq!(arch.len(), 1);
+        let mut entry = arch
+            .by_name_decrypt("big_compressible.txt", b"single-thread-secret")
+            .unwrap();
+        let mut got = Vec::with_capacity(big_data.len());
+        entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, big_data);
     }
 }

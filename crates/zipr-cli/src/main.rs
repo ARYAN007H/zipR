@@ -3,13 +3,18 @@ use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use zipr_codecs::run_live_benchmark;
+use rayon::prelude::*;
+use zipr_codecs::{DigestSet, HashAlgorithm, hash_reader_single, hex_lower, run_live_benchmark};
 use zipr_core::{
     ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, FormatSupport, PreviewKind,
     classify_preview, human_size,
 };
 use zipr_format::ZiprPackOptions;
-use zipr_formats::{PackFormat, PackOptions, ZiprRegistry, detect_format, pack_directory_with_options};
+use zipr_formats::{
+    MutateOptions, PackFormat, PackOptions, SevenZPackOptions, ZipPackOptions, ZiprRegistry,
+    delete_archive_entries, detect_format, matches_glob, pack_directory_with_options,
+    parse_volume_size, rename_archive_entries, split_file_into_volumes, update_archive_entries,
+};
 
 #[derive(Parser)]
 #[command(
@@ -20,9 +25,13 @@ use zipr_formats::{PackFormat, PackOptions, ZiprRegistry, detect_format, pack_di
   zipr x archive.zip              Extract into current directory (alias: e)
   zipr x archive.rar -o ./out     Extract into ./out
   zipr a ./folder backup.zip      Pack auto-detecting format from extension (aliases: add, c)
+  zipr u backup.zip ./new_files   Add/replace entries atomically (alias: update)
+  zipr d backup.zip '*.log'       Delete entries by path or glob (alias: rm)
+  zipr rn backup.zip old new      Rename an entry or directory prefix
   zipr l archive.7z               List entries (alias: ls)
   zipr t archive.zipr             Verify integrity checksums (aliases: test, v)
   zipr p archive.zipr path/file   Preview an entry (alias: cat)
+  zipr h file_or_dir              Compute CRC32/CRC64/SHA-1/SHA-256/BLAKE3/BLAKE2sp
   zipr b                          Run codec benchmark
   zipr f                          List all supported formats"
 )]
@@ -60,6 +69,23 @@ enum OutFormat {
     TarXz,
     #[value(name = "tar.bz2")]
     TarBz2,
+    Gz,
+    Xz,
+    Bz2,
+    Zst,
+    Br,
+    Lz4,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum HashAlgo {
+    All,
+    Crc32,
+    Crc64,
+    Sha1,
+    Sha256,
+    Blake3,
+    Blake2sp,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -88,6 +114,12 @@ impl OutFormat {
             OutFormat::TarGz => "tar.gz",
             OutFormat::TarXz => "tar.xz",
             OutFormat::TarBz2 => "tar.bz2",
+            OutFormat::Gz => "gz",
+            OutFormat::Xz => "xz",
+            OutFormat::Bz2 => "bz2",
+            OutFormat::Zst => "zst",
+            OutFormat::Br => "br",
+            OutFormat::Lz4 => "lz4",
         }
     }
 }
@@ -111,6 +143,18 @@ fn infer_out_format(dest: &std::path::Path) -> OutFormat {
         OutFormat::SevenZ
     } else if lower.ends_with(".tar") {
         OutFormat::Tar
+    } else if lower.ends_with(".gz") {
+        OutFormat::Gz
+    } else if lower.ends_with(".xz") {
+        OutFormat::Xz
+    } else if lower.ends_with(".bz2") {
+        OutFormat::Bz2
+    } else if lower.ends_with(".zst") {
+        OutFormat::Zst
+    } else if lower.ends_with(".br") {
+        OutFormat::Br
+    } else if lower.ends_with(".lz4") {
+        OutFormat::Lz4
     } else {
         OutFormat::Zipr
     }
@@ -122,10 +166,21 @@ fn build_pack_format(
     password: Option<String>,
     level: Option<u32>,
     no_dedup: bool,
+    encrypt_header: bool,
 ) -> Result<PackFormat> {
-    if password.is_some() && !matches!(format, OutFormat::Zipr) {
+    if password.is_some()
+        && !matches!(format, OutFormat::Zipr | OutFormat::Zip | OutFormat::SevenZ)
+    {
         anyhow::bail!(
-            "password encryption is not yet supported when packing `{}` archives (only `zipr` supports encrypted packing); refusing to write an unencrypted archive",
+            "password encryption is not yet supported when packing `{}` archives (supported for `zipr`, `zip`, and `7z`); refusing to write an unencrypted archive",
+            format.label()
+        );
+    }
+    if matches!(format, OutFormat::Zip | OutFormat::SevenZ)
+        && password.as_deref().is_some_and(str::is_empty)
+    {
+        anyhow::bail!(
+            "password cannot be empty when encrypting a `{}` archive",
             format.label()
         );
     }
@@ -135,7 +190,7 @@ fn build_pack_format(
             format.label()
         );
     }
-    if matches!(format, OutFormat::SevenZ | OutFormat::Tar)
+    if matches!(format, OutFormat::Tar | OutFormat::Lz4)
         && let Some(lv) = level
     {
         eprintln!(
@@ -156,13 +211,29 @@ fn build_pack_format(
             password,
             ..Default::default()
         }),
-        OutFormat::Zip => PackFormat::Zip(level.unwrap_or(6)),
-        OutFormat::SevenZ => PackFormat::SevenZ,
+        OutFormat::Zip => match password {
+            Some(pw) => PackFormat::ZipWithOptions(ZipPackOptions {
+                level: level.unwrap_or(6),
+                password: Some(pw),
+            }),
+            None => PackFormat::Zip(level.unwrap_or(6)),
+        },
+        OutFormat::SevenZ => PackFormat::SevenZWithOptions(SevenZPackOptions {
+            level: level.unwrap_or(5),
+            password,
+            encrypt_header,
+        }),
         OutFormat::Tar => PackFormat::Tar,
         OutFormat::TarZst => PackFormat::TarZstd(level.unwrap_or(3)),
         OutFormat::TarGz => PackFormat::TarGz(level.unwrap_or(6)),
         OutFormat::TarXz => PackFormat::TarXz(level.unwrap_or(6)),
         OutFormat::TarBz2 => PackFormat::TarBz2(level.unwrap_or(6)),
+        OutFormat::Gz => PackFormat::Gzip(level.unwrap_or(6)),
+        OutFormat::Xz => PackFormat::Xz(level.unwrap_or(6)),
+        OutFormat::Bz2 => PackFormat::Bz2(level.unwrap_or(6)),
+        OutFormat::Zst => PackFormat::Zstd(level.unwrap_or(3)),
+        OutFormat::Br => PackFormat::Brotli(level.unwrap_or(5)),
+        OutFormat::Lz4 => PackFormat::Lz4,
     })
 }
 
@@ -222,10 +293,14 @@ enum Commands {
         no_unwrap_tar: bool,
         #[arg(long, default_value_t = 0, help = "Strip N leading path components from extracted entry paths")]
         strip_components: usize,
-        #[arg(value_name = "ENTRY", help = "Optional entry paths or directory prefixes to extract")]
+        #[arg(short = 'x', long = "exclude", value_name = "GLOB", help = "Exclude entries matching glob pattern (repeatable)")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Stream matched file contents directly to stdout (no files written to disk)")]
+        stdout: bool,
+        #[arg(value_name = "ENTRY", help = "Optional entry paths, directory prefixes, or @listfile to extract")]
         entries: Vec<String>,
     },
-    /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2
+    /// Pack a file or directory into .zipr, .zip, .7z, .tar, .tar.*, or single-stream (.gz/.xz/.bz2/.zst/.br/.lz4)
     #[command(visible_aliases = ["a", "add", "c"])]
     Pack {
         source: PathBuf,
@@ -238,8 +313,14 @@ enum Commands {
         password: Option<String>,
         #[arg(long, help = "Read password from stdin instead of command-line args")]
         password_stdin: bool,
+        #[arg(long, help = "Disable metadata header encryption for password-protected .7z archives")]
+        no_encrypt_header: bool,
         #[arg(short, long, help = "Compression level (format-specific default if omitted)")]
         level: Option<u32>,
+        #[arg(short = 'x', long = "exclude", value_name = "GLOB", help = "Exclude files/directories matching glob pattern (repeatable)")]
+        exclude: Vec<String>,
+        #[arg(short = 'v', long = "volume-size", value_name = "SIZE", help = "Split output into volumes (e.g. 100m, 1g, 512k)")]
+        volume_size: Option<String>,
         #[arg(long)]
         no_dedup: bool,
         #[arg(long, help = "Warn and continue when directories or metadata cannot be read")]
@@ -256,6 +337,8 @@ enum Commands {
         password_stdin: bool,
         #[arg(long, default_value_t = 65536)]
         max_bytes: usize,
+        #[arg(long, help = "Write raw entry bytes to stdout without preview formatting")]
+        stdout: bool,
     },
     /// Verify archive integrity checksums across all entries in parallel
     #[command(visible_aliases = ["t", "test", "v"])]
@@ -278,6 +361,135 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Compute checksums/hashes (CRC32, CRC64, SHA-1, SHA-256, BLAKE3, BLAKE2sp) for files, directories, or stdin ('-')
+    #[command(visible_alias = "h")]
+    Hash {
+        #[arg(required = true, help = "Files, directories, or '-' for stdin")]
+        paths: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value = "sha256", help = "Hash algorithm to display")]
+        algo: HashAlgo,
+        #[arg(long, help = "Emit structured JSON output")]
+        json: bool,
+    },
+    /// Atomically remove entries matching paths or glob patterns from an archive
+    #[command(visible_aliases = ["d", "rm"])]
+    Delete {
+        archive: PathBuf,
+        #[arg(required = true, value_name = "PATTERN", help = "Entry paths, dir prefixes, globs, or @listfile to remove")]
+        patterns: Vec<String>,
+        #[arg(short, long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
+        #[arg(short, long, help = "Compression level when rewriting the archive")]
+        level: Option<u32>,
+        #[arg(long, help = "Disable metadata header encryption when rewriting encrypted .7z archives")]
+        no_encrypt_header: bool,
+    },
+    /// Atomically rename an entry or directory prefix inside an archive
+    #[command(visible_aliases = ["rn", "mv"])]
+    Rename {
+        archive: PathBuf,
+        #[arg(value_name = "OLD", help = "Existing entry path or directory prefix")]
+        old_path: String,
+        #[arg(value_name = "NEW", help = "New sanitized entry path or directory prefix")]
+        new_path: String,
+        #[arg(short, long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
+        #[arg(short, long, help = "Compression level when rewriting the archive")]
+        level: Option<u32>,
+        #[arg(long, help = "Disable metadata header encryption when rewriting encrypted .7z archives")]
+        no_encrypt_header: bool,
+    },
+    /// Atomically add or replace files/directories inside an archive (creating it if absent)
+    #[command(visible_alias = "u")]
+    Update {
+        archive: PathBuf,
+        #[arg(required = true, value_name = "SOURCE", help = "Files or directories to add or replace")]
+        sources: Vec<PathBuf>,
+        #[arg(short, long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        #[arg(long, help = "Read password from stdin instead of command-line args")]
+        password_stdin: bool,
+        #[arg(short, long, help = "Compression level when rewriting the archive")]
+        level: Option<u32>,
+        #[arg(short = 'x', long = "exclude", value_name = "GLOB", help = "Exclude source entries matching glob pattern (repeatable)")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Disable metadata header encryption when rewriting encrypted .7z archives")]
+        no_encrypt_header: bool,
+    },
+}
+
+const MAX_LISTFILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn expand_listfile_args(items: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(list_path) = item.strip_prefix('@') {
+            if list_path.is_empty() {
+                anyhow::bail!("listfile path after '@' cannot be empty");
+            }
+            let len = std::fs::metadata(list_path)?.len();
+            if len > MAX_LISTFILE_BYTES {
+                anyhow::bail!(
+                    "listfile '{list_path}' is {len} bytes, exceeding the {} MiB safety limit",
+                    MAX_LISTFILE_BYTES / (1024 * 1024)
+                );
+            }
+            let content = std::fs::read_to_string(list_path)?;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                out.push(trimmed.to_string());
+            }
+        } else {
+            out.push(item.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn collect_hash_files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        out.push(root.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            collect_hash_files(&entry.path(), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn format_digest_value(d: &DigestSet, algo: HashAlgo) -> String {
+    match algo {
+        HashAlgo::Crc32 => format!("{:08x}", d.crc32),
+        HashAlgo::Crc64 => format!("{:016x}", d.crc64),
+        HashAlgo::Sha1 => hex_lower(&d.sha1),
+        HashAlgo::Sha256 => hex_lower(&d.sha256),
+        HashAlgo::Blake3 => hex_lower(&d.blake3),
+        HashAlgo::Blake2sp => hex_lower(&d.blake2sp),
+        HashAlgo::All => format!(
+            "crc32={:08x} crc64={:016x} sha1={} sha256={} blake3={} blake2sp={}",
+            d.crc32,
+            d.crc64,
+            hex_lower(&d.sha1),
+            hex_lower(&d.sha256),
+            hex_lower(&d.blake3),
+            hex_lower(&d.blake2sp),
+        ),
+    }
 }
 
 fn sanitize_terminal_text(s: &str, preserve_newlines: bool) -> String {
@@ -400,9 +612,12 @@ fn main() -> Result<()> {
             skip_existing,
             no_unwrap_tar,
             strip_components,
+            exclude,
+            stdout,
             entries,
         } => {
-            use std::io::IsTerminal;
+            use std::io::{IsTerminal, Write};
+            let entries = expand_listfile_args(&entries)?;
             let mut opts = ExtractOptions::new(&dest);
             opts.password = resolve_password(password, password_stdin)?;
             let chosen = if overwrite {
@@ -432,10 +647,55 @@ fn main() -> Result<()> {
                 None
             };
 
+            if stdout {
+                let container = if no_unwrap_tar {
+                    registry.open_path_raw(&archive, opts.password.as_deref())?
+                } else {
+                    registry.open_path(&archive, opts.password.as_deref())?
+                };
+                let needles: Vec<String> = entries
+                    .iter()
+                    .map(|p| zipr_core::normalize_vfs_path(p))
+                    .collect();
+                let mut out_lock = std::io::stdout().lock();
+                let mut matched_any = false;
+                for e in container.entries() {
+                    if e.is_dir {
+                        continue;
+                    }
+                    if !needles.is_empty()
+                        && !needles.iter().any(|n| {
+                            e.path == *n
+                                || e.path
+                                    .strip_prefix(n.as_str())
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    {
+                        continue;
+                    }
+                    if exclude.iter().any(|pat| matches_glob(pat, &e.path)) {
+                        continue;
+                    }
+                    matched_any = true;
+                    let data =
+                        container.read_entry_bytes(e.id, opts.password.as_deref(), None)?;
+                    out_lock.write_all(&data)?;
+                }
+                out_lock.flush()?;
+                if !matched_any {
+                    anyhow::bail!("no archive entries matched filter for --stdout");
+                }
+                return Ok(());
+            }
+
             let summary = if recursive {
                 let src = ArchiveSource::open_file(&archive)?;
                 registry.extract_recursive(src, &opts, max_depth, None)?
-            } else if !no_unwrap_tar && entries.is_empty() && chosen != ConflictChoice::Ask {
+            } else if !no_unwrap_tar
+                && entries.is_empty()
+                && exclude.is_empty()
+                && chosen != ConflictChoice::Ask
+            {
                 let src = ArchiveSource::open_file(&archive)?;
                 let detected = detect_format(src.as_bytes(), Some(src.name()))?;
                 if let Some(sum) = zipr_formats::core_archives::extract_compound_tar_streaming(
@@ -452,7 +712,7 @@ fn main() -> Result<()> {
                 } else {
                     registry.open_path(&archive, opts.password.as_deref())?
                 };
-                if !entries.is_empty() {
+                if !entries.is_empty() || !exclude.is_empty() {
                     let needles: Vec<String> = entries
                         .iter()
                         .map(|p| zipr_core::normalize_vfs_path(p))
@@ -461,17 +721,25 @@ fn main() -> Result<()> {
                         .entries()
                         .iter()
                         .filter(|e| {
-                            needles.iter().any(|n| {
-                                e.path == *n
-                                    || e.path
-                                        .strip_prefix(n.as_str())
-                                        .is_some_and(|rest| rest.starts_with('/'))
-                            })
+                            let included = needles.is_empty()
+                                || needles.iter().any(|n| {
+                                    e.path == *n
+                                        || e.path
+                                            .strip_prefix(n.as_str())
+                                            .is_some_and(|rest| rest.starts_with('/'))
+                                });
+                            let excluded =
+                                exclude.iter().any(|pat| matches_glob(pat, &e.path));
+                            included && !excluded
                         })
                         .map(|e| e.id)
                         .collect();
                     if matched.is_empty() {
-                        anyhow::bail!("no archive entries matched filter: {}", entries.join(", "));
+                        anyhow::bail!(
+                            "no archive entries matched filter (include={}, exclude={})",
+                            entries.join(", "),
+                            exclude.join(", ")
+                        );
                     }
                     opts.selected_ids = Some(matched);
                 }
@@ -479,7 +747,6 @@ fn main() -> Result<()> {
                     && std::io::stdin().is_terminal()
                     && std::io::stderr().is_terminal()
                 {
-                    use std::io::Write;
                     let selected_filter: Option<std::collections::HashSet<u64>> =
                         opts.selected_ids.as_ref().map(|v| v.iter().copied().collect());
                     let mut overwrite_ids = Vec::new();
@@ -597,7 +864,10 @@ fn main() -> Result<()> {
             codec,
             password,
             password_stdin,
+            no_encrypt_header,
             level,
+            exclude,
+            volume_size,
             no_dedup,
             ignore_errors,
         } => {
@@ -610,14 +880,28 @@ fn main() -> Result<()> {
                     source.display()
                 );
             }
+            let vol_bytes = match volume_size.as_deref() {
+                Some(spec) => Some(parse_volume_size(spec)?),
+                None => None,
+            };
             let password = resolve_password(password, password_stdin)?;
             let format = format.unwrap_or_else(|| infer_out_format(&dest));
-            let fmt = build_pack_format(format, codec, password, level, no_dedup)?;
+            let fmt = build_pack_format(
+                format,
+                codec,
+                password,
+                level,
+                no_dedup,
+                !no_encrypt_header,
+            )?;
             let summary = pack_directory_with_options(
                 &source,
                 &dest,
                 fmt,
-                &PackOptions { ignore_errors },
+                &PackOptions {
+                    ignore_errors,
+                    exclude_patterns: exclude,
+                },
             )?;
             for w in &summary.warnings {
                 eprintln!("warning: {}", sanitize_terminal_text(w, false));
@@ -625,13 +909,25 @@ fn main() -> Result<()> {
             if summary.skipped_entries > 0 {
                 eprintln!("Skipped {} entries during pack", summary.skipped_entries);
             }
-            println!(
-                "Packed {} files ({} -> {}) in {} ms",
-                summary.files,
-                human_size(summary.raw_bytes),
-                human_size(summary.packed_bytes),
-                summary.elapsed_ms
-            );
+            if let Some(vb) = vol_bytes {
+                let vols = split_file_into_volumes(&dest, vb)?;
+                println!(
+                    "Packed {} files ({} -> {}) across {} volume(s) in {} ms",
+                    summary.files,
+                    human_size(summary.raw_bytes),
+                    human_size(summary.packed_bytes),
+                    vols.len(),
+                    summary.elapsed_ms
+                );
+            } else {
+                println!(
+                    "Packed {} files ({} -> {}) in {} ms",
+                    summary.files,
+                    human_size(summary.raw_bytes),
+                    human_size(summary.packed_bytes),
+                    summary.elapsed_ms
+                );
+            }
         }
         Commands::Preview {
             archive,
@@ -639,6 +935,7 @@ fn main() -> Result<()> {
             password,
             password_stdin,
             max_bytes,
+            stdout,
         } => {
             let password = resolve_password(password, password_stdin)?;
             let container = registry.open_path(&archive, password.as_deref())?;
@@ -647,6 +944,14 @@ fn main() -> Result<()> {
                 .iter()
                 .find(|e| e.path == entry || e.name == entry)
                 .ok_or_else(|| anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false)))?;
+            if stdout {
+                use std::io::Write;
+                let data = container.read_entry_bytes(found.id, password.as_deref(), None)?;
+                let mut out_lock = std::io::stdout().lock();
+                out_lock.write_all(&data)?;
+                out_lock.flush()?;
+                return Ok(());
+            }
             let data = container.read_entry_bytes(found.id, password.as_deref(), Some(max_bytes))?;
             match classify_preview(&found.name, found.size, &data, max_bytes) {
                 PreviewKind::Code {
@@ -763,6 +1068,188 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Hash { paths, algo, json } => {
+            let hash_algo = match algo {
+                HashAlgo::All => HashAlgorithm::All,
+                HashAlgo::Crc32 => HashAlgorithm::Crc32,
+                HashAlgo::Crc64 => HashAlgorithm::Crc64,
+                HashAlgo::Sha1 => HashAlgorithm::Sha1,
+                HashAlgo::Sha256 => HashAlgorithm::Sha256,
+                HashAlgo::Blake3 => HashAlgorithm::Blake3,
+                HashAlgo::Blake2sp => HashAlgorithm::Blake2sp,
+            };
+            let raw_paths: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let expanded = expand_listfile_args(&raw_paths)?;
+            let mut results: Vec<(String, DigestSet)> = Vec::new();
+            let mut file_paths: Vec<PathBuf> = Vec::new();
+            let mut hash_stdin = false;
+            for p_str in expanded {
+                if p_str == "-" {
+                    hash_stdin = true;
+                } else {
+                    collect_hash_files(&PathBuf::from(p_str), &mut file_paths)?;
+                }
+            }
+            if hash_stdin {
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                results.push(("-".to_string(), hash_reader_single(&mut lock, hash_algo)?));
+            }
+            let mut hashed_files: Vec<(String, DigestSet)> = file_paths
+                .par_iter()
+                .map(|p| -> Result<(String, DigestSet)> {
+                    let mut f = std::fs::File::open(p)?;
+                    let digest = hash_reader_single(&mut f, hash_algo)?;
+                    Ok((p.to_string_lossy().into_owned(), digest))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            hashed_files.sort_by(|a, b| a.0.cmp(&b.0));
+            results.extend(hashed_files);
+
+            if json {
+                let rows: Vec<_> = results
+                    .iter()
+                    .map(|(path, d)| match algo {
+                        HashAlgo::All => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "crc32": format!("{:08x}", d.crc32),
+                            "crc64": format!("{:016x}", d.crc64),
+                            "sha1": hex_lower(&d.sha1),
+                            "sha256": hex_lower(&d.sha256),
+                            "blake3": hex_lower(&d.blake3),
+                            "blake2sp": hex_lower(&d.blake2sp),
+                        }),
+                        HashAlgo::Crc32 => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "crc32": format!("{:08x}", d.crc32),
+                        }),
+                        HashAlgo::Crc64 => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "crc64": format!("{:016x}", d.crc64),
+                        }),
+                        HashAlgo::Sha1 => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "sha1": hex_lower(&d.sha1),
+                        }),
+                        HashAlgo::Sha256 => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "sha256": hex_lower(&d.sha256),
+                        }),
+                        HashAlgo::Blake3 => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "blake3": hex_lower(&d.blake3),
+                        }),
+                        HashAlgo::Blake2sp => serde_json::json!({
+                            "path": path,
+                            "bytes": d.bytes,
+                            "blake2sp": hex_lower(&d.blake2sp),
+                        }),
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for (path, d) in &results {
+                    println!(
+                        "{}  {}",
+                        format_digest_value(d, algo),
+                        sanitize_terminal_text(path, false)
+                    );
+                }
+            }
+        }
+        Commands::Delete {
+            archive,
+            patterns,
+            password,
+            password_stdin,
+            level,
+            no_encrypt_header,
+        } => {
+            let expanded = expand_listfile_args(&patterns)?;
+            let password = resolve_password(password, password_stdin)?;
+            let summary = delete_archive_entries(
+                &archive,
+                &expanded,
+                &MutateOptions {
+                    password,
+                    level,
+                    encrypt_header: !no_encrypt_header,
+                    exclude_patterns: Vec::new(),
+                },
+            )?;
+            println!(
+                "Deleted {} entries ({} files kept, new size {}) in {} ms",
+                summary.removed_entries,
+                summary.kept_entries,
+                human_size(summary.new_packed_bytes),
+                summary.elapsed_ms
+            );
+        }
+        Commands::Rename {
+            archive,
+            old_path,
+            new_path,
+            password,
+            password_stdin,
+            level,
+            no_encrypt_header,
+        } => {
+            let password = resolve_password(password, password_stdin)?;
+            let summary = rename_archive_entries(
+                &archive,
+                &[(old_path, new_path)],
+                &MutateOptions {
+                    password,
+                    level,
+                    encrypt_header: !no_encrypt_header,
+                    exclude_patterns: Vec::new(),
+                },
+            )?;
+            println!(
+                "Renamed {} entries ({} files kept, new size {}) in {} ms",
+                summary.renamed_entries,
+                summary.kept_entries,
+                human_size(summary.new_packed_bytes),
+                summary.elapsed_ms
+            );
+        }
+        Commands::Update {
+            archive,
+            sources,
+            password,
+            password_stdin,
+            level,
+            exclude,
+            no_encrypt_header,
+        } => {
+            let password = resolve_password(password, password_stdin)?;
+            let summary = update_archive_entries(
+                &archive,
+                &sources,
+                &MutateOptions {
+                    password,
+                    level,
+                    encrypt_header: !no_encrypt_header,
+                    exclude_patterns: exclude,
+                },
+            )?;
+            println!(
+                "Updated {} entries ({} previous files kept, new size {}) in {} ms",
+                summary.updated_entries,
+                summary.kept_entries,
+                human_size(summary.new_packed_bytes),
+                summary.elapsed_ms
+            );
+        }
     }
 
     Ok(())
@@ -770,38 +1257,62 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutFormat, ZiprCodecChoice, build_pack_format, sanitize_terminal_text};
+    use super::{
+        OutFormat, ZiprCodecChoice, build_pack_format, infer_out_format, sanitize_terminal_text,
+    };
+    use std::path::Path;
     use zipr_formats::PackFormat;
 
     #[test]
-    fn pack_rejects_password_for_non_zipr_formats() {
+    fn pack_rejects_password_for_unsupported_formats() {
         for format in [
-            OutFormat::Zip,
-            OutFormat::SevenZ,
             OutFormat::Tar,
             OutFormat::TarZst,
             OutFormat::TarGz,
             OutFormat::TarXz,
             OutFormat::TarBz2,
+            OutFormat::Gz,
+            OutFormat::Xz,
+            OutFormat::Bz2,
+            OutFormat::Zst,
+            OutFormat::Br,
+            OutFormat::Lz4,
         ] {
             for pw in [Some("secret".to_string()), Some(String::new())] {
                 assert!(
-                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, Some(3), false).is_err(),
+                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, Some(3), false, true)
+                        .is_err(),
                     "must reject password for {:?}",
                     format.label()
                 );
             }
         }
+        for format in [OutFormat::Zip, OutFormat::SevenZ] {
+            assert!(
+                build_pack_format(
+                    format,
+                    ZiprCodecChoice::Zstd,
+                    Some(String::new()),
+                    Some(5),
+                    false,
+                    true
+                )
+                .is_err(),
+                "must reject empty password for {}",
+                format.label()
+            );
+        }
     }
 
     #[test]
-    fn pack_accepts_password_for_zipr_and_none_for_all() {
+    fn pack_accepts_password_for_zipr_and_sevenz_and_none_for_all() {
         let zipr = build_pack_format(
             OutFormat::Zipr,
             ZiprCodecChoice::Zstd,
             Some("secret".into()),
             Some(3),
             false,
+            true,
         )
         .unwrap();
         match zipr {
@@ -809,6 +1320,41 @@ mod tests {
             _ => panic!("expected Zipr pack format"),
         }
 
+        let zp = build_pack_format(
+            OutFormat::Zip,
+            ZiprCodecChoice::Zstd,
+            Some("secret".into()),
+            Some(6),
+            false,
+            true,
+        )
+        .unwrap();
+        match zp {
+            PackFormat::ZipWithOptions(opts) => {
+                assert_eq!(opts.password.as_deref(), Some("secret"));
+                assert_eq!(opts.level, 6);
+            }
+            _ => panic!("expected ZipWithOptions pack format"),
+        }
+
+        let sz = build_pack_format(
+            OutFormat::SevenZ,
+            ZiprCodecChoice::Zstd,
+            Some("secret".into()),
+            Some(9),
+            false,
+            true,
+        )
+        .unwrap();
+        match sz {
+            PackFormat::SevenZWithOptions(opts) => {
+                assert_eq!(opts.password.as_deref(), Some("secret"));
+                assert_eq!(opts.level, 9);
+                assert!(opts.encrypt_header);
+            }
+            _ => panic!("expected SevenZWithOptions pack format"),
+        }
+
         for format in [
             OutFormat::Zipr,
             OutFormat::Zip,
@@ -818,13 +1364,35 @@ mod tests {
             OutFormat::TarGz,
             OutFormat::TarXz,
             OutFormat::TarBz2,
+            OutFormat::Gz,
+            OutFormat::Xz,
+            OutFormat::Bz2,
+            OutFormat::Zst,
+            OutFormat::Br,
+            OutFormat::Lz4,
         ] {
             assert!(
-                build_pack_format(format, ZiprCodecChoice::Lz4, None, Some(5), true).is_ok(),
+                build_pack_format(format, ZiprCodecChoice::Lz4, None, Some(5), true, true).is_ok(),
                 "must accept no password for {:?}",
                 format.label()
             );
         }
+    }
+
+    #[test]
+    fn infers_compound_and_single_stream_formats() {
+        assert_eq!(infer_out_format(Path::new("a.tar.gz")).label(), "tar.gz");
+        assert_eq!(infer_out_format(Path::new("a.tar.xz")).label(), "tar.xz");
+        assert_eq!(infer_out_format(Path::new("a.tar.bz2")).label(), "tar.bz2");
+        assert_eq!(infer_out_format(Path::new("a.tar.zst")).label(), "tar.zst");
+        assert_eq!(infer_out_format(Path::new("a.gz")).label(), "gz");
+        assert_eq!(infer_out_format(Path::new("a.xz")).label(), "xz");
+        assert_eq!(infer_out_format(Path::new("a.bz2")).label(), "bz2");
+        assert_eq!(infer_out_format(Path::new("a.zst")).label(), "zst");
+        assert_eq!(infer_out_format(Path::new("a.br")).label(), "br");
+        assert_eq!(infer_out_format(Path::new("a.lz4")).label(), "lz4");
+        assert_eq!(infer_out_format(Path::new("a.7z")).label(), "7z");
+        assert_eq!(infer_out_format(Path::new("a.zip")).label(), "zip");
     }
 
     #[test]
@@ -844,6 +1412,31 @@ mod tests {
         assert!(!multi_line.contains('\x1b'));
         assert!(!multi_line.contains('\u{009D}'));
         assert!(multi_line.contains("\\x1b[2Jclear?"));
+    }
+
+    #[test]
+    fn expands_listfiles_ignoring_blanks_and_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lf = tmp.path().join("include.txt");
+        std::fs::write(
+            &lf,
+            "# comment line\n\n  src/main.rs  \ndocs/my file with spaces.md\n# trailing\n",
+        )
+        .unwrap();
+        let expanded = super::expand_listfile_args(&[
+            "direct/a.txt".into(),
+            format!("@{}", lf.display()),
+        ])
+        .unwrap();
+        assert_eq!(
+            expanded,
+            vec![
+                "direct/a.txt",
+                "src/main.rs",
+                "docs/my file with spaces.md",
+            ]
+        );
+        assert!(super::expand_listfile_args(&["@".into()]).is_err());
     }
 }
 

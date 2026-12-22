@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zipr_codecs::CodecBenchRow;
 use zipr_core::{
@@ -14,7 +15,6 @@ pub enum SortColumn {
     Name,
     Size,
     Packed,
-    Ratio,
     Codec,
 }
 
@@ -65,12 +65,16 @@ pub struct WorkbenchModel {
     pub sort_asc: bool,
     pub filtered_entries: Vec<VfsEntry>,
     pub selected_entry_id: Option<u64>,
+    pub selected_ids: HashSet<u64>,
     pub preview: Option<PreviewKind>,
     pub password: Option<String>,
+    pub password_modal_open: bool,
+    pub password_draft: String,
     pub status_banner: String,
     pub command_palette_open: bool,
     pub search_focused: bool,
     pub is_busy: bool,
+    pub cancel_flag: Arc<AtomicBool>,
     pub conflict_policy: ConflictPolicy,
     pub source_path: Option<PathBuf>,
     pub benchmark_rows: Vec<CodecBenchRow>,
@@ -94,12 +98,16 @@ impl WorkbenchModel {
             sort_asc: true,
             filtered_entries: Vec::new(),
             selected_entry_id: None,
+            selected_ids: HashSet::new(),
             preview: None,
             password: None,
+            password_modal_open: false,
+            password_draft: String::new(),
             status_banner: "Ready — drop or open any archive, disk image, or installer".into(),
             command_palette_open: false,
             search_focused: false,
             is_busy: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             conflict_policy: ConflictPolicy::Skip,
             source_path: None,
             benchmark_rows: Vec::new(),
@@ -119,15 +127,18 @@ impl WorkbenchModel {
         self.mount_stack = Some(VfsMountStack::new(container));
         self.current_dir.clear();
         self.search_query.clear();
+        self.selected_ids.clear();
         self.rebuild_virtual_dirs();
         self.refresh_rows();
         self.select_first_visible();
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn dive_into_entry(&mut self, entry: &VfsEntry) -> zipr_core::Result<()> {
         if entry.is_dir {
             self.current_dir = entry.path.trim_end_matches('/').to_string();
+            self.selected_ids.clear();
             self.refresh_rows();
             self.select_first_visible();
             return Ok(());
@@ -148,6 +159,7 @@ impl WorkbenchModel {
         }
         self.current_dir.clear();
         self.search_query.clear();
+        self.selected_ids.clear();
         self.rebuild_virtual_dirs();
         self.refresh_rows();
         self.select_first_visible();
@@ -158,6 +170,7 @@ impl WorkbenchModel {
         if let Some(stack) = &mut self.mount_stack {
             stack.pop_to(depth);
             self.current_dir.clear();
+            self.selected_ids.clear();
             self.rebuild_virtual_dirs();
             self.refresh_rows();
             self.select_first_visible();
@@ -195,10 +208,6 @@ impl WorkbenchModel {
                 SortColumn::Name => ea.name.to_ascii_lowercase().cmp(&eb.name.to_ascii_lowercase()),
                 SortColumn::Size => ea.size.cmp(&eb.size),
                 SortColumn::Packed => ea.packed_size.cmp(&eb.packed_size),
-                SortColumn::Ratio => ea
-                    .compression_ratio()
-                    .partial_cmp(&eb.compression_ratio())
-                    .unwrap_or(std::cmp::Ordering::Equal),
                 SortColumn::Codec => ea.codec.label().cmp(eb.codec.label()),
             };
             if asc { ord } else { ord.reverse() }
@@ -253,6 +262,94 @@ impl WorkbenchModel {
     }
 
 
+    pub fn toggle_select_entry(&mut self, entry_id: u64) {
+        if !self.selected_ids.insert(entry_id) {
+            self.selected_ids.remove(&entry_id);
+        }
+        self.select_entry(entry_id);
+    }
+
+    pub fn select_all_visible(&mut self) {
+        self.selected_ids = self.filtered_entries.iter().map(|e| e.id).collect();
+        if let Some(first) = self.filtered_entries.first() {
+            self.selected_entry_id = Some(first.id);
+        }
+        self.status_banner = format!("Selected {} entries", self.selected_ids.len());
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+    }
+
+    /// Returns concrete container entry IDs when multi-selection (>1 or explicit subset) is active,
+    /// filtering out synthesized virtual directories so extraction never targets phantom IDs.
+    pub fn selected_extract_ids(&self) -> Option<Vec<u64>> {
+        if self.selected_ids.is_empty() {
+            return None;
+        }
+        let container = self.mount_stack.as_ref()?.current();
+        let valid_ids: HashSet<u64> = container.entries().iter().map(|e| e.id).collect();
+        let mut ids: Vec<u64> = self
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| valid_ids.contains(id))
+            .collect();
+        ids.sort_unstable();
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    /// Allocates a fresh cooperative cancellation token for a new background extraction job.
+    pub fn begin_cancel_token(&mut self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = token.clone();
+        token
+    }
+
+    /// Signals any active background extraction to stop cleanly at its next checkpoint.
+    pub fn request_cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.status_banner = "Cancellation requested…".into();
+    }
+
+    /// Applies the password from `password_draft` (zeroizing and clearing the draft) and refreshes the active preview.
+    pub fn apply_password_draft(&mut self) {
+        use zeroize::Zeroize;
+        let mut next = std::mem::take(&mut self.password_draft);
+        self.password_draft.zeroize();
+        if let Some(mut old) = self.password.take() {
+            old.zeroize();
+        }
+        if next.is_empty() {
+            next.zeroize();
+            self.password = None;
+        } else {
+            self.password = Some(next);
+        }
+        self.password_modal_open = false;
+        self.status_banner = if self.password.is_some() {
+            "Password set for current session".into()
+        } else {
+            "Password cleared".into()
+        };
+        if let Some(id) = self.selected_entry_id {
+            self.select_entry(id);
+        }
+    }
+
+    pub fn clear_password(&mut self) {
+        use zeroize::Zeroize;
+        self.password_draft.zeroize();
+        if let Some(mut old) = self.password.take() {
+            old.zeroize();
+        }
+        self.password_modal_open = false;
+        self.status_banner = "Password cleared".into();
+        if let Some(id) = self.selected_entry_id {
+            self.select_entry(id);
+        }
+    }
+
     pub fn cycle_conflict_policy(&mut self) {
         self.conflict_policy = match self.conflict_policy {
             ConflictPolicy::Skip => ConflictPolicy::Overwrite,
@@ -306,6 +403,7 @@ impl WorkbenchModel {
         }
         self.current_dir.clear();
         self.search_query.clear();
+        self.selected_ids.clear();
         self.rebuild_virtual_dirs();
         self.refresh_rows();
         self.select_first_visible();
@@ -394,5 +492,62 @@ mod tests {
             model.default_extract_dir(),
             PathBuf::from("/tmp/samples/photos")
         );
+    }
+
+    #[test]
+    fn multiselect_cancel_token_and_password_state_work_cleanly() {
+        let bytes = encode_zipr_bytes(
+            &[
+                ZiprInputFile {
+                    vfs_path: "sub/a.txt".into(),
+                    is_dir: false,
+                    modified_unix: None,
+                    permissions: None,
+                    data: b"alpha".to_vec(),
+                },
+                ZiprInputFile {
+                    vfs_path: "b.txt".into(),
+                    is_dir: false,
+                    modified_unix: None,
+                    permissions: None,
+                    data: b"beta".to_vec(),
+                },
+            ],
+            &ZiprPackOptions::default(),
+        )
+        .unwrap();
+
+        let mut model = WorkbenchModel::new();
+        model
+            .open_source(ArchiveSource::from_bytes("ms.zipr", bytes))
+            .unwrap();
+
+        // Select all at root (includes synthesized `sub` dir + `b.txt`); extract IDs omit virtual dir.
+        model.select_all_visible();
+        assert_eq!(model.selected_ids.len(), 2);
+        let extract_ids = model.selected_extract_ids().unwrap();
+        assert_eq!(extract_ids.len(), 1);
+
+        let b_id = extract_ids[0];
+        model.toggle_select_entry(b_id);
+        assert!(model.selected_extract_ids().is_none());
+        model.clear_selection();
+        assert!(model.selected_ids.is_empty());
+
+        // Cooperative cancel token flips cleanly and resets on next job.
+        let tok1 = model.begin_cancel_token();
+        assert!(!tok1.load(Ordering::Relaxed));
+        model.request_cancel();
+        assert!(tok1.load(Ordering::Relaxed));
+        let tok2 = model.begin_cancel_token();
+        assert!(!tok2.load(Ordering::Relaxed));
+
+        // Password draft applies and clears without retaining draft text.
+        model.password_draft = "hunter2".into();
+        model.apply_password_draft();
+        assert_eq!(model.password.as_deref(), Some("hunter2"));
+        assert!(model.password_draft.is_empty());
+        model.clear_password();
+        assert!(model.password.is_none());
     }
 }

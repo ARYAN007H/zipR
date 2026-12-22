@@ -6,15 +6,18 @@ pub use codecs::{
     CodecBenchRow, ZstdBulkCompressor, ZstdBulkDecompressor, compress_bytes, compress_gzip, compress_lz4_block_into,
     compress_raw_deflate, compress_raw_deflate_into, compress_zstd_into, compress_zstd_with,
     decompress_bytes, decompress_gzip, decompress_lz4_into, decompress_raw_deflate, decompress_raw_deflate_into,
-    decompress_raw_lzma2, decompress_zlib, decompress_zstd_into, decompress_zstd_with,
-    run_live_benchmark,
+    decompress_raw_lzma2, decompress_zlib, decompress_zstd_into, decompress_zstd_single_frame,
+    decompress_zstd_with, run_live_benchmark,
 };
 pub use crypto::{
-    ZIPR_V2_ARGON2_M_COST_KIB, ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys,
-    blake2sp_hash, blake3_hash, crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad,
-    decrypt_xchacha20, decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params,
-    derive_rar5_keys, derive_zipr_v2_subkeys, encrypt_aes256_cbc_nopad, encrypt_xchacha20,
-    encrypt_xchacha20_aad, fill_csprng, rar5_hash_mac_blake2sp, rar5_hash_mac_crc32, sha256_hash,
+    Blake2spHasher, Crc64Hasher, DigestSet, WinZipAes256Encryptor, ZIPR_V2_ARGON2_M_COST_KIB,
+    ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys, blake2sp_hash, blake3_hash,
+    crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad, decrypt_xchacha20,
+    decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params, derive_rar5_keys,
+    derive_zipr_v2_subkeys, encrypt_aes256_cbc_nopad, encrypt_xchacha20, encrypt_xchacha20_aad,
+    fill_csprng, hash_reader_all, hash_reader_single, hex_lower, rar5_hash_mac_blake2sp,
+    rar5_hash_mac_crc32, HashAlgorithm,
+    sha1_hash, sha256_hash,
 };
 pub use filters::{
     decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta, decode_ms_szdd,

@@ -65,9 +65,9 @@ mod tests {
                 FormatSupport::IdentifyOnly => identify_only += 1,
             }
         }
-        assert_eq!(full, 6);
-        assert_eq!(extract_only, 34);
-        assert_eq!(identify_only, 19);
+        assert_eq!(full, 10);
+        assert_eq!(extract_only, 32);
+        assert_eq!(identify_only, 17);
     }
 
     #[test]

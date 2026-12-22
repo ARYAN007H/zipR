@@ -2363,6 +2363,23 @@ impl SplitVolumeContainer {
             .is_some()
     }
 
+    /// Returns `true` when `first_path` is a `.001` volume and a non-symlink sibling `.002` exists.
+    pub fn has_multiple_volumes(first_path: &Path) -> bool {
+        let Some((base, width)) = first_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_first_split_name)
+        else {
+            return false;
+        };
+        let parent = first_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let second_path = parent.join(format!("{base}.{:0width$}", 2));
+        fs::symlink_metadata(&second_path).is_ok_and(|m| m.file_type().is_file())
+    }
+
     pub fn open_path(first_path: &Path) -> Result<Self> {
         let (inner_name, volumes, total_size) = discover_split_volumes(first_path)?;
         let source_name = first_path

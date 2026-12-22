@@ -701,10 +701,6 @@ pub fn open_or_replace_safe_file(target: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Atomically opens a destination file according to `ConflictPolicy`, returning both the open
-/// handle and the exact path opened (which differs from `target` under `ConflictPolicy::Rename`).
-/// Callers can safely unlink the returned path on mid-stream write/checksum errors.
-#[inline]
 /// Returns the process umask on Linux without mutating process state (thread-safe).
 #[cfg(target_os = "linux")]
 #[inline]
