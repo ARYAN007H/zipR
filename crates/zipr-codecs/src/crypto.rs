@@ -115,6 +115,37 @@ pub fn sha1_hash(data: &[u8]) -> [u8; 20] {
     hasher.finalize().into()
 }
 
+/// Incremental streaming SHA-1 / SHA-256 hasher for container checksum verification
+/// without buffering whole files in memory.
+pub enum StreamingDigest {
+    Sha1(sha1::Sha1),
+    Sha256(sha2::Sha256),
+}
+
+impl StreamingDigest {
+    pub fn sha1() -> Self {
+        Self::Sha1(<sha1::Sha1 as sha1::Digest>::new())
+    }
+
+    pub fn sha256() -> Self {
+        Self::Sha256(<sha2::Sha256 as sha2::Digest>::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha1(h) => sha1::Digest::update(h, data),
+            Self::Sha256(h) => sha2::Digest::update(h, data),
+        }
+    }
+
+    pub fn finalize_hex(self) -> String {
+        match self {
+            Self::Sha1(h) => hex_lower(&sha1::Digest::finalize(h)),
+            Self::Sha256(h) => hex_lower(&sha2::Digest::finalize(h)),
+        }
+    }
+}
+
 /// Complete digest bundle produced by a single streaming pass (`zipr hash`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DigestSet {

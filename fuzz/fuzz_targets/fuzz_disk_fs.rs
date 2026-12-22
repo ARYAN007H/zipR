@@ -8,9 +8,12 @@ const NAMES: &[&str] = &[
     "fuzz.iso",
     "fuzz.simg",
     "fuzz.vhd",
+    "fuzz.vhdx",
     "fuzz.qcow2",
     "fuzz.vdi",
     "fuzz.ntfs",
+    "fuzz.sqfs",
+    "fuzz.ext4",
     "fuzz.img",
 ];
 

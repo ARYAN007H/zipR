@@ -1,8 +1,11 @@
 pub mod core_archives;
 pub mod detect;
 pub mod disk_fs;
+pub mod extfs;
 pub mod installers;
 pub mod mutate;
+pub mod squashfs;
+pub mod xar;
 pub mod zip_writer;
 
 use std::collections::HashSet;
@@ -122,6 +125,9 @@ impl ZiprRegistry {
             | FormatId::Split => Ok(Arc::new(core_archives::SingleStreamContainer::open(
                 format, source,
             )?)),
+            FormatId::SquashFs => Ok(Arc::new(squashfs::SquashFsContainer::open(source)?)),
+            FormatId::Ext => Ok(Arc::new(extfs::ExtFsContainer::open(source)?)),
+            FormatId::Xar => Ok(Arc::new(xar::XarContainer::open(source)?)),
             FormatId::Wim
             | FormatId::Cab
             | FormatId::Chm
@@ -133,7 +139,6 @@ impl ZiprRegistry {
             | FormatId::Cpio
             | FormatId::Arj
             | FormatId::Lzh
-            | FormatId::Xar
             | FormatId::Mslz
             | FormatId::Ihex
             | FormatId::Swf
@@ -151,10 +156,8 @@ impl ZiprRegistry {
             | FormatId::Apm
             | FormatId::Fat
             | FormatId::Ntfs
-            | FormatId::Ext
             | FormatId::Hfs
             | FormatId::Apfs
-            | FormatId::SquashFs
             | FormatId::CramFs
             | FormatId::Dmg
             | FormatId::Sparse
@@ -3745,17 +3748,13 @@ mod chaos_and_security_tests {
         nsis[512 + 4..512 + 20].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
 
         let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
-            ("disk.ext4", FormatId::Ext, ext),
-            ("disk.sqfs", FormatId::SquashFs, squashfs),
             ("install.wim", FormatId::Wim, wim),
             ("help.chm", FormatId::Chm, chm),
-            ("pkg.xar", FormatId::Xar, xar),
             ("disk.dmg", FormatId::Dmg, dmg),
             ("disc.udf", FormatId::Udf, udf),
             ("disk.hfs", FormatId::Hfs, hfs),
             ("disk.apfs", FormatId::Apfs, apfs),
             ("disk.cramfs", FormatId::CramFs, cramfs),
-            ("disk.vhdx", FormatId::Vhdx, vhdx),
             ("disk.vmdk", FormatId::Vmdk, vmdk),
             ("fw.fd", FormatId::Uefi, uefi),
             ("boot.avb", FormatId::Avb, avb),
@@ -3763,7 +3762,7 @@ mod chaos_and_security_tests {
             ("super.img", FormatId::Lp, lp),
             ("setup.exe", FormatId::Nsis, nsis),
         ];
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 13);
         for (name, expected, bytes) in cases {
             let detected = detect_format(&bytes, Some(name)).unwrap();
             assert_eq!(
@@ -3778,6 +3777,23 @@ mod chaos_and_security_tests {
             assert!(
                 matches!(err, ZiprError::UnsupportedFormat(_)),
                 "{name} returned {err:?} instead of UnsupportedFormat"
+            );
+        }
+
+        // Promoted Wave 22B formats are ExtractOnly and reject truncated headers cleanly.
+        for (name, expected, bytes) in [
+            ("disk.ext4", FormatId::Ext, ext),
+            ("disk.sqfs", FormatId::SquashFs, squashfs),
+            ("pkg.xar", FormatId::Xar, xar),
+            ("disk.vhdx", FormatId::Vhdx, vhdx),
+        ] {
+            let detected = detect_format(&bytes, Some(name)).unwrap();
+            assert_eq!(detected, expected);
+            assert_eq!(expected.support(), FormatSupport::ExtractOnly);
+            assert!(
+                reg.open_source(ArchiveSource::from_bytes(name, bytes), None)
+                    .is_err(),
+                "{name} truncated stub must return Err"
             );
         }
 
