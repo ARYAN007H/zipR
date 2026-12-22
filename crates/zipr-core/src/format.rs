@@ -173,9 +173,16 @@ pub struct FormatDescriptor {
 impl FormatId {
     pub fn support(self) -> FormatSupport {
         match self {
-            Self::Zipr | Self::SevenZ | Self::Zip | Self::Tar | Self::Gzip | Self::Zstd => {
-                FormatSupport::Full
-            }
+            Self::Zipr
+            | Self::SevenZ
+            | Self::Zip
+            | Self::Tar
+            | Self::Gzip
+            | Self::Zstd
+            | Self::Xz
+            | Self::Bzip2
+            | Self::Brotli
+            | Self::Lz4 => FormatSupport::Full,
             Self::Wim
             | Self::Chm
             | Self::Nsis
@@ -188,18 +195,12 @@ impl FormatId {
             | Self::SquashFs
             | Self::CramFs
             | Self::Vhdx
-            | Self::Vdi
             | Self::Vmdk
-            | Self::Qcow2
             | Self::Uefi
             | Self::Avb
             | Self::Lvm
             | Self::Lp => FormatSupport::IdentifyOnly,
-            Self::Xz
-            | Self::Lzma
-            | Self::Bzip2
-            | Self::Brotli
-            | Self::Lz4
+            Self::Lzma
             | Self::CompressZ
             | Self::Base64
             | Self::Split
@@ -228,7 +229,9 @@ impl FormatId {
             | Self::Apm
             | Self::Fat
             | Self::Ntfs
-            | Self::Vhd => FormatSupport::ExtractOnly,
+            | Self::Vhd
+            | Self::Qcow2
+            | Self::Vdi => FormatSupport::ExtractOnly,
         }
     }
 
@@ -871,7 +874,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: VDI header signature detection; extraction not yet implemented",
+                notes: "Dynamic and fixed VirtualBox VDI v1.1 disk image extraction (zero-filled sparse blocks)",
             },
             Self::Vmdk => FormatDescriptor {
                 id: self,
@@ -895,7 +898,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: QCOW2 QFI signature detection; extraction not yet implemented",
+                notes: "QEMU QCOW2 v2/v3 extraction (raw, zero, Deflate/Zstd compressed clusters)",
             },
             Self::Uefi => FormatDescriptor {
                 id: self,

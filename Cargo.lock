@@ -3758,16 +3758,6 @@ dependencies = [
 
 [[package]]
 name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
@@ -4526,7 +4516,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "hkdf",
- "md-5 0.11.0",
+ "md-5",
  "num",
  "num-bigint-dig",
  "pbkdf2 0.13.0",
@@ -8122,6 +8112,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "syntect",
+ "zeroize",
  "zipr-codecs",
  "zipr-core",
  "zipr-format",
@@ -8133,7 +8124,10 @@ name = "zipr-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
+ "crc32fast",
+ "rayon",
  "serde_json",
  "tempfile",
  "zipr-codecs",
@@ -8159,9 +8153,7 @@ dependencies = [
  "hmac 0.12.1",
  "lz4_flex",
  "lzma-rust2 0.26.1",
- "md-5 0.10.6",
  "pbkdf2 0.12.2",
- "ppmd-rust",
  "rayon",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -8176,7 +8168,6 @@ dependencies = [
 name = "zipr-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "blake3",
  "crc32fast",
  "flume",
@@ -8187,7 +8178,6 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
- "walkdir",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 zipr-core = { path = "../crates/zipr-core" }
+zipr-codecs = { path = "../crates/zipr-codecs" }
 zipr-format = { path = "../crates/zipr-format" }
 zipr-rar = { path = "../crates/zipr-rar" }
 zipr-formats = { path = "../crates/zipr-formats" }
@@ -45,6 +46,27 @@ bench = false
 [[bin]]
 name = "fuzz_disk_fs"
 path = "fuzz_targets/fuzz_disk_fs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_core_archives"
+path = "fuzz_targets/fuzz_core_archives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rar4"
+path = "fuzz_targets/fuzz_rar4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_filters_crypto"
+path = "fuzz_targets/fuzz_filters_crypto.rs"
 test = false
 doc = false
 bench = false

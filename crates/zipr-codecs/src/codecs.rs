@@ -65,7 +65,7 @@ pub fn decompress_raw_deflate_into(
         let growth_cap = cap.min(MAX_DECOMPRESS_LIMIT);
         dec.reset(false);
         let mut in_off = 0usize;
-        let mut last_status = Status::Ok;
+        let mut last_status;
         let mut used_pad = false;
         loop {
             let prev_in = dec.total_in();
@@ -315,6 +315,20 @@ pub fn decompress_lz4_into(
             return Err(ZiprError::Codec {
                 codec: "LZ4".into(),
                 message: format!("decompressed output exceeds safety limit ({MAX_DECOMPRESS_LIMIT} bytes)"),
+            });
+        }
+        let max_plausible = block_input
+            .len()
+            .saturating_mul(256)
+            .saturating_add(4096)
+            .min(MAX_DECOMPRESS_LIMIT);
+        if exp > max_plausible {
+            return Err(ZiprError::Codec {
+                codec: "LZ4".into(),
+                message: format!(
+                    "claimed ZRL4 block size ({exp} bytes) exceeds plausible bound ({max_plausible} bytes from {} compressed bytes)",
+                    block_input.len()
+                ),
             });
         }
         if out.len() < exp {
@@ -568,6 +582,27 @@ pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8
             message: "compression not supported for this codec".into(),
         }),
     }
+}
+
+/// Decompress exactly one Zstd frame, ignoring any trailing padding bytes after the frame ends.
+/// Useful for container formats (such as QCOW2 v3) that store only a sector-rounded upper bound.
+pub fn decompress_zstd_single_frame(
+    input: &[u8],
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>> {
+    let cap = bounded_prealloc(input.len(), expected_size);
+    let limit = expected_size
+        .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
+        .unwrap_or(MAX_DECOMPRESS_LIMIT);
+    let mut out = Vec::with_capacity(cap);
+    let dec = zstd::stream::read::Decoder::new(input)
+        .map_err(|e| ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: e.to_string(),
+        })?
+        .single_frame();
+    read_to_end_bounded(dec, &mut out, "Zstd", limit)?;
+    Ok(out)
 }
 
 pub fn decompress_bytes(
@@ -901,5 +936,15 @@ mod security_tests {
         gz[11] = bytes[1];
         assert_eq!(parse_rfc1952_header(&gz), Some(12));
         assert_eq!(decompress_gzip(&gz).unwrap(), b"hello fhcrc");
+    }
+
+    #[test]
+    fn zrl4_rejects_impossible_claimed_size_before_allocating() {
+        let mut payload = Vec::from(ZIPR_LZ4_BLOCK_MAGIC);
+        payload.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+        let mut out = Vec::new();
+        let err = decompress_lz4_into(&payload, Some(1024 * 1024), &mut out).unwrap_err();
+        assert!(err.to_string().contains("plausible bound"), "{err}");
+        assert_eq!(out.capacity(), 0, "buffer must not be allocated on rejected ZRL4");
     }
 }

@@ -2,6 +2,7 @@ pub mod core_archives;
 pub mod detect;
 pub mod disk_fs;
 pub mod installers;
+pub mod mutate;
 pub mod zip_writer;
 
 use std::collections::HashSet;
@@ -27,6 +28,10 @@ use zipr_format::{ZiprContainer, ZiprPackOptions, ZiprPackStats};
 use zipr_rar::open_rar_with_password;
 
 pub use detect::{detect_format, is_extractable_nested_archive};
+pub use mutate::{
+    MutateOptions, MutateSummary, delete_archive_entries, rename_archive_entries,
+    update_archive_entries,
+};
 
 #[derive(Default)]
 pub struct ZiprRegistry;
@@ -35,7 +40,8 @@ impl ZiprRegistry {
     pub fn open_path(&self, path: &Path, password: Option<&str>) -> Result<Arc<dyn ArchiveContainer>> {
         let source = ArchiveSource::open_file(path)?;
         if core_archives::SplitVolumeContainer::is_first_volume_path(path)
-            && detect_format(source.as_bytes(), Some(source.name()))? == FormatId::Split
+            && (core_archives::SplitVolumeContainer::has_multiple_volumes(path)
+                || detect_format(source.as_bytes(), Some(source.name()))? == FormatId::Split)
         {
             return Ok(Arc::new(core_archives::SplitVolumeContainer::open_path(path)?));
         }
@@ -1937,21 +1943,307 @@ fn looks_like_archive_ext(name: &str) -> bool {
     )
 }
 
+/// Options for packing `.7z` archives (LZMA2 compression level + optional AES-256 encryption).
+#[derive(Debug, Clone)]
+pub struct SevenZPackOptions {
+    pub level: u32,
+    pub password: Option<String>,
+    pub encrypt_header: bool,
+}
+
+impl Default for SevenZPackOptions {
+    fn default() -> Self {
+        Self {
+            level: 5,
+            password: None,
+            encrypt_header: true,
+        }
+    }
+}
+
+/// Options for packing `.zip` archives (supports WinZip AE-2 AES-256 encryption).
+#[derive(Debug, Clone)]
+pub struct ZipPackOptions {
+    pub level: u32,
+    pub password: Option<String>,
+}
+
+impl Default for ZipPackOptions {
+    fn default() -> Self {
+        Self {
+            level: 6,
+            password: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PackFormat {
     Zipr(ZiprPackOptions),
     Zip(u32),
+    ZipWithOptions(ZipPackOptions),
     SevenZ,
+    SevenZWithOptions(SevenZPackOptions),
     Tar,
     TarZstd(u32),
     TarGz(u32),
     TarXz(u32),
     TarBz2(u32),
+    Gzip(u32),
+    Xz(u32),
+    Bz2(u32),
+    Zstd(u32),
+    Brotli(u32),
+    Lz4,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Match a normalized VFS path against a glob pattern (`*`, `**`, `?`, or dir prefix).
+///
+/// Uses an iterative DP matcher so adversarial patterns cannot trigger exponential backtracking.
+/// Patterns without `/` also match against the entry's basename (matching 7-Zip `-xr!` ergonomics).
+pub fn matches_glob(pattern: &str, path: &str) -> bool {
+    let raw_pat = normalize_vfs_path(pattern.trim());
+    let norm_path = normalize_vfs_path(path);
+    if raw_pat.is_empty() {
+        return false;
+    }
+    let pat_trimmed = raw_pat.trim_end_matches('/');
+    if norm_path == pat_trimmed
+        || norm_path
+            .strip_prefix(pat_trimmed)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    if glob_dp(pat_trimmed, &norm_path) {
+        return true;
+    }
+    if !pat_trimmed.contains('/') {
+        let base = norm_path.rsplit('/').next().unwrap_or(&norm_path);
+        return glob_dp(pat_trimmed, base);
+    }
+    false
+}
+
+fn glob_dp(pattern: &str, text: &str) -> bool {
+    // Collapse `**/` segments via a single-pass token representation.
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Char(char),
+        AnyOne,      // `?` (non-`/`)
+        AnySeg,      // `*` (non-`/`)
+        AnyAll,      // `**` (any chars including `/`)
+        AnyDirOpt,   // `**/` (zero or more dir segments)
+    }
+
+    let pchars: Vec<char> = pattern.chars().collect();
+    let mut toks = Vec::with_capacity(pchars.len());
+    let mut i = 0;
+    while i < pchars.len() {
+        if pchars[i] == '*' {
+            if i + 1 < pchars.len() && pchars[i + 1] == '*' {
+                while i + 1 < pchars.len() && pchars[i + 1] == '*' {
+                    i += 1;
+                }
+                if i + 1 < pchars.len() && pchars[i + 1] == '/' {
+                    toks.push(Tok::AnyDirOpt);
+                    i += 2;
+                } else {
+                    toks.push(Tok::AnyAll);
+                    i += 1;
+                }
+            } else {
+                toks.push(Tok::AnySeg);
+                i += 1;
+            }
+        } else if pchars[i] == '?' {
+            toks.push(Tok::AnyOne);
+            i += 1;
+        } else {
+            toks.push(Tok::Char(pchars[i]));
+            i += 1;
+        }
+    }
+
+    let tchars: Vec<char> = text.chars().collect();
+    let n = tchars.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in toks {
+        next.fill(false);
+        match tok {
+            Tok::AnyAll | Tok::AnyDirOpt => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    if seen {
+                        if matches!(tok, Tok::AnyAll)
+                            || j == 0
+                            || tchars[j - 1] == '/'
+                        {
+                            next[j] = true;
+                        }
+                    }
+                }
+                // `**/` may also match zero directories (staying at the same position j).
+                if matches!(tok, Tok::AnyDirOpt) {
+                    for j in 0..=n {
+                        if dp[j] {
+                            next[j] = true;
+                        }
+                    }
+                }
+            }
+            Tok::AnySeg => {
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                    } else if j > 0 && next[j - 1] && tchars[j - 1] != '/' {
+                        next[j] = true;
+                    }
+                }
+            }
+            Tok::AnyOne => {
+                for j in 0..n {
+                    if dp[j] && tchars[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Char(c) => {
+                for j in 0..n {
+                    if dp[j] && tchars[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
+}
+
+/// Parse a human-friendly volume size spec (e.g. `100m`, `64MiB`, `1g`, `512k`, `4096`).
+pub fn parse_volume_size(spec: &str) -> Result<u64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ZiprError::Codec {
+            codec: "split".into(),
+            message: "volume size cannot be empty".into(),
+        });
+    }
+    let split_at = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..split_at];
+    let suffix = trimmed[split_at..].trim().to_ascii_lowercase();
+    let value: u64 = num_str.parse().map_err(|_| ZiprError::Codec {
+        codec: "split".into(),
+        message: format!("invalid volume size number in '{spec}'"),
+    })?;
+    let mult: u64 = match suffix.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => {
+            return Err(ZiprError::Codec {
+                codec: "split".into(),
+                message: format!("unknown volume size suffix '{suffix}' in '{spec}' (use b/k/m/g)"),
+            });
+        }
+    };
+    let bytes = value.checked_mul(mult).ok_or_else(|| ZiprError::Codec {
+        codec: "split".into(),
+        message: format!("volume size overflow in '{spec}'"),
+    })?;
+    if bytes == 0 {
+        return Err(ZiprError::Codec {
+            codec: "split".into(),
+            message: "volume size must be greater than zero".into(),
+        });
+    }
+    Ok(bytes)
+}
+
+const MAX_SPLIT_VOLUMES: u64 = 99_999;
+
+/// Split an archive file into consecutive `.001`, `.002`, ... volumes compatible with `SplitVolumeContainer`.
+///
+/// If the file is already `<= volume_size`, leaves it untouched and returns `[path]`.
+/// Removes the unsplit source file only after all volumes are written and flushed; cleans up partial volumes on failure.
+pub fn split_file_into_volumes(path: &Path, volume_size: u64) -> Result<Vec<PathBuf>> {
+    if volume_size == 0 {
+        return Err(ZiprError::Codec {
+            codec: "split".into(),
+            message: "volume size must be greater than zero".into(),
+        });
+    }
+    let total_len = fs::metadata(path)?.len();
+    if total_len <= volume_size {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let num_parts = total_len.div_ceil(volume_size);
+    if num_parts > MAX_SPLIT_VOLUMES {
+        return Err(ZiprError::Codec {
+            codec: "split".into(),
+            message: format!(
+                "splitting {total_len} bytes into {volume_size}-byte volumes requires {num_parts} parts (max {MAX_SPLIT_VOLUMES})"
+            ),
+        });
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| ZiprError::CorruptHeader("invalid archive filename for splitting".into()))?;
+    let width = num_parts.to_string().len().max(3);
+
+    let mut created: Vec<PathBuf> = Vec::with_capacity((num_parts as usize).min(1024));
+    let res = (|| -> Result<()> {
+        let mut reader = BufReader::with_capacity(256 * 1024, fs::File::open(path)?);
+        let mut buf = vec![0u8; 256 * 1024];
+        for idx in 1..=num_parts {
+            let vol_path = parent.join(format!("{base_name}.{idx:0width$}"));
+            let file = open_or_replace_safe_file(&vol_path)?
+                .ok_or_else(|| ZiprError::PathTraversal(vol_path.clone()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            created.push(vol_path);
+            let mut remaining = volume_size;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let n = reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                remaining -= n as u64;
+            }
+            writer.flush()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        for p in &created {
+            let _ = fs::remove_file(p);
+        }
+        return Err(err);
+    }
+
+    fs::remove_file(path)?;
+    Ok(created)
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PackOptions {
     pub ignore_errors: bool,
+    pub exclude_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1975,6 +2267,28 @@ pub fn pack_directory_with_options(
     pack_opts: &PackOptions,
 ) -> Result<PackSummary> {
     let start = Instant::now();
+    if matches!(
+        format,
+        PackFormat::Gzip(_)
+            | PackFormat::Xz(_)
+            | PackFormat::Bz2(_)
+            | PackFormat::Zstd(_)
+            | PackFormat::Brotli(_)
+            | PackFormat::Lz4
+    ) && !src.is_file()
+    {
+        let suggestion = match format {
+            PackFormat::Gzip(_) => "tar.gz",
+            PackFormat::Xz(_) => "tar.xz",
+            PackFormat::Bz2(_) => "tar.bz2",
+            PackFormat::Zstd(_) => "tar.zst",
+            _ => "tar.zst / zipr / 7z",
+        };
+        return Err(ZiprError::UnsupportedFormat(format!(
+            "single-stream format only accepts a single file (got directory '{}'); use `{suggestion}` for directories",
+            src.display()
+        )));
+    }
     let base = if src.is_file() {
         src.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -1997,7 +2311,8 @@ pub fn pack_directory_with_options(
         .ok()
         .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(dest)));
 
-    for entry_res in WalkDir::new(src) {
+    let mut walk_iter = WalkDir::new(src).into_iter();
+    while let Some(entry_res) = walk_iter.next() {
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
@@ -2021,6 +2336,18 @@ pub fn pack_directory_with_options(
         let path = entry.path();
         let rel = path.strip_prefix(base).unwrap_or(path);
         let rel_str = normalize_vfs_path(&rel.to_string_lossy());
+        if !rel_str.is_empty()
+            && pack_opts
+                .exclude_patterns
+                .iter()
+                .any(|pat| matches_glob(pat, &rel_str))
+        {
+            skipped_entries += 1;
+            if entry.file_type().is_dir() {
+                walk_iter.skip_current_dir();
+            }
+            continue;
+        }
         if let Some(ref target_abs) = dest_abs {
             let entry_abs = fs::canonicalize(path).ok();
             if entry_abs.as_ref() == Some(target_abs) || path == dest {
@@ -2189,11 +2516,60 @@ pub fn pack_directory_with_options(
                 warnings,
             })
         }
-        PackFormat::SevenZ => {
+        PackFormat::ZipWithOptions(zopts) => {
+            let sources: Vec<zip_writer::ZipPackSource> = walk_items
+                .iter()
+                .map(|item| zip_writer::ZipPackSource {
+                    source_path: item.path.clone(),
+                    vfs_path: item.vfs_path.clone(),
+                    is_dir: item.is_dir,
+                    size: item.size,
+                    modified_unix: item.modified_unix,
+                    permissions: item.permissions,
+                })
+                .collect();
+            let packed_bytes = zip_writer::write_zip_streaming_with_password(
+                dest,
+                &sources,
+                zopts.level.clamp(1, 9),
+                zopts.password.as_deref(),
+            )?;
+            Ok(PackSummary {
+                files: file_count,
+                raw_bytes,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
+            })
+        }
+        PackFormat::SevenZ | PackFormat::SevenZWithOptions(_) => {
+            let opts = match &format {
+                PackFormat::SevenZWithOptions(o) => o.clone(),
+                _ => SevenZPackOptions::default(),
+            };
             let mut sz = sevenz_rust2::ArchiveWriter::create(dest).map_err(|e| ZiprError::Codec {
                 codec: "7z".into(),
                 message: e.to_string(),
             })?;
+            let lzma2_cfg = sevenz_rust2::encoder_options::Lzma2Options::from_level(
+                opts.level.clamp(0, 9),
+            );
+            if let Some(ref pw) = opts.password {
+                if pw.is_empty() {
+                    return Err(ZiprError::Codec {
+                        codec: "7z".into(),
+                        message: "password cannot be empty for 7z AES-256 encryption".into(),
+                    });
+                }
+                let aes_cfg = sevenz_rust2::encoder_options::AesEncoderOptions::new(
+                    sevenz_rust2::Password::from(pw.as_str()),
+                );
+                sz.set_content_methods(vec![aes_cfg.into(), lzma2_cfg.into()]);
+                sz.set_encrypt_header(opts.encrypt_header);
+            } else {
+                sz.set_content_methods(vec![lzma2_cfg.into()]);
+            }
             for item in &walk_items {
                 if item.is_dir {
                     let ae = sevenz_rust2::ArchiveEntry::from_path(
@@ -2336,6 +2712,104 @@ pub fn pack_directory_with_options(
             let packed_bytes = fs::metadata(dest)?.len();
             Ok(PackSummary {
                 files: file_count,
+                raw_bytes,
+                packed_bytes,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                skipped_entries,
+                warnings,
+            })
+        }
+        PackFormat::Gzip(_)
+        | PackFormat::Xz(_)
+        | PackFormat::Bz2(_)
+        | PackFormat::Zstd(_)
+        | PackFormat::Brotli(_)
+        | PackFormat::Lz4 => {
+            if !src.is_file() {
+                let suggestion = match format {
+                    PackFormat::Gzip(_) => "tar.gz",
+                    PackFormat::Xz(_) => "tar.xz",
+                    PackFormat::Bz2(_) => "tar.bz2",
+                    PackFormat::Zstd(_) => "tar.zst",
+                    _ => "tar.zst / zipr / 7z",
+                };
+                return Err(ZiprError::UnsupportedFormat(format!(
+                    "single-stream format only accepts a single file (got directory '{}'); use `{suggestion}` for directories",
+                    src.display()
+                )));
+            }
+            let mut reader = BufReader::with_capacity(256 * 1024, fs::File::open(src)?);
+            let file = open_or_replace_safe_file(dest)?
+                .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+            let out_bw = BufWriter::with_capacity(2 * 1024 * 1024, file);
+            match format {
+                PackFormat::Gzip(level) => {
+                    let mut enc = flate2::write::GzEncoder::new(
+                        out_bw,
+                        flate2::Compression::new(level.clamp(0, 9)),
+                    );
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.finish()?;
+                    bw.flush()?;
+                }
+                PackFormat::Xz(level) => {
+                    let mut xz_opts = lzma_rust2::XzOptions::with_preset(level.clamp(0, 9));
+                    xz_opts.set_check_sum_type(lzma_rust2::CheckType::Crc64);
+                    let mut enc = lzma_rust2::XzWriter::new(out_bw, xz_opts).map_err(|e| {
+                        ZiprError::Codec {
+                            codec: "XZ".into(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.finish().map_err(|e| ZiprError::Codec {
+                        codec: "XZ".into(),
+                        message: e.to_string(),
+                    })?;
+                    bw.flush()?;
+                }
+                PackFormat::Bz2(level) => {
+                    let mut enc = bzip2::write::BzEncoder::new(
+                        out_bw,
+                        bzip2::Compression::new(level.clamp(1, 9)),
+                    );
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.finish()?;
+                    bw.flush()?;
+                }
+                PackFormat::Zstd(level) => {
+                    let mut enc =
+                        zstd::stream::write::Encoder::new(out_bw, level.clamp(1, 22) as i32)?;
+                    let _ = enc.multithread(rayon::current_num_threads().min(16) as u32);
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.finish()?;
+                    bw.flush()?;
+                }
+                PackFormat::Brotli(level) => {
+                    let mut enc = brotli::CompressorWriter::new(
+                        out_bw,
+                        64 * 1024,
+                        level.clamp(0, 11),
+                        22,
+                    );
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.into_inner();
+                    bw.flush()?;
+                }
+                PackFormat::Lz4 => {
+                    let mut enc = lz4_flex::frame::FrameEncoder::new(out_bw);
+                    io::copy(&mut reader, &mut enc)?;
+                    let mut bw = enc.finish().map_err(|e| ZiprError::Codec {
+                        codec: "LZ4".into(),
+                        message: e.to_string(),
+                    })?;
+                    bw.flush()?;
+                }
+                _ => unreachable!("matched single-stream pack formats above"),
+            }
+            let packed_bytes = fs::metadata(dest)?.len();
+            Ok(PackSummary {
+                files: 1,
                 raw_bytes,
                 packed_bytes,
                 elapsed_ms: start.elapsed().as_millis() as u64,
@@ -3224,9 +3698,6 @@ mod chaos_and_security_tests {
         let mut squashfs = vec![0u8; 128];
         squashfs[0..4].copy_from_slice(b"hsqs");
 
-        let mut qcow2 = vec![0u8; 128];
-        qcow2[0..4].copy_from_slice(b"QFI\xFB");
-
         let mut wim = vec![0u8; 256];
         wim[0..8].copy_from_slice(b"MSWIM\0\0\0");
 
@@ -3254,9 +3725,6 @@ mod chaos_and_security_tests {
         let mut vhdx = vec![0u8; 128];
         vhdx[0..8].copy_from_slice(b"vhdxfile");
 
-        let mut vdi = vec![0u8; 128];
-        vdi[64..68].copy_from_slice(b"\x7F\x10\xDA\xBE");
-
         let mut vmdk = vec![0u8; 128];
         vmdk[0..4].copy_from_slice(b"KDMV");
 
@@ -3279,7 +3747,6 @@ mod chaos_and_security_tests {
         let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
             ("disk.ext4", FormatId::Ext, ext),
             ("disk.sqfs", FormatId::SquashFs, squashfs),
-            ("disk.qcow2", FormatId::Qcow2, qcow2),
             ("install.wim", FormatId::Wim, wim),
             ("help.chm", FormatId::Chm, chm),
             ("pkg.xar", FormatId::Xar, xar),
@@ -3289,7 +3756,6 @@ mod chaos_and_security_tests {
             ("disk.apfs", FormatId::Apfs, apfs),
             ("disk.cramfs", FormatId::CramFs, cramfs),
             ("disk.vhdx", FormatId::Vhdx, vhdx),
-            ("disk.vdi", FormatId::Vdi, vdi),
             ("disk.vmdk", FormatId::Vmdk, vmdk),
             ("fw.fd", FormatId::Uefi, uefi),
             ("boot.avb", FormatId::Avb, avb),
@@ -3297,7 +3763,7 @@ mod chaos_and_security_tests {
             ("super.img", FormatId::Lp, lp),
             ("setup.exe", FormatId::Nsis, nsis),
         ];
-        assert_eq!(cases.len(), 19);
+        assert_eq!(cases.len(), 17);
         for (name, expected, bytes) in cases {
             let detected = detect_format(&bytes, Some(name)).unwrap();
             assert_eq!(
@@ -3315,22 +3781,36 @@ mod chaos_and_security_tests {
             );
         }
 
-        // Dynamic VHD (disk_type == 3) must be identified then rejected, not faked as text.
+        // Truncated dynamic VHD (disk_type == 3) fails with CorruptHeader; differencing VHD (type 4) returns UnsupportedFormat.
         let mut dynamic_vhd = vec![0u8; 1024];
         dynamic_vhd[512..520].copy_from_slice(b"conectix");
+        dynamic_vhd[512 + 16..512 + 24].copy_from_slice(&512u64.to_be_bytes());
         dynamic_vhd[512 + 48..512 + 56].copy_from_slice(&512u64.to_be_bytes());
         dynamic_vhd[512 + 60..512 + 64].copy_from_slice(&3u32.to_be_bytes());
         assert_eq!(
             detect_format(&dynamic_vhd, Some("dynamic.vhd")).unwrap(),
             FormatId::Vhd
         );
-        let err = reg
+        let dyn_err = reg
             .open_source(ArchiveSource::from_bytes("dynamic.vhd", dynamic_vhd), None)
             .err()
-            .expect("dynamic VHD must be rejected");
+            .expect("truncated dynamic VHD must be rejected");
         assert!(
-            matches!(&err, ZiprError::UnsupportedFormat(msg) if msg.contains("only fixed VHD")),
-            "unexpected dynamic VHD error: {err:?}"
+            matches!(&dyn_err, ZiprError::CorruptHeader(_)),
+            "unexpected truncated dynamic VHD error: {dyn_err:?}"
+        );
+
+        let mut diff_vhd = vec![0u8; 1024];
+        diff_vhd[512..520].copy_from_slice(b"conectix");
+        diff_vhd[512 + 48..512 + 56].copy_from_slice(&512u64.to_be_bytes());
+        diff_vhd[512 + 60..512 + 64].copy_from_slice(&4u32.to_be_bytes());
+        let diff_err = reg
+            .open_source(ArchiveSource::from_bytes("diff.vhd", diff_vhd), None)
+            .err()
+            .expect("differencing VHD must be rejected");
+        assert!(
+            matches!(&diff_err, ZiprError::UnsupportedFormat(msg) if msg.contains("differencing")),
+            "unexpected differencing VHD error: {diff_err:?}"
         );
 
         // Fixed VHD (disk_type == 2) must still open and extract exact raw bytes.
@@ -4192,5 +4672,204 @@ mod chaos_and_security_tests {
             !zip_out.join("zeros.bin").exists(),
             "Overwrite mode must remove newly created ZIP bomb file"
         );
+    }
+
+    #[test]
+    fn sevenz_encrypted_pack_and_level_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let payload = b"encrypted 7z aes-256 test payload ".repeat(120);
+        fs::write(src.join("secret.txt"), &payload).unwrap();
+
+        let archive_path = tmp.path().join("secret.7z");
+        let summary = pack_directory(
+            &src,
+            &archive_path,
+            PackFormat::SevenZWithOptions(SevenZPackOptions {
+                level: 9,
+                password: Some("hunter2".into()),
+                encrypt_header: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(summary.files, 1);
+
+        let reg = ZiprRegistry;
+        assert!(reg.open_path(&archive_path, None).is_err());
+        assert!(reg.open_path(&archive_path, Some("wrong")).is_err());
+
+        let container = reg.open_path(&archive_path, Some("hunter2")).unwrap();
+        let entry = container
+            .entries()
+            .iter()
+            .find(|e| !e.is_dir && e.name == "secret.txt")
+            .expect("secret.txt entry");
+        let bytes = container
+            .read_entry_bytes(entry.id, Some("hunter2"), None)
+            .unwrap();
+        assert_eq!(bytes, payload);
+    }
+
+    #[test]
+    fn single_stream_pack_roundtrip_and_rejects_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let input_path = dir.join("sample.txt");
+        let payload = b"standalone single-stream compression payload! ".repeat(150);
+        fs::write(&input_path, &payload).unwrap();
+
+        let reg = ZiprRegistry;
+        for (ext, fmt) in [
+            ("gz", PackFormat::Gzip(6)),
+            ("xz", PackFormat::Xz(6)),
+            ("bz2", PackFormat::Bz2(6)),
+            ("zst", PackFormat::Zstd(3)),
+            ("br", PackFormat::Brotli(5)),
+            ("lz4", PackFormat::Lz4),
+        ] {
+            let dir_out = tmp.path().join(format!("bad.{ext}"));
+            assert!(
+                pack_directory(&dir, &dir_out, fmt.clone()).is_err(),
+                "directory must be rejected for .{ext}"
+            );
+
+            let out = tmp.path().join(format!("sample.txt.{ext}"));
+            let summary = pack_directory(&input_path, &out, fmt).unwrap();
+            assert_eq!(summary.files, 1);
+            let c = reg.open_path(&out, None).unwrap();
+            let entry = c.entries().iter().find(|e| !e.is_dir).unwrap();
+            let restored = c.read_entry_bytes(entry.id, None, None).unwrap();
+            assert_eq!(restored, payload, "mismatch for .{ext}");
+        }
+    }
+
+    #[test]
+    fn glob_matcher_handles_wildcards_doublestar_and_dirs() {
+        assert!(matches_glob("*.log", "debug.log"));
+        assert!(matches_glob("*.log", "a/b/error.log"));
+        assert!(!matches_glob("*.log", "a/b/error.txt"));
+        assert!(matches_glob("target/**", "target/release/zipr"));
+        assert!(matches_glob("target", "target/release/zipr"));
+        assert!(!matches_glob("target", "target_other/zipr"));
+        assert!(matches_glob("src/*/mod.rs", "src/core/mod.rs"));
+        assert!(!matches_glob("src/*/mod.rs", "src/a/b/mod.rs"));
+        assert!(matches_glob("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(matches_glob("src/**/mod.rs", "src/mod.rs"));
+        assert!(!matches_glob("src/**/mod.rs", "src/xmod.rs"));
+        assert!(matches_glob("file?.txt", "file1.txt"));
+        assert!(!matches_glob("file?.txt", "file12.txt"));
+        assert!(!matches_glob("", "anything"));
+    }
+
+    #[test]
+    fn volume_size_parser_and_split_roundtrip_match_reader() {
+        assert_eq!(parse_volume_size("4096").unwrap(), 4096);
+        assert_eq!(parse_volume_size("64k").unwrap(), 64 * 1024);
+        assert_eq!(parse_volume_size("10MiB").unwrap(), 10 * 1024 * 1024);
+        assert_eq!(parse_volume_size("1g").unwrap(), 1024 * 1024 * 1024);
+        assert!(parse_volume_size("").is_err());
+        assert!(parse_volume_size("0m").is_err());
+        assert!(parse_volume_size("5x").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("bundle.bin");
+        let payload: Vec<u8> = (0..5000usize).map(|i| (i * 31 + 7) as u8).collect();
+        fs::write(&src, &payload).unwrap();
+
+        let vols = split_file_into_volumes(&src, 1500).unwrap();
+        assert_eq!(vols.len(), 4);
+        assert!(!src.exists(), "unsplit file must be removed after splitting");
+
+        let reg = ZiprRegistry;
+        let container = reg.open_path(&vols[0], None).unwrap();
+        let entry = container.entries().iter().find(|e| !e.is_dir).unwrap();
+        let restored = container.read_entry_bytes(entry.id, None, None).unwrap();
+        assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn split_file_into_volumes_rejects_excessive_volume_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("many.bin");
+        fs::write(&src, vec![0u8; 100_000]).unwrap();
+        let err = split_file_into_volumes(&src, 1).unwrap_err();
+        assert!(err.to_string().contains("max 99999"), "{err}");
+        assert!(src.exists(), "source file must remain untouched on error");
+    }
+
+    #[test]
+    fn split_zip_001_opens_and_reassembles_via_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        // Deterministic pseudo-random incompressible payload so the ZIP spans multiple 64 KiB parts.
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let payload: Vec<u8> = (0..180_000usize)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x & 0xFF) as u8
+            })
+            .collect();
+        fs::write(src.join("data.bin"), &payload).unwrap();
+
+        let zip_path = tmp.path().join("bundle.zip");
+        let packed_len =
+            pack_directory_with_options(&src, &zip_path, PackFormat::Zip(6), &PackOptions::default())
+                .unwrap()
+                .packed_bytes;
+        let parts = split_file_into_volumes(&zip_path, 64 * 1024).unwrap();
+        assert!(parts.len() >= 2, "expected multi-volume split, got {}", parts.len());
+
+        let reg = ZiprRegistry;
+        let split_container = reg.open_path(&parts[0], None).unwrap();
+        assert_eq!(split_container.entries().len(), 1);
+        assert_eq!(split_container.entries()[0].name, "bundle.zip");
+        assert_eq!(split_container.entries()[0].size, packed_len);
+
+        let reasm_dir = tmp.path().join("reasm");
+        let mut reasm_opts = ExtractOptions::new(&reasm_dir);
+        reasm_opts.conflict = ConflictPolicy::Overwrite;
+        split_container.extract_to(&reasm_opts, None).unwrap();
+
+        let reasm_zip = reasm_dir.join("bundle.zip");
+        let inner = reg.open_path(&reasm_zip, None).unwrap();
+        let inner_dir = tmp.path().join("inner");
+        let mut inner_opts = ExtractOptions::new(&inner_dir);
+        inner_opts.conflict = ConflictPolicy::Overwrite;
+        inner.extract_to(&inner_opts, None).unwrap();
+        assert_eq!(fs::read(inner_dir.join("data.bin")).unwrap(), payload);
+    }
+
+    #[test]
+    fn pack_directory_respects_exclude_patterns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("keep")).unwrap();
+        fs::create_dir_all(src.join("target/debug")).unwrap();
+        fs::write(src.join("keep/ok.txt"), b"keep me").unwrap();
+        fs::write(src.join("keep/noise.log"), b"drop me").unwrap();
+        fs::write(src.join("target/debug/app"), b"drop dir").unwrap();
+
+        let out = tmp.path().join("filtered.zip");
+        let opts = PackOptions {
+            ignore_errors: false,
+            exclude_patterns: vec!["*.log".into(), "target".into()],
+        };
+        let summary = pack_directory_with_options(&src, &out, PackFormat::Zip(6), &opts).unwrap();
+        assert_eq!(summary.files, 1);
+
+        let reg = ZiprRegistry;
+        let c = reg.open_path(&out, None).unwrap();
+        let names: Vec<&str> = c
+            .entries()
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ok.txt"]);
     }
 }

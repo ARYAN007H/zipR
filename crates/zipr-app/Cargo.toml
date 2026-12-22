@@ -3,6 +3,8 @@ name = "zipr-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "zipr-gui"
@@ -20,3 +22,4 @@ syntect = { workspace = true }
 image = { workspace = true }
 flume = { workspace = true }
 anyhow = { workspace = true }
+zeroize = { workspace = true }

@@ -8,7 +8,10 @@ Standalone libFuzzer targets excluded from the main workspace so stable builds s
 - `fuzz_zipr` — `.zipr` v1/v2 parsing, AEAD/BLAKE3 `verify_all`, and bounded reads
 - `fuzz_rar5` — Clean-room RAR4 and RAR5 header parsing and bounded reads
 - `fuzz_installers` — CAB, CFB/MSI, AR/DEB, RPM, CPIO, ARJ, and LZH parsers
-- `fuzz_disk_fs` — ISO-9660, Android sparse, VHD, and NTFS parsers
+- `fuzz_disk_fs` — ISO-9660, Android sparse, VHD (fixed & dynamic), and NTFS parsers
+- `fuzz_core_archives` — `.zip`, `.7z`, `.tar`, `.tar.*`, `.gz`, `.xz`, `.bz2`, `.zst`, `.br`, and `.lz4` parsing and bounded reads
+- `fuzz_rar4` — Clean-room RAR4 header parsing and entry reads
+- `fuzz_filters_crypto` — Executable/delta filters, MS-SZDD, Unix `.Z`, streaming hashers, WinZip AES-256 CTR symmetry, and glob DP matcher
 
 ## Running Locally
 
@@ -17,8 +20,11 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run fuzz_detect
 cargo +nightly fuzz run fuzz_zipr -- -max_total_time=60
 cargo +nightly fuzz run fuzz_rar5 -- -max_total_time=60
+cargo +nightly fuzz run fuzz_rar4 -- -max_total_time=60
 cargo +nightly fuzz run fuzz_installers -- -max_total_time=60
 cargo +nightly fuzz run fuzz_disk_fs -- -max_total_time=60
+cargo +nightly fuzz run fuzz_core_archives -- -max_total_time=60
+cargo +nightly fuzz run fuzz_filters_crypto -- -max_total_time=60
 ```
 
 Created and maintained by **ARYAN007H**.

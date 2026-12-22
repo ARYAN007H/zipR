@@ -56,11 +56,44 @@ impl ZiprWorkbench {
         let mods = &event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
 
+        if self.model.password_modal_open {
+            if key == "escape" {
+                self.model.password_draft.clear();
+                self.model.password_modal_open = false;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                self.model.apply_password_draft();
+                cx.notify();
+                return;
+            }
+            if key == "backspace" {
+                self.model.password_draft.pop();
+                cx.notify();
+                return;
+            }
+            if !cmd
+                && !mods.alt
+                && let Some(ch) = event.keystroke.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.chars().any(char::is_control)
+            {
+                self.model.password_draft.push_str(ch);
+                cx.notify();
+            }
+            return;
+        }
         if key == "k" && cmd {
             self.model.command_palette_open = !self.model.command_palette_open;
             if self.model.command_palette_open {
                 self.model.search_focused = false;
             }
+            cx.notify();
+            return;
+        }
+        if key == "a" && cmd && !self.model.search_focused {
+            self.model.select_all_visible();
             cx.notify();
             return;
         }
@@ -74,10 +107,16 @@ impl ZiprWorkbench {
             if self.model.command_palette_open {
                 self.model.command_palette_open = false;
                 cx.notify();
+            } else if self.model.is_busy {
+                self.model.request_cancel();
+                cx.notify();
             } else if self.model.search_focused || !self.model.search_query.is_empty() {
                 self.model.search_focused = false;
                 self.model.search_query.clear();
                 self.model.refresh_rows();
+                cx.notify();
+            } else if !self.model.selected_ids.is_empty() {
+                self.model.clear_selection();
                 cx.notify();
             }
             return;
@@ -232,11 +271,19 @@ impl ZiprWorkbench {
             return;
         };
         let dest = self.model.default_extract_dir();
+        let selected_ids = self.model.selected_extract_ids();
+        let selected_count = selected_ids.as_ref().map(|v| v.len());
+        let cancel_flag = self.model.begin_cancel_token();
         let mut opts = ExtractOptions::new(&dest);
         opts.conflict = self.model.conflict_policy;
         opts.password = self.model.password.clone();
+        opts.selected_ids = selected_ids;
+        opts.cancel_flag = cancel_flag;
         self.model.is_busy = true;
-        self.model.status_banner = format!("Extracting to {}…", dest.display());
+        self.model.status_banner = match selected_count {
+            Some(n) => format!("Extracting {n} selected entries to {}…", dest.display()),
+            None => format!("Extracting to {}…", dest.display()),
+        };
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -365,6 +412,8 @@ impl Render for ZiprWorkbench {
 
         let this_entity = cx.entity().clone();
         let visible_for_list = visible.clone();
+        let multi_selected = self.model.selected_ids.clone();
+        let multi_count = multi_selected.len();
 
         let file_table = div()
             .flex()
@@ -446,7 +495,40 @@ impl Render for ZiprWorkbench {
                                     }))
                                     .child("SIZE"),
                             )
-                            .child("CODEC"),
+                            .child(
+                                div()
+                                    .id("hdr-packed")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.sort_asc =
+                                            if this.model.sort_col == SortColumn::Packed {
+                                                !this.model.sort_asc
+                                            } else {
+                                                false
+                                            };
+                                        this.model.sort_col = SortColumn::Packed;
+                                        this.model.refresh_rows();
+                                        cx.notify();
+                                    }))
+                                    .child("PACKED"),
+                            )
+                            .child(
+                                div()
+                                    .id("hdr-codec")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.sort_asc =
+                                            if this.model.sort_col == SortColumn::Codec {
+                                                !this.model.sort_asc
+                                            } else {
+                                                true
+                                            };
+                                        this.model.sort_col = SortColumn::Codec;
+                                        this.model.refresh_rows();
+                                        cx.notify();
+                                    }))
+                                    .child("CODEC"),
+                            ),
                     ),
             )
             .child(
@@ -457,7 +539,8 @@ impl Render for ZiprWorkbench {
                         range
                             .map(|ix| {
                                 let entry = &visible_for_list[ix];
-                                let is_sel = Some(entry.id) == selected_id;
+                                let is_sel = Some(entry.id) == selected_id
+                                    || multi_selected.contains(&entry.id);
                                 let entry_click = entry.clone();
                                 let ent_id = entry.id;
                                 let entity_handle = this_entity.clone();
@@ -477,10 +560,16 @@ impl Render for ZiprWorkbench {
                                     .border_color(ZiprPalette::border_subtle())
                                     .cursor_pointer()
                                     .on_click(move |ev, _, app| {
+                                        let mods = ev.modifiers();
+                                        let multi = mods.platform || mods.control;
                                         entity_handle.update(app, |wb, cx| {
                                             if ev.click_count() >= 2 {
                                                 wb.dive_into_entry_async(entry_click.clone(), cx);
+                                            } else if multi {
+                                                wb.model.toggle_select_entry(ent_id);
+                                                cx.notify();
                                             } else {
+                                                wb.model.clear_selection();
                                                 wb.select_entry_async(ent_id, cx);
                                             }
                                         });
@@ -618,7 +707,24 @@ impl Render for ZiprWorkbench {
                             .on_click(cx.listener(|this, _, _, cx| this.run_verify_panel(cx)))
                             .child("Verify"),
                     )
-                    .child(
+                    .child(if self.model.is_busy {
+                        div()
+                            .id("btn-cancel")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(ZiprPalette::accent_amber())
+                            .text_xs()
+                            .text_color(ZiprPalette::accent_amber())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.request_cancel();
+                                cx.notify();
+                            }))
+                            .child("Cancel")
+                    } else {
                         div()
                             .id("btn-extract")
                             .px_3()
@@ -629,8 +735,12 @@ impl Render for ZiprWorkbench {
                             .text_color(ZiprPalette::canvas_bg())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.run_quick_extract(cx)))
-                            .child("Extract"),
-                    )
+                            .child(if multi_count > 1 {
+                                format!("Extract ({multi_count})")
+                            } else {
+                                "Extract".into()
+                            })
+                    })
                     .child(
                         div()
                             .id("btn-bench")
@@ -691,13 +801,34 @@ impl Render for ZiprWorkbench {
             .border_color(ZiprPalette::border_subtle())
             .text_xs()
             .text_color(ZiprPalette::text_muted())
-            .child(self.model.status_banner.clone())
-            .child(format!(
-                "{} extractable ({} packable) · {} identify-only",
-                full_formats + extract_only_formats,
-                full_formats,
-                identify_only_formats
-            ));
+            .child(
+                div()
+                    .text_color(
+                        if self.model.status_banner.starts_with("Verified")
+                            || self.model.status_banner.starts_with("Extracted")
+                        {
+                            ZiprPalette::success_green()
+                        } else {
+                            ZiprPalette::text_muted()
+                        },
+                    )
+                    .child(self.model.status_banner.clone()),
+            )
+            .child(if multi_count > 0 {
+                format!(
+                    "{multi_count} selected · {} extractable ({} packable) · {} identify-only",
+                    full_formats + extract_only_formats,
+                    full_formats,
+                    identify_only_formats
+                )
+            } else {
+                format!(
+                    "{} extractable ({} packable) · {} identify-only",
+                    full_formats + extract_only_formats,
+                    full_formats,
+                    identify_only_formats
+                )
+            });
 
         let mut root = div()
             .relative()
@@ -790,6 +921,25 @@ impl Render for ZiprWorkbench {
                     }),
                 ))
                 .child(palette_item(
+                    "cmd-password",
+                    if self.model.password.is_some() {
+                        "Update or clear archive password…".into()
+                    } else {
+                        "Enter archive password…".into()
+                    },
+                    Box::new(|this, _cx| {
+                        this.model.password_draft.clear();
+                        this.model.command_palette_open = false;
+                        this.model.password_modal_open = true;
+                        this.model.search_focused = false;
+                    }),
+                ))
+                .child(palette_item(
+                    "cmd-select-all",
+                    "Select all visible entries (Cmd/Ctrl+A)".into(),
+                    Box::new(|this, _cx| this.model.select_all_visible()),
+                ))
+                .child(palette_item(
                     "cmd-bench",
                     "Run 4 MiB SIMD codec benchmark".into(),
                     Box::new(|this, cx| this.run_benchmark_panel(cx)),
@@ -804,6 +954,97 @@ impl Render for ZiprWorkbench {
                     .flex()
                     .justify_center()
                     .child(palette_modal),
+            );
+        }
+
+        if self.model.password_modal_open {
+            let masked = if self.model.password_draft.is_empty() {
+                "Type password and press Enter (empty clears)".to_string()
+            } else {
+                "•".repeat(self.model.password_draft.chars().count())
+            };
+            let pw_modal = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .w(px(380.0))
+                .rounded(px(8.0))
+                .bg(ZiprPalette::elevated_bg())
+                .border_1()
+                .border_color(ZiprPalette::border_subtle())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ZiprPalette::accent_amber())
+                        .child("Archive Password (Esc to cancel)"),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(4.0))
+                        .bg(ZiprPalette::canvas_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::accent_amber())
+                        .text_xs()
+                        .text_color(if self.model.password_draft.is_empty() {
+                            ZiprPalette::text_muted()
+                        } else {
+                            ZiprPalette::text_primary()
+                        })
+                        .child(masked),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("pw-clear")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .bg(ZiprPalette::panel_bg())
+                                .border_1()
+                                .border_color(ZiprPalette::border_subtle())
+                                .text_xs()
+                                .text_color(ZiprPalette::text_muted())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.clear_password();
+                                    cx.notify();
+                                }))
+                                .child("Clear"),
+                        )
+                        .child(
+                            div()
+                                .id("pw-apply")
+                                .px_3()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .bg(ZiprPalette::accent_amber())
+                                .text_xs()
+                                .text_color(ZiprPalette::canvas_bg())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.apply_password_draft();
+                                    cx.notify();
+                                }))
+                                .child("Apply"),
+                        ),
+                );
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(96.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pw_modal),
             );
         }
 

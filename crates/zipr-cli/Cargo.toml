@@ -3,6 +3,9 @@ name = "zipr-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [[bin]]
 name = "zipr"
@@ -16,7 +19,9 @@ zipr-formats = { path = "../zipr-formats" }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 rayon = { workspace = true }
 crc32fast = { workspace = true }
 blake3 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

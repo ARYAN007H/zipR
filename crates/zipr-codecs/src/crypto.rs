@@ -56,28 +56,235 @@ const fn build_crc64_tables() -> [[u64; 256]; 8] {
 
 static CRC64_ECMA182_TABLES: [[u64; 256]; 8] = build_crc64_tables();
 
+/// ECMA-182 64-bit CRC (CRC-64/XZ, used by XZ and RAR5) streaming hasher.
+#[derive(Clone, Debug)]
+pub struct Crc64Hasher {
+    crc: u64,
+}
+
+impl Default for Crc64Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crc64Hasher {
+    pub fn new() -> Self {
+        Self { crc: u64::MAX }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let t = &CRC64_ECMA182_TABLES;
+        let mut crc = self.crc;
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            crc ^= u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            crc = t[7][(crc & 0xFF) as usize]
+                ^ t[6][((crc >> 8) & 0xFF) as usize]
+                ^ t[5][((crc >> 16) & 0xFF) as usize]
+                ^ t[4][((crc >> 24) & 0xFF) as usize]
+                ^ t[3][((crc >> 32) & 0xFF) as usize]
+                ^ t[2][((crc >> 40) & 0xFF) as usize]
+                ^ t[1][((crc >> 48) & 0xFF) as usize]
+                ^ t[0][((crc >> 56) & 0xFF) as usize];
+        }
+        for &b in chunks.remainder() {
+            crc = t[0][((crc ^ (b as u64)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        self.crc = crc;
+    }
+
+    pub fn finalize(self) -> u64 {
+        !self.crc
+    }
+}
+
 /// ECMA-182 64-bit CRC (CRC-64/XZ, used by XZ and RAR5) accelerated via slicing-by-8.
 pub fn crc64_ecma182(data: &[u8]) -> u64 {
-    let t = &CRC64_ECMA182_TABLES;
-    let mut crc = u64::MAX;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        crc ^= u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        crc = t[7][(crc & 0xFF) as usize]
-            ^ t[6][((crc >> 8) & 0xFF) as usize]
-            ^ t[5][((crc >> 16) & 0xFF) as usize]
-            ^ t[4][((crc >> 24) & 0xFF) as usize]
-            ^ t[3][((crc >> 32) & 0xFF) as usize]
-            ^ t[2][((crc >> 40) & 0xFF) as usize]
-            ^ t[1][((crc >> 48) & 0xFF) as usize]
-            ^ t[0][((crc >> 56) & 0xFF) as usize];
+    let mut hasher = Crc64Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+pub fn sha1_hash(data: &[u8]) -> [u8; 20] {
+    use sha1::Digest as _;
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+/// Complete digest bundle produced by a single streaming pass (`zipr hash`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigestSet {
+    pub bytes: u64,
+    pub crc32: u32,
+    pub crc64: u64,
+    pub sha1: [u8; 20],
+    pub sha256: [u8; 32],
+    pub blake3: [u8; 32],
+    pub blake2sp: [u8; 32],
+}
+
+/// Format a byte slice as lowercase hexadecimal.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
     }
-    for &b in chunks.remainder() {
-        crc = t[0][((crc ^ (b as u64)) & 0xFF) as usize] ^ (crc >> 8);
+    out
+}
+
+/// Selector for single-algorithm streaming hashing (`hash_reader_single`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashAlgorithm {
+    All,
+    Crc32,
+    Crc64,
+    Sha1,
+    Sha256,
+    Blake3,
+    Blake2sp,
+}
+
+/// Compute either all 6 digests (when `algo == HashAlgorithm::All`) or only the requested digest
+/// in a single streaming pass. Uncomputed fields are zeroed.
+pub fn hash_reader_single<R: std::io::Read>(
+    reader: &mut R,
+    algo: HashAlgorithm,
+) -> std::io::Result<DigestSet> {
+    if algo == HashAlgorithm::All {
+        return hash_reader_all(reader);
     }
-    !crc
+    let mut bytes = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut out = DigestSet {
+        bytes: 0,
+        crc32: 0,
+        crc64: 0,
+        sha1: [0u8; 20],
+        sha256: [0u8; 32],
+        blake3: [0u8; 32],
+        blake2sp: [0u8; 32],
+    };
+
+    match algo {
+        HashAlgorithm::Crc32 => {
+            let mut h = crc32fast::Hasher::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                h.update(&buf[..n]);
+            }
+            out.crc32 = h.finalize();
+        }
+        HashAlgorithm::Crc64 => {
+            let mut h = Crc64Hasher::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                h.update(&buf[..n]);
+            }
+            out.crc64 = h.finalize();
+        }
+        HashAlgorithm::Sha1 => {
+            let mut h = <sha1::Sha1 as sha1::Digest>::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                sha1::Digest::update(&mut h, &buf[..n]);
+            }
+            out.sha1 = sha1::Digest::finalize(h).into();
+        }
+        HashAlgorithm::Sha256 => {
+            let mut h = Sha256::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                h.update(&buf[..n]);
+            }
+            out.sha256 = h.finalize().into();
+        }
+        HashAlgorithm::Blake3 => {
+            let mut h = blake3::Hasher::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                h.update(&buf[..n]);
+            }
+            out.blake3 = *h.finalize().as_bytes();
+        }
+        HashAlgorithm::Blake2sp => {
+            let mut h = Blake2spHasher::new();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_add(n as u64);
+                h.update(&buf[..n]);
+            }
+            out.blake2sp = h.finalize();
+        }
+        HashAlgorithm::All => unreachable!(),
+    }
+    out.bytes = bytes;
+    Ok(out)
+}
+
+/// Compute CRC32, ECMA-182 CRC64, SHA-1, SHA-256, BLAKE3, and BLAKE2sp in one streaming pass.
+pub fn hash_reader_all<R: std::io::Read>(reader: &mut R) -> std::io::Result<DigestSet> {
+    let mut crc32 = crc32fast::Hasher::new();
+    let mut crc64 = Crc64Hasher::new();
+    let mut sha1 = <sha1::Sha1 as sha1::Digest>::new();
+    let mut sha256 = Sha256::new();
+    let mut blake3 = blake3::Hasher::new();
+    let mut blake2sp = Blake2spHasher::new();
+    let mut bytes = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        bytes = bytes.saturating_add(n as u64);
+        crc32.update(chunk);
+        crc64.update(chunk);
+        sha1::Digest::update(&mut sha1, chunk);
+        sha256.update(chunk);
+        blake3.update(chunk);
+        blake2sp.update(chunk);
+    }
+
+    Ok(DigestSet {
+        bytes,
+        crc32: crc32.finalize(),
+        crc64: crc64.finalize(),
+        sha1: sha1::Digest::finalize(sha1).into(),
+        sha256: sha256.finalize().into(),
+        blake3: *blake3.finalize().as_bytes(),
+        blake2sp: blake2sp.finalize(),
+    })
 }
 
 /// Constant-time byte slice equality check to prevent password-check timing leaks.
@@ -370,28 +577,66 @@ pub fn rar5_hash_mac_crc32(hash_key: &[u8; 32], crc32: u32) -> u32 {
     u32::from_le_bytes(folded)
 }
 
+/// Streaming RFC 7693 8-way BLAKE2sp hasher matching `blake2sp_hash` across any chunking.
+pub struct Blake2spHasher {
+    leaf_states: [Blake2sState; 8],
+    stripe: usize,
+    block: [u8; 64],
+    block_len: usize,
+}
+
+impl Default for Blake2spHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake2spHasher {
+    pub fn new() -> Self {
+        let leaf_states = std::array::from_fn(|node_offset| {
+            Blake2sState::new(32, 8, 2, node_offset as u64, 0, false)
+        });
+        Self {
+            leaf_states,
+            stripe: 0,
+            block: [0u8; 64],
+            block_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            let take = (64 - self.block_len).min(input.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&input[..take]);
+            self.block_len += take;
+            input = &input[take..];
+            if self.block_len == 64 {
+                self.leaf_states[self.stripe % 8].update(&self.block);
+                self.stripe = self.stripe.wrapping_add(1);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        if self.block_len > 0 {
+            let tail = self.block;
+            self.leaf_states[self.stripe % 8].update(&tail[..self.block_len]);
+        }
+        let leaves = self.leaf_states.map(|s| s.finalize());
+        let mut root = Blake2sState::new(32, 8, 2, 0, 1, true);
+        for leaf in &leaves {
+            root.update(leaf);
+        }
+        root.finalize()
+    }
+}
+
 /// Pure-Rust clean-room BLAKE2s (RFC 7693) + 8-way BLAKE2sp used by RAR5 integrity checksums.
 pub fn blake2sp_hash(data: &[u8]) -> [u8; 32] {
-    let mut leaf_states: [Blake2sState; 8] = std::array::from_fn(|node_offset| {
-        Blake2sState::new(32, 8, 2, node_offset as u64, 0, false)
-    });
-
-    let mut pos = 0usize;
-    let mut stripe = 0usize;
-    while pos < data.len() {
-        let end = (pos + 64).min(data.len());
-        leaf_states[stripe % 8].update(&data[pos..end]);
-        pos = end;
-        stripe += 1;
-    }
-
-    let leaves = leaf_states.map(|s| s.finalize());
-
-    let mut root = Blake2sState::new(32, 8, 2, 0, 1, true);
-    for leaf in &leaves {
-        root.update(leaf);
-    }
-    root.finalize()
+    let mut hasher = Blake2spHasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 struct Blake2sState {
@@ -530,6 +775,113 @@ impl Blake2sState {
     }
 }
 
+/// Streaming WinZip AE-2 (AES-256-CTR + HMAC-SHA1-80) encryptor per the WinZip AES specification.
+///
+/// Key derivation uses PBKDF2-HMAC-SHA1 (1,000 iterations) to derive a 32-byte AES-256 key,
+/// 32-byte HMAC-SHA1 key, and 2-byte password verification value. Counter blocks are 128-bit
+/// little-endian integers starting at `1`.
+pub struct WinZipAes256Encryptor {
+    salt: [u8; 16],
+    pw_verify: [u8; 2],
+    cipher: Aes256,
+    mac: Hmac<sha1::Sha1>,
+    nonce_ctr: [u8; 16],
+    keystream: [u8; 16],
+    ks_pos: usize,
+}
+
+impl WinZipAes256Encryptor {
+    /// Create a new WinZip AE-2 AES-256 encryptor using a fresh CSPRNG 16-byte salt.
+    pub fn new(password: &str) -> Result<Self> {
+        if password.is_empty() {
+            return Err(ZiprError::Codec {
+                codec: "ZIP-AES256".into(),
+                message: "password cannot be empty for WinZip AES-256 encryption".into(),
+            });
+        }
+        let mut salt = [0u8; 16];
+        fill_csprng(&mut salt)?;
+        Ok(Self::with_salt(password.as_bytes(), salt))
+    }
+
+    /// Create a WinZip AE-2 AES-256 encryptor with an explicit 16-byte salt.
+    pub fn with_salt(password: &[u8], salt: [u8; 16]) -> Self {
+        use zeroize::Zeroize;
+        let mut dk = [0u8; 66];
+        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, &salt, 1_000, &mut dk);
+        let cipher = <Aes256 as aes::cipher::KeyInit>::new_from_slice(&dk[0..32])
+            .expect("32-byte AES-256 key");
+        let mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&dk[32..64])
+            .expect("HMAC-SHA1 accepts 32-byte key");
+        let pw_verify = [dk[64], dk[65]];
+        dk.zeroize();
+
+        let mut nonce_ctr = [0u8; 16];
+        nonce_ctr[0] = 1;
+        Self {
+            salt,
+            pw_verify,
+            cipher,
+            mac,
+            nonce_ctr,
+            keystream: [0u8; 16],
+            ks_pos: 16,
+        }
+    }
+
+    /// Returns the 16-byte random salt written before the encrypted payload.
+    pub fn salt(&self) -> &[u8; 16] {
+        &self.salt
+    }
+
+    /// Returns the 2-byte password verification value written immediately after the salt.
+    pub fn pw_verify(&self) -> &[u8; 2] {
+        &self.pw_verify
+    }
+
+    /// Encrypts `data` in place with AES-256-CTR (WinZip LE counter) and feeds the resulting
+    /// ciphertext into the HMAC-SHA1 accumulator.
+    pub fn encrypt_in_place(&mut self, data: &mut [u8]) {
+        use aes::cipher::{BlockEncrypt, generic_array::GenericArray};
+        for byte in data.iter_mut() {
+            if self.ks_pos == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.nonce_ctr);
+                self.cipher.encrypt_block(&mut block);
+                self.keystream.copy_from_slice(&block);
+                for ctr_byte in &mut self.nonce_ctr {
+                    let (next, carry) = ctr_byte.overflowing_add(1);
+                    *ctr_byte = next;
+                    if !carry {
+                        break;
+                    }
+                }
+                self.ks_pos = 0;
+            }
+            *byte ^= self.keystream[self.ks_pos];
+            self.ks_pos += 1;
+        }
+        self.mac.update(data);
+    }
+
+    /// Consumes the encryptor and returns the truncated 10-byte HMAC-SHA1-80 authentication tag.
+    pub fn finalize_auth_tag(self) -> [u8; 10] {
+        let full = self.mac.clone().finalize().into_bytes();
+        let mut tag = [0u8; 10];
+        tag.copy_from_slice(&full[..10]);
+        tag
+    }
+}
+
+impl Drop for WinZipAes256Encryptor {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.salt.zeroize();
+        self.pw_verify.zeroize();
+        self.nonce_ctr.zeroize();
+        self.keystream.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,5 +913,68 @@ mod tests {
         let expected_sig = sha256_hash(&psw_check[..8]);
         assert!(ct_eq(&psw_check[8..12], &expected_sig[..4]));
         assert!(!ct_eq(&psw_check[..8], &[0u8; 8]));
+    }
+
+    #[test]
+    fn streaming_hashers_match_oneshot_across_chunk_boundaries() {
+        let sample: Vec<u8> = (0..1037usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        for chunk_size in [1usize, 7, 63, 64, 65, 513, sample.len()] {
+            let mut c64 = Crc64Hasher::new();
+            let mut b2sp = Blake2spHasher::new();
+            for chunk in sample.chunks(chunk_size) {
+                c64.update(chunk);
+                b2sp.update(chunk);
+            }
+            assert_eq!(c64.finalize(), crc64_ecma182(&sample), "crc64 chunk={chunk_size}");
+            assert_eq!(b2sp.finalize(), blake2sp_hash(&sample), "blake2sp chunk={chunk_size}");
+        }
+
+        let mut cursor = std::io::Cursor::new(&sample);
+        let digests = hash_reader_all(&mut cursor).unwrap();
+        assert_eq!(digests.bytes, sample.len() as u64);
+        assert_eq!(digests.crc32, crc32_hash(&sample));
+        assert_eq!(digests.crc64, crc64_ecma182(&sample));
+        assert_eq!(digests.sha1, sha1_hash(&sample));
+        assert_eq!(digests.sha256, sha256_hash(&sample));
+        assert_eq!(digests.blake3, blake3_hash(&sample));
+        assert_eq!(digests.blake2sp, blake2sp_hash(&sample));
+        assert_eq!(
+            hex_lower(&digests.sha256).len(),
+            64
+        );
+    }
+
+    #[test]
+    fn winzip_aes256_encryptor_is_chunk_invariant_and_symmetric() {
+        let sample: Vec<u8> = (0..1000usize).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
+        let salt = [0x42u8; 16];
+
+        let mut oneshot = WinZipAes256Encryptor::with_salt(b"hunter2", salt);
+        let mut ct_oneshot = sample.clone();
+        oneshot.encrypt_in_place(&mut ct_oneshot);
+        let pw_verify_1 = *oneshot.pw_verify();
+        let tag_1 = oneshot.finalize_auth_tag();
+
+        let mut chunked = WinZipAes256Encryptor::with_salt(b"hunter2", salt);
+        let mut ct_chunked = sample.clone();
+        let mut off = 0usize;
+        for step in [1usize, 3, 15, 16, 17, 64, 200, 1000] {
+            if off >= ct_chunked.len() {
+                break;
+            }
+            let end = (off + step).min(ct_chunked.len());
+            chunked.encrypt_in_place(&mut ct_chunked[off..end]);
+            off = end;
+        }
+        assert_eq!(*chunked.pw_verify(), pw_verify_1);
+        assert_eq!(chunked.finalize_auth_tag(), tag_1);
+        assert_eq!(ct_chunked, ct_oneshot);
+        assert_ne!(ct_oneshot, sample);
+
+        // CTR keystream XOR is symmetric: encrypting ciphertext with same salt restores plaintext.
+        let mut dec = WinZipAes256Encryptor::with_salt(b"hunter2", salt);
+        dec.encrypt_in_place(&mut ct_oneshot);
+        assert_eq!(ct_oneshot, sample);
+        assert!(WinZipAes256Encryptor::new("").is_err());
     }
 }
