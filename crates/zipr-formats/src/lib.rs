@@ -1,4 +1,5 @@
 pub mod android_fw;
+pub mod apfs;
 pub mod chm;
 pub mod core_archives;
 pub mod cramfs;
@@ -6,9 +7,11 @@ pub mod detect;
 pub mod disk_fs;
 pub mod dmg;
 pub mod extfs;
+pub mod hfs;
 pub mod installers;
 pub mod lvm;
 pub mod mutate;
+pub mod nsis;
 pub mod squashfs;
 pub mod udf;
 pub mod wim;
@@ -151,9 +154,11 @@ impl ZiprRegistry {
             FormatId::Dmg => Ok(Arc::new(dmg::DmgContainer::open(source)?)),
             FormatId::Chm => Ok(Arc::new(chm::ChmContainer::open(source)?)),
             FormatId::Wim => Ok(Arc::new(wim::WimContainer::open(source)?)),
+            FormatId::Hfs => Ok(Arc::new(hfs::HfsContainer::open(source)?)),
+            FormatId::Apfs => Ok(Arc::new(apfs::ApfsContainer::open(source)?)),
+            FormatId::Nsis => Ok(Arc::new(nsis::NsisContainer::open(source)?)),
             FormatId::Cab
             | FormatId::MsiCom
-            | FormatId::Nsis
             | FormatId::Ar
             | FormatId::Deb
             | FormatId::Rpm
@@ -176,8 +181,6 @@ impl ZiprRegistry {
             | FormatId::Apm
             | FormatId::Fat
             | FormatId::Ntfs
-            | FormatId::Hfs
-            | FormatId::Apfs
             | FormatId::Sparse
             | FormatId::Vhd
             | FormatId::Vhdx
@@ -3758,53 +3761,31 @@ mod chaos_and_security_tests {
         nsis[0..2].copy_from_slice(b"MZ");
         nsis[512 + 4..512 + 20].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
 
-        let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
-            ("disk.hfs", FormatId::Hfs, hfs),
-            ("disk.apfs", FormatId::Apfs, apfs),
-            ("setup.exe", FormatId::Nsis, nsis),
-        ];
-        assert_eq!(cases.len(), 3);
-        for (name, expected, bytes) in cases {
-            let detected = detect_format(&bytes, Some(name)).unwrap();
-            assert_eq!(
-                detected, expected,
-                "detect_format must identify {expected:?}"
-            );
-            assert_eq!(expected.support(), FormatSupport::IdentifyOnly);
-            let err = reg
-                .open_source(ArchiveSource::from_bytes(name, bytes), None)
-                .err()
-                .unwrap_or_else(|| panic!("{name} must not open as an extractable container"));
-            assert!(
-                matches!(err, ZiprError::UnsupportedFormat(_)),
-                "{name} returned {err:?} instead of UnsupportedFormat"
-            );
+        // All 59 registered formats are readable (10 Full, 49 ExtractOnly, 0 IdentifyOnly).
+        let mut identify_only = 0usize;
+        for &fmt in FormatId::all() {
+            let desc = fmt.descriptor();
+            assert!(desc.can_read, "{fmt:?} must be readable");
+            if desc.support == FormatSupport::IdentifyOnly {
+                identify_only += 1;
+            }
         }
+        assert_eq!(identify_only, 0);
 
-        // Promoted Wave 24A formats are ExtractOnly and reject truncated stubs cleanly.
+        // Promoted Wave 23B, 24A & 24B formats are ExtractOnly and reject truncated stubs cleanly.
         for (name, expected, bytes) in [
+            ("install.wim", FormatId::Wim, wim),
+            ("help.chm", FormatId::Chm, chm),
+            ("disk.dmg", FormatId::Dmg, dmg),
             ("disc.udf", FormatId::Udf, udf),
             ("disk.cramfs", FormatId::CramFs, cramfs),
             ("fw.fd", FormatId::Uefi, uefi),
             ("boot.avb", FormatId::Avb, avb),
             ("disk.lvm", FormatId::Lvm, lvm),
             ("super.img", FormatId::Lp, lp),
-        ] {
-            let detected = detect_format(&bytes, Some(name)).unwrap();
-            assert_eq!(detected, expected);
-            assert_eq!(expected.support(), FormatSupport::ExtractOnly);
-            assert!(
-                reg.open_source(ArchiveSource::from_bytes(name, bytes), None)
-                    .is_err(),
-                "{name} truncated stub must return Err"
-            );
-        }
-
-        // Promoted Wave 23B formats are ExtractOnly and reject truncated stubs cleanly.
-        for (name, expected, bytes) in [
-            ("install.wim", FormatId::Wim, wim),
-            ("help.chm", FormatId::Chm, chm),
-            ("disk.dmg", FormatId::Dmg, dmg),
+            ("disk.hfs", FormatId::Hfs, hfs),
+            ("disk.apfs", FormatId::Apfs, apfs),
+            ("setup.exe", FormatId::Nsis, nsis),
         ] {
             let detected = detect_format(&bytes, Some(name)).unwrap();
             assert_eq!(detected, expected);

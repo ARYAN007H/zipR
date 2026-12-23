@@ -1,4 +1,4 @@
-use aes::Aes256;
+use aes::{Aes128, Aes256};
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
 use chacha20poly1305::{
@@ -9,6 +9,8 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use zipr_core::{Result, ZiprError};
 
+type Aes128CbcDec = cbc::Decryptor<Aes128>;
+type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 
@@ -585,6 +587,127 @@ pub fn encrypt_aes256_cbc_nopad(
     Ok(buf)
 }
 
+/// Derive the 16-byte AES-128 key and 16-byte IV for RAR3/RAR4 encryption (`LHD_SALT`).
+///
+/// Matches the public RAR3/RAR4 KDF specification:
+/// - `raw = UTF-16LE(password) || salt[0..8]`
+/// - `0x40000` (262,144) iterative SHA-1 updates feeding `raw || round_u24_le`
+/// - At every `0x4000` boundary (`i % 0x4000 == 0`), capture `digest[19]` (LSB of SHA-1 `H4`)
+///   as `iv[i / 0x4000]`
+/// - Final AES-128 key = first 4 SHA-1 32-bit digest words written in little-endian byte order
+///
+/// Both buffers are wrapped in [`zeroize::Zeroizing`] so key material is wiped on drop.
+pub fn derive_rar4_aes128_key_iv(
+    password: &str,
+    salt: &[u8; 8],
+) -> (zeroize::Zeroizing<[u8; 16]>, zeroize::Zeroizing<[u8; 16]>) {
+    const HASH_ROUNDS: usize = 0x40000;
+    const IV_STEP: usize = HASH_ROUNDS / 16; // 0x4000
+
+    // Encode password as UTF-16LE followed by the 8-byte RAR4 salt.
+    let mut material = zeroize::Zeroizing::new(Vec::with_capacity(password.len() * 2 + 8));
+    for cu in password.encode_utf16() {
+        material.extend_from_slice(&cu.to_le_bytes());
+    }
+    material.extend_from_slice(salt);
+
+    let mut hasher = <sha1::Sha1 as sha1::Digest>::new();
+    let mut iv = zeroize::Zeroizing::new([0u8; 16]);
+
+    for i in 0..HASH_ROUNDS {
+        sha1::Digest::update(&mut hasher, material.as_slice());
+        let ctr = [
+            (i & 0xFF) as u8,
+            ((i >> 8) & 0xFF) as u8,
+            ((i >> 16) & 0xFF) as u8,
+        ];
+        sha1::Digest::update(&mut hasher, ctr);
+        if i % IV_STEP == 0 {
+            let snap = sha1::Digest::finalize(hasher.clone());
+            // SHA-1 digest[19] is the least-significant byte of big-endian word H4.
+            iv[i / IV_STEP] = snap[19];
+        }
+    }
+
+    let final_digest = sha1::Digest::finalize(hasher);
+    let mut key = zeroize::Zeroizing::new([0u8; 16]);
+    for word_idx in 0..4 {
+        let base = word_idx * 4;
+        let word = u32::from_be_bytes([
+            final_digest[base],
+            final_digest[base + 1],
+            final_digest[base + 2],
+            final_digest[base + 3],
+        ]);
+        key[base..base + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    (key, iv)
+}
+
+/// Decrypt a RAR3/RAR4 AES-128-CBC ciphertext buffer using the archive entry's 8-byte salt.
+///
+/// The ciphertext must be a non-empty multiple of 16 bytes (or empty for 0-byte entries).
+pub fn decrypt_rar4_aes128_cbc(
+    ciphertext: &[u8],
+    password: &str,
+    salt: &[u8; 8],
+) -> Result<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !ciphertext.len().is_multiple_of(16) {
+        return Err(ZiprError::Codec {
+            codec: "RAR4-AES128".into(),
+            message: format!(
+                "encrypted RAR4 payload length ({}) is not a 16-byte block multiple",
+                ciphertext.len()
+            ),
+        });
+    }
+    let (key, iv) = derive_rar4_aes128_key_iv(password, salt);
+    let mut buf = ciphertext.to_vec();
+    let dec = Aes128CbcDec::new_from_slices(&*key, &*iv).map_err(|e| ZiprError::Codec {
+        codec: "RAR4-AES128".into(),
+        message: e.to_string(),
+    })?;
+    dec.decrypt_padded_mut::<NoPadding>(&mut buf)
+        .map_err(|_| ZiprError::InvalidPassword)?;
+    Ok(buf)
+}
+
+/// Encrypt a RAR3/RAR4 AES-128-CBC payload (zero-padding to a 16-byte block boundary).
+pub fn encrypt_rar4_aes128_cbc(
+    plaintext: &[u8],
+    password: &str,
+    salt: &[u8; 8],
+) -> Result<Vec<u8>> {
+    if plaintext.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (key, iv) = derive_rar4_aes128_key_iv(password, salt);
+    let padded_len = plaintext
+        .len()
+        .checked_add(15)
+        .map(|v| v & !15)
+        .ok_or_else(|| ZiprError::Codec {
+            codec: "RAR4-AES128".into(),
+            message: "RAR4 plaintext length overflow".into(),
+        })?;
+    let mut buf = vec![0u8; padded_len];
+    buf[..plaintext.len()].copy_from_slice(plaintext);
+    let enc = Aes128CbcEnc::new_from_slices(&*key, &*iv).map_err(|e| ZiprError::Codec {
+        codec: "RAR4-AES128".into(),
+        message: e.to_string(),
+    })?;
+    enc.encrypt_padded_mut::<NoPadding>(&mut buf, padded_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "RAR4-AES128".into(),
+            message: "RAR4 AES-128-CBC encryption failed".into(),
+        })?;
+    Ok(buf)
+}
+
 /// Convert a raw RAR5 BLAKE2sp digest into its keyed MAC using `HashKey`
 /// (`FHEXTRA_CRYPT_HASHMAC`, `unrar/crypt5.cpp`: `HMAC-SHA256(HashKey, digest)`).
 pub fn rar5_hash_mac_blake2sp(hash_key: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
@@ -1007,5 +1130,24 @@ mod tests {
         dec.encrypt_in_place(&mut ct_oneshot);
         assert_eq!(ct_oneshot, sample);
         assert!(WinZipAes256Encryptor::new("").is_err());
+    }
+
+    #[test]
+    fn rar4_aes128_cbc_roundtrip_and_wrong_password() {
+        let salt = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let pt = b"Hello RAR4 AES-128-CBC world!";
+        let ct = encrypt_rar4_aes128_cbc(pt, "s3cr3t-pw", &salt).unwrap();
+        assert_eq!(ct.len(), 32);
+        assert_ne!(&ct[..pt.len()], &pt[..]);
+
+        let dec = decrypt_rar4_aes128_cbc(&ct, "s3cr3t-pw", &salt).unwrap();
+        assert_eq!(&dec[..pt.len()], &pt[..]);
+        assert!(dec[pt.len()..].iter().all(|&b| b == 0));
+
+        let wrong = decrypt_rar4_aes128_cbc(&ct, "wrong-pw", &salt).unwrap();
+        assert_ne!(&wrong[..pt.len()], &pt[..]);
+
+        assert!(decrypt_rar4_aes128_cbc(&[0u8; 15], "pw", &salt).is_err());
+        assert_eq!(decrypt_rar4_aes128_cbc(&[], "pw", &salt).unwrap(), Vec::<u8>::new());
     }
 }

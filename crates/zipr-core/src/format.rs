@@ -183,9 +183,6 @@ impl FormatId {
             | Self::Bzip2
             | Self::Brotli
             | Self::Lz4 => FormatSupport::Full,
-            Self::Nsis
-            | Self::Hfs
-            | Self::Apfs => FormatSupport::IdentifyOnly,
             Self::Lzma
             | Self::CompressZ
             | Self::Base64
@@ -196,6 +193,7 @@ impl FormatId {
             | Self::Cab
             | Self::Chm
             | Self::MsiCom
+            | Self::Nsis
             | Self::Ar
             | Self::Deb
             | Self::Rpm
@@ -221,6 +219,8 @@ impl FormatId {
             | Self::Fat
             | Self::Ntfs
             | Self::Ext
+            | Self::Hfs
+            | Self::Apfs
             | Self::SquashFs
             | Self::CramFs
             | Self::Vhd
@@ -418,7 +418,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: true,
                 supports_solid: true,
-                notes: "Clean-room RAR v2/v3 parser & extractor from public format specs",
+                notes: "Clean-room RAR v2/v3 parser & extractor (m0..m5, solid chains, AES-128-CBC decryption)",
             },
             Self::Rar5 => FormatDescriptor {
                 id: self,
@@ -442,7 +442,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: true,
-                notes: "Streaming MSWIM reader (lookup table, UTF-16LE DIRENTRY, XPRESS-Huffman/LZX, SHA-1 verify)",
+                notes: "Streaming MSWIM/ESD reader (XPRESS-Huffman, LZX, LZMS/solid, SHA-1 verify)",
             },
             Self::Cab => FormatDescriptor {
                 id: self,
@@ -490,7 +490,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: true,
-                notes: "Identify-only: NSIS overlay signature detection; extraction not yet implemented",
+                notes: "Streaming NSIS overlay extractor (raw/deflate/bzip2/LZMA, solid & non-solid, path-confined)",
             },
             Self::Ar => FormatDescriptor {
                 id: self,
@@ -586,7 +586,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Streaming UDIF koly/XML plist/mish DMG reader (zero/raw/ADC/zlib/bzip2/LZMA)",
+                notes: "Streaming UDIF koly/XML plist/mish DMG reader (zero/raw/ADC/zlib/bzip2/LZFSE/LZMA)",
             },
             Self::Mslz => FormatDescriptor {
                 id: self,
@@ -802,7 +802,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: HFS/HFS+ volume signature detection; extraction not yet implemented",
+                notes: "Streaming HFS+/HFSX reader (Catalog & Extents Overflow B-Trees, UTF-16BE, symlink-safe)",
             },
             Self::Apfs => FormatDescriptor {
                 id: self,
@@ -814,7 +814,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: NXSB container signature detection; extraction not yet implemented",
+                notes: "Streaming unencrypted APFS reader (Fletcher-64, omap, FS-Tree, encrypted rejection)",
             },
             Self::SquashFs => FormatDescriptor {
                 id: self,

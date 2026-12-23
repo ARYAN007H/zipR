@@ -10,7 +10,9 @@ use std::io::{self, BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use zipr_codecs::{StreamingDigest, decompress_lzx, decompress_xpress_huffman, hex_lower};
+use zipr_codecs::{
+    StreamingDigest, decompress_lzms, decompress_lzx, decompress_xpress_huffman, hex_lower,
+};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
@@ -455,10 +457,92 @@ fn stream_wim_resource(
         return Err(ZiprError::Cancelled);
     }
     if (res.flags & RESHDR_FLAG_SOLID) != 0 {
-        return Err(ZiprError::Codec {
-            codec: "WIM/LZMS".into(),
-            message: "ESD/LZMS solid WIM compression not yet supported".into(),
-        });
+        let start = usize::try_from(res.offset)
+            .map_err(|_| ZiprError::CorruptHeader("WIM solid resource offset overflow".into()))?;
+        let end = start
+            .checked_add(
+                usize::try_from(res.compressed_size).map_err(|_| {
+                    ZiprError::CorruptHeader("WIM solid resource size overflow".into())
+                })?,
+            )
+            .ok_or_else(|| ZiprError::CorruptHeader("WIM solid resource end overflow".into()))?;
+        let raw = bytes
+            .get(start..end)
+            .ok_or_else(|| ZiprError::CorruptHeader("WIM solid resource payload truncated".into()))?;
+
+        let mut hasher = verify_hash.then(StreamingDigest::sha1);
+        let mut written = 0u64;
+        let packed = res.compressed_size.max(1);
+
+        // Support both ESD chunked solid blocks (`u64 uncomp, u64 comp, u32 chunk_size, table, chunks`)
+        // and direct single-stream LZMS solid resources.
+        let decoded_solid: Vec<u8> = if raw.len() >= 20 {
+            let hdr_uncomp = read_u64_le(raw, 0)?;
+            let hdr_comp = read_u64_le(raw, 8)?;
+            let hdr_cs = read_u32_le(raw, 16)?;
+            if hdr_uncomp == res.original_size
+                && hdr_uncomp > 0
+                && hdr_cs.is_power_of_two()
+                && (512..=MAX_CHUNK_SIZE).contains(&hdr_cs)
+                && hdr_comp <= (raw.len() - 20) as u64
+            {
+                let mut buf = Vec::with_capacity((hdr_uncomp as usize).min(STREAM_SCRATCH_BYTES));
+                let inner_res = ResHdr {
+                    flags: RESHDR_FLAG_COMPRESSED,
+                    compressed_size: (raw.len() - 20) as u64,
+                    offset: (start + 20) as u64,
+                    original_size: hdr_uncomp,
+                };
+                stream_wim_resource(
+                    bytes,
+                    WimCompression::Lzms,
+                    hdr_cs,
+                    &inner_res,
+                    None,
+                    entry_name,
+                    &mut buf,
+                    false,
+                    guard,
+                    cancel,
+                )?;
+                buf
+            } else {
+                let target = usize::try_from(res.original_size)
+                    .map_err(|_| ZiprError::CorruptHeader("WIM solid size overflow".into()))?;
+                decompress_lzms(raw, target)?
+            }
+        } else {
+            let target = usize::try_from(res.original_size)
+                .map_err(|_| ZiprError::CorruptHeader("WIM solid size overflow".into()))?;
+            decompress_lzms(raw, target)?
+        };
+
+        for slice in decoded_solid.chunks(STREAM_SCRATCH_BYTES) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let n = slice.len() as u64;
+            written = written.saturating_add(n);
+            guard.record_bytes(n)?;
+            guard.check_ratio(entry_name, written, packed)?;
+            if let Some(ref mut h) = hasher {
+                h.update(slice);
+            }
+            out.write_all(slice)?;
+        }
+
+        if let (Some(h), Some(expected)) = (hasher, expected_hash) {
+            let actual_hex = h.finalize_hex();
+            let expected_hex = hex_lower(&expected);
+            if actual_hex != expected_hex {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry_name.to_string(),
+                    expected: expected_hex,
+                    actual: actual_hex,
+                });
+            }
+        }
+        return Ok(written);
     }
 
     let start = usize::try_from(res.offset)
@@ -503,12 +587,6 @@ fn stream_wim_resource(
             out.write_all(slice)?;
         }
     } else {
-        if compression == WimCompression::Lzms {
-            return Err(ZiprError::Codec {
-                codec: "WIM/LZMS".into(),
-                message: "ESD/LZMS WIM compression not yet supported".into(),
-            });
-        }
         let cs = (chunk_size as u64).max(1);
         let num_chunks = res.original_size.div_ceil(cs);
         let entry_sz = if res.original_size >= (1u64 << 32) {
@@ -564,12 +642,7 @@ fn stream_wim_resource(
                     WimCompression::Xpress => decompress_xpress_huffman(chunk_in, chunk_uncomp)?,
                     WimCompression::Lzx => decompress_lzx(chunk_in, lzx_bits, chunk_uncomp)?,
                     WimCompression::None => chunk_in.to_vec(),
-                    WimCompression::Lzms => {
-                        return Err(ZiprError::Codec {
-                            codec: "WIM/LZMS".into(),
-                            message: "ESD/LZMS WIM compression not yet supported".into(),
-                        });
-                    }
+                    WimCompression::Lzms => decompress_lzms(chunk_in, chunk_uncomp)?,
                 };
                 &decoded_owned
             };
@@ -1221,14 +1294,14 @@ mod tests {
         let c = WimContainer::open(ArchiveSource::from_bytes("bad.wim", wim)).unwrap();
         assert!(matches!(c.verify_all(None), Err(ZiprError::ChecksumMismatch { .. })));
 
-        // Solid/LZMS resource must return explicit ZiprError::Codec.
+        // Corrupt solid/LZMS resource must return an explicit LZMS error (no panic).
         let lzms_hash = sha1_hash(b"solid");
         let mut meta_lzms = vec![0u8; 8];
         meta_lzms.extend_from_slice(&make_direntry("solid.bin", 0, 0, lzms_hash));
         meta_lzms.extend_from_slice(&[0u8; 8]);
         let wim_lzms = build_synthetic_wim(
             FLAG_COMPRESSION | FLAG_COMPRESS_LZMS,
-            &[(b"solid", RESHDR_FLAG_SOLID, lzms_hash, 5)],
+            &[(b"bad!", RESHDR_FLAG_SOLID, lzms_hash, 512)],
             &meta_lzms,
         );
         let c_lzms = WimContainer::open(ArchiveSource::from_bytes("esd.wim", wim_lzms)).unwrap();

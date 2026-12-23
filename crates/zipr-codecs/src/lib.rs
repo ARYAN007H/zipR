@@ -1,6 +1,8 @@
 pub mod codecs;
 pub mod crypto;
 pub mod filters;
+pub mod lzfse;
+pub mod lzms;
 pub mod lzx;
 
 pub use codecs::{
@@ -11,13 +13,16 @@ pub use codecs::{
     decompress_zlib, decompress_zlib_bounded, decompress_zstd_into, decompress_zstd_single_frame,
     decompress_zstd_with, run_live_benchmark,
 };
+pub use lzfse::{decode_lzvn, decompress_lzfse};
+pub use lzms::{decode_lzms_x86, decompress_lzms};
 pub use lzx::{LzxDecoder, decompress_lzx, decompress_xpress_huffman, decompress_xpress_lz77};
 pub use crypto::{
     Blake2spHasher, Crc64Hasher, DigestSet, WinZipAes256Encryptor, ZIPR_V2_ARGON2_M_COST_KIB,
     ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys, blake2sp_hash, blake3_hash,
-    crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad, decrypt_xchacha20,
-    decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params, derive_rar5_keys,
-    derive_zipr_v2_subkeys, encrypt_aes256_cbc_nopad, encrypt_xchacha20, encrypt_xchacha20_aad,
+    crc32_hash, crc64_ecma182, ct_eq, decrypt_aes256_cbc_nopad, decrypt_rar4_aes128_cbc,
+    decrypt_xchacha20, decrypt_xchacha20_aad, derive_key_argon2id, derive_key_argon2id_params,
+    derive_rar4_aes128_key_iv, derive_rar5_keys, derive_zipr_v2_subkeys,
+    encrypt_aes256_cbc_nopad, encrypt_rar4_aes128_cbc, encrypt_xchacha20, encrypt_xchacha20_aad,
     fill_csprng, hash_reader_all, hash_reader_single, hex_lower, rar5_hash_mac_blake2sp,
     rar5_hash_mac_crc32, HashAlgorithm, StreamingDigest,
     sha1_hash, sha256_hash,

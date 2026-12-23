@@ -5,6 +5,7 @@ use zipr_codecs::{
     Blake2spHasher, Crc64Hasher, WinZipAes256Encryptor, blake2sp_hash, crc64_ecma182,
     decode_bcj_arm, decode_bcj_arm64, decode_bcj_x86, decode_delta, decode_ms_szdd,
     decode_rar5_arm, decode_rar5_delta, decode_rar5_e8, decode_unix_compress_z,
+    decrypt_rar4_aes128_cbc, decompress_lzfse, decompress_lzms,
 };
 use zipr_formats::matches_glob;
 
@@ -16,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     let payload = &data[1..];
 
     // Binary/executable & legacy filters must never panic on arbitrary bytes.
-    match selector % 9 {
+    match selector % 12 {
         0 => {
             let mut buf = payload.to_vec();
             decode_bcj_x86(&mut buf, 0);
@@ -47,6 +48,18 @@ fuzz_target!(|data: &[u8]| {
         }
         7 => {
             let _ = decode_ms_szdd(payload);
+        }
+        8 => {
+            let _ = decompress_lzms(payload, 4096);
+        }
+        9 => {
+            let _ = decompress_lzfse(payload, 4096);
+        }
+        10 => {
+            if payload.len() <= 256 {
+                let salt = [0x42u8; 8];
+                let _ = decrypt_rar4_aes128_cbc(payload, "fuzz", &salt);
+            }
         }
         _ => {
             let _ = decode_unix_compress_z(payload);

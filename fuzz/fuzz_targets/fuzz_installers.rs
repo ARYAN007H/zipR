@@ -16,6 +16,7 @@ const NAMES: &[&str] = &[
     "fuzz.xar",
     "fuzz.chm",
     "fuzz.wim",
+    "fuzz.exe",
 ];
 
 fuzz_target!(|data: &[u8]| {
