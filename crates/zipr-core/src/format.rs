@@ -184,14 +184,8 @@ impl FormatId {
             | Self::Brotli
             | Self::Lz4 => FormatSupport::Full,
             Self::Nsis
-            | Self::Udf
             | Self::Hfs
-            | Self::Apfs
-            | Self::CramFs
-            | Self::Uefi
-            | Self::Avb
-            | Self::Lvm
-            | Self::Lp => FormatSupport::IdentifyOnly,
+            | Self::Apfs => FormatSupport::IdentifyOnly,
             Self::Lzma
             | Self::CompressZ
             | Self::Base64
@@ -220,6 +214,7 @@ impl FormatId {
             | Self::MachO
             | Self::Mub
             | Self::Iso
+            | Self::Udf
             | Self::Gpt
             | Self::Mbr
             | Self::Apm
@@ -227,11 +222,16 @@ impl FormatId {
             | Self::Ntfs
             | Self::Ext
             | Self::SquashFs
+            | Self::CramFs
             | Self::Vhd
             | Self::Vhdx
             | Self::Qcow2
             | Self::Vdi
-            | Self::Vmdk => FormatSupport::ExtractOnly,
+            | Self::Vmdk
+            | Self::Uefi
+            | Self::Avb
+            | Self::Lvm
+            | Self::Lp => FormatSupport::ExtractOnly,
         }
     }
 
@@ -718,7 +718,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: ECMA-167 UDF optical image detection; extraction not yet implemented",
+                notes: "Streaming ECMA-167 UDF optical reader (AVDP/MVDS/FSD, FE/EFE, Short/Long/Ext/inline ADs, sparse, CS0)",
             },
             Self::Gpt => FormatDescriptor {
                 id: self,
@@ -838,7 +838,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: CramFS superblock signature detection; extraction not yet implemented",
+                notes: "Streaming CramFS reader (FSID v2 CRC32, zlib/uncompressed/hole blocks, cycle guard, symlink metadata)",
             },
             Self::Vhd => FormatDescriptor {
                 id: self,
@@ -910,7 +910,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: EFI Firmware Volume signature detection; extraction not yet implemented",
+                notes: "Streaming UEFI Firmware Volume (_FVH) reader (FFS files, sections, UI UTF-16LE, GUID-defined LZMA)",
             },
             Self::Avb => FormatDescriptor {
                 id: self,
@@ -922,7 +922,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: AVB0 vbmeta header detection; extraction not yet implemented",
+                notes: "Streaming Android Verified Boot (AVB0) vbmeta reader (header JSON, public key, descriptor chain)",
             },
             Self::Lvm => FormatDescriptor {
                 id: self,
@@ -934,7 +934,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: LVM2 LABELONE metadata detection; extraction not yet implemented",
+                notes: "Streaming Linux LVM2 reader (LABELONE/MDA CRC32, metadata parser, linear & striped LVs)",
             },
             Self::Lp => FormatDescriptor {
                 id: self,
@@ -946,7 +946,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: Android liblp super partition detection; extraction not yet implemented",
+                notes: "Streaming Android liblp dynamic partition (super) reader (geometry, linear/zero extents)",
             },
         }
     }

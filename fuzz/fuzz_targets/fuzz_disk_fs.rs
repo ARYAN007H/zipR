@@ -16,6 +16,12 @@ const NAMES: &[&str] = &[
     "fuzz.ntfs",
     "fuzz.sqfs",
     "fuzz.ext4",
+    "fuzz.cramfs",
+    "fuzz.udf",
+    "fuzz.super",
+    "fuzz.avb",
+    "fuzz.fd",
+    "fuzz.lvm",
     "fuzz.img",
 ];
 
