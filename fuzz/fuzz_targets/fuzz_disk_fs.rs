@@ -11,6 +11,8 @@ const NAMES: &[&str] = &[
     "fuzz.vhdx",
     "fuzz.qcow2",
     "fuzz.vdi",
+    "fuzz.vmdk",
+    "fuzz.dmg",
     "fuzz.ntfs",
     "fuzz.sqfs",
     "fuzz.ext4",

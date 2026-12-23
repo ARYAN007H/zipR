@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use zipr_codecs::decompress_zlib_bounded;
 
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter, ExtractOptions,
@@ -155,7 +156,10 @@ enum SparseRun {
 
 #[derive(Debug, Clone)]
 enum DiskSpan {
-    Raw { offset: usize, len: usize },
+    Raw {
+        offset: usize,
+        len: usize,
+    },
     Extents(Vec<(usize, usize)>),
     Synthetic(Vec<u8>),
     AndroidSparse {
@@ -192,6 +196,13 @@ enum DiskSpan {
         logical_sector_size: u64,
         virtual_size: u64,
     },
+    Vmdk {
+        grains: Vec<u64>,
+        grain_bytes: usize,
+        virtual_size: u64,
+        compressed: bool,
+        has_markers: bool,
+    },
 }
 
 /// Wave 3 unified parser for Disk, Partition, Virtual Machine, and Filesystem Images:
@@ -225,6 +236,7 @@ impl DiskImageContainer {
             FormatId::Vhdx => parse_vhdx(bytes)?,
             FormatId::Qcow2 => parse_qcow2(bytes)?,
             FormatId::Vdi => parse_vdi(bytes)?,
+            FormatId::Vmdk => parse_vmdk(bytes)?,
             _ => return Err(ZiprError::UnsupportedFormat(format!("{format:?}"))),
         };
         Ok(Self {
@@ -249,6 +261,61 @@ impl ArchiveContainer for DiskImageContainer {
         &self.entries
     }
 
+    fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
+        let mut files = 0u64;
+        let mut total = 0u64;
+        let bytes = self.source.as_bytes();
+        let guard = BombGuard::new(Default::default());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut sink = std::io::sink();
+        let zero_buf = vec![0; STREAM_SCRATCH_BYTES];
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            if let Some(DiskSpan::Vmdk {
+                grains,
+                grain_bytes,
+                virtual_size,
+                compressed,
+                has_markers,
+            }) = self.spans.get(idx)
+            {
+                let mut written = 0;
+                stream_vmdk(
+                    bytes,
+                    grains,
+                    *grain_bytes,
+                    *virtual_size,
+                    *compressed,
+                    *has_markers,
+                    &mut sink,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut written,
+                    &guard,
+                    &cancel,
+                )?;
+                files += 1;
+                total = total.checked_add(written).ok_or_else(|| ZiprError::Codec {
+                    codec: "VMDK".into(),
+                    message: "verification byte count overflow".into(),
+                })?;
+            } else {
+                let data = self.read_entry_bytes(entry.id, None, None)?;
+                files += 1;
+                total = total
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| ZiprError::Codec {
+                        codec: "disk image".into(),
+                        message: "verification byte count overflow".into(),
+                    })?;
+            }
+        }
+        Ok((files, total))
+    }
+
     fn read_entry_bytes(
         &self,
         entry_id: u64,
@@ -270,8 +337,7 @@ impl ArchiveContainer for DiskImageContainer {
                 if *offset > bytes.len() {
                     return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
                 }
-                let take_end = max_bytes
-                    .map_or(end, |lim| offset.saturating_add(lim).min(end));
+                let take_end = max_bytes.map_or(end, |lim| offset.saturating_add(lim).min(end));
                 bytes[*offset..take_end].to_vec()
             }
             DiskSpan::Extents(runs) => {
@@ -285,8 +351,8 @@ impl ArchiveContainer for DiskImageContainer {
                     let end = off.saturating_add(len).min(bytes.len());
                     if off < bytes.len() {
                         let avail = end - off;
-                        let take = max_bytes
-                            .map_or(avail, |lim| avail.min(lim.saturating_sub(acc.len())));
+                        let take =
+                            max_bytes.map_or(avail, |lim| avail.min(lim.saturating_sub(acc.len())));
                         acc.extend_from_slice(&bytes[off..off + take]);
                     }
                 }
@@ -300,10 +366,11 @@ impl ArchiveContainer for DiskImageContainer {
                 let target_len =
                     resolve_in_memory_target_len("AndroidSparse", *total_bytes, max_bytes)?;
                 let mut acc = Vec::new();
-                acc.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
-                    codec: "AndroidSparse".into(),
-                    message: format!("cannot allocate {target_len} bytes for sparse image"),
-                })?;
+                acc.try_reserve_exact(target_len)
+                    .map_err(|_| ZiprError::Codec {
+                        codec: "AndroidSparse".into(),
+                        message: format!("cannot allocate {target_len} bytes for sparse image"),
+                    })?;
                 for run in runs {
                     let rem = target_len.saturating_sub(acc.len());
                     if rem == 0 {
@@ -313,7 +380,9 @@ impl ArchiveContainer for DiskImageContainer {
                         SparseRun::Raw { offset, len } => {
                             let take = len.min(rem);
                             let end = offset.checked_add(take).ok_or_else(|| {
-                                ZiprError::CorruptHeader("Android sparse raw offset overflow".into())
+                                ZiprError::CorruptHeader(
+                                    "Android sparse raw offset overflow".into(),
+                                )
                             })?;
                             if end > bytes.len() {
                                 return Err(ZiprError::CorruptHeader(
@@ -403,6 +472,21 @@ impl ArchiveContainer for DiskImageContainer {
                 *block_size,
                 *logical_sector_size,
                 *virtual_size,
+                max_bytes,
+            )?,
+            DiskSpan::Vmdk {
+                grains,
+                grain_bytes,
+                virtual_size,
+                compressed,
+                has_markers,
+            } => materialize_vmdk(
+                bytes,
+                grains,
+                *grain_bytes,
+                *virtual_size,
+                *compressed,
+                *has_markers,
                 max_bytes,
             )?,
         };
@@ -595,6 +679,29 @@ impl ArchiveContainer for DiskImageContainer {
                     cancel,
                 )?;
             }
+            DiskSpan::Vmdk {
+                grains,
+                grain_bytes,
+                virtual_size,
+                compressed,
+                has_markers,
+            } => {
+                stream_vmdk(
+                    bytes,
+                    grains,
+                    *grain_bytes,
+                    *virtual_size,
+                    *compressed,
+                    *has_markers,
+                    out,
+                    &zero_buf,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut entry_written,
+                    &bomb_guard,
+                    cancel,
+                )?;
+            }
         }
         Ok(entry_written)
     }
@@ -654,9 +761,7 @@ impl ArchiveContainer for DiskImageContainer {
                 match span {
                     DiskSpan::Raw { offset, len } => {
                         if *offset > bytes.len() {
-                            return Err(ZiprError::CorruptHeader(
-                                "disk span out of bounds".into(),
-                            ));
+                            return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
                         }
                         let end = offset.saturating_add(*len).min(bytes.len());
                         stream_write_slice(
@@ -807,6 +912,29 @@ impl ArchiveContainer for DiskImageContainer {
                             &options.cancel_flag,
                         )?;
                     }
+                    DiskSpan::Vmdk {
+                        grains,
+                        grain_bytes,
+                        virtual_size,
+                        compressed,
+                        has_markers,
+                    } => {
+                        stream_vmdk(
+                            bytes,
+                            grains,
+                            *grain_bytes,
+                            *virtual_size,
+                            *compressed,
+                            *has_markers,
+                            &mut writer,
+                            &zero_buf,
+                            &entry.path,
+                            entry.packed_size,
+                            &mut entry_written,
+                            &bomb_guard,
+                            &options.cancel_flag,
+                        )?;
+                    }
                 }
                 Ok(())
             })();
@@ -829,9 +957,7 @@ impl ArchiveContainer for DiskImageContainer {
                 }
             };
             #[cfg(unix)]
-            if needs_fchmod
-                && let Some(mode) = req_mode
-            {
+            if needs_fchmod && let Some(mode) = req_mode {
                 set_file_permissions_safe(&target_file, mode);
             }
             set_file_mtime_safe(&target_file, entry.modified_unix);
@@ -864,7 +990,9 @@ impl ArchiveContainer for DiskImageContainer {
 /// Real ISO-9660 (+ Joliet UTF-16BE SVD preference) directory tree traversal & file extraction.
 fn parse_iso9660(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 0x8800 || &bytes[0x8001..0x8006] != b"CD001" {
-        return Err(ZiprError::CorruptHeader("missing ISO-9660 CD001 signature".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing ISO-9660 CD001 signature".into(),
+        ));
     }
     let mut sector = 16usize;
     let mut root_lba = 0usize;
@@ -1014,7 +1142,9 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let num_parts = u32::from_le_bytes(bytes[512 + 80..512 + 84].try_into().expect("4")) as usize;
     let entry_size = u32::from_le_bytes(bytes[512 + 84..512 + 88].try_into().expect("4")) as usize;
     if entry_size < 128 {
-        return Err(ZiprError::CorruptHeader("invalid GPT partition entry size".into()));
+        return Err(ZiprError::CorruptHeader(
+            "invalid GPT partition entry size".into(),
+        ));
     }
 
     let mut entries = Vec::new();
@@ -1048,7 +1178,10 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             format!("{}_{}.img", i, String::from_utf16_lossy(&u16s))
         };
         let byte_off = first_lba.saturating_mul(512);
-        let byte_len = last_lba.saturating_sub(first_lba).saturating_add(1).saturating_mul(512);
+        let byte_len = last_lba
+            .saturating_sub(first_lba)
+            .saturating_add(1)
+            .saturating_mul(512);
         let mut e = VfsEntry::from_raw_path(entries.len() as u64, &label, false);
         e.size = byte_len as u64;
         e.packed_size = byte_len as u64;
@@ -1064,7 +1197,9 @@ fn parse_gpt(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 
 fn parse_mbr(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 512 || bytes[510] != 0x55 || bytes[511] != 0xAA {
-        return Err(ZiprError::CorruptHeader("missing MBR 0x55AA signature".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing MBR 0x55AA signature".into(),
+        ));
     }
     let mut entries = Vec::new();
     let mut spans = Vec::new();
@@ -1074,7 +1209,8 @@ fn parse_mbr(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         if ptype == 0 {
             continue;
         }
-        let lba_start = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().expect("4")) as usize;
+        let lba_start =
+            u32::from_le_bytes(bytes[off + 8..off + 12].try_into().expect("4")) as usize;
         let sectors = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().expect("4")) as usize;
         let mut e = VfsEntry::from_raw_path(
             entries.len() as u64,
@@ -1108,7 +1244,14 @@ fn parse_apm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
             .to_string();
         let mut e = VfsEntry::from_raw_path(
             entries.len() as u64,
-            &format!("{}.img", if name.is_empty() { format!("apm_{i}") } else { name }),
+            &format!(
+                "{}.img",
+                if name.is_empty() {
+                    format!("apm_{i}")
+                } else {
+                    name
+                }
+            ),
             false,
         );
         let Some(byte_off) = start.checked_mul(512) else {
@@ -1142,7 +1285,11 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let root_entries = u16::from_le_bytes([bytes[17], bytes[18]]) as usize;
     let fat_secs16 = u16::from_le_bytes([bytes[22], bytes[23]]) as usize;
     let fat_secs32 = u32::from_le_bytes(bytes[36..40].try_into().expect("4")) as usize;
-    let fat_secs = if fat_secs16 != 0 { fat_secs16 } else { fat_secs32 };
+    let fat_secs = if fat_secs16 != 0 {
+        fat_secs16
+    } else {
+        fat_secs32
+    };
 
     let fat_total_secs = num_fats
         .checked_mul(fat_secs)
@@ -1152,7 +1299,9 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         .checked_mul(bytes_per_sec)
         .ok_or_else(|| ZiprError::CorruptHeader("FAT root directory offset overflow".into()))?;
     if root_dir_off >= bytes.len() {
-        return Err(ZiprError::CorruptHeader("FAT root directory out of bounds".into()));
+        return Err(ZiprError::CorruptHeader(
+            "FAT root directory out of bounds".into(),
+        ));
     }
     let root_dir_bytes = root_entries
         .checked_mul(32)
@@ -1189,7 +1338,11 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         }
         let stem = String::from_utf8_lossy(&rec[0..8]).trim().to_string();
         let ext = String::from_utf8_lossy(&rec[8..11]).trim().to_string();
-        let name = if ext.is_empty() { stem } else { format!("{stem}.{ext}") };
+        let name = if ext.is_empty() {
+            stem
+        } else {
+            format!("{stem}.{ext}")
+        };
         let is_dir = (rec[11] & 0x10) != 0;
         let clus = ((u16::from_le_bytes([rec[20], rec[21]]) as usize) << 16)
             | (u16::from_le_bytes([rec[26], rec[27]]) as usize);
@@ -1207,7 +1360,10 @@ fn parse_fat(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         e.packed_size = e.size;
         e.codec = CodecId::Filesystem;
         entries.push(e);
-        spans.push(DiskSpan::Raw { offset: off, len: size });
+        spans.push(DiskSpan::Raw {
+            offset: off,
+            len: size,
+        });
     }
     Ok((entries, spans))
 }
@@ -1234,7 +1390,9 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let record_size: usize = if raw_cpfr < 0 {
         let shift = (-raw_cpfr) as u32;
         if shift > 16 {
-            return Err(ZiprError::CorruptHeader("invalid NTFS MFT record size".into()));
+            return Err(ZiprError::CorruptHeader(
+                "invalid NTFS MFT record size".into(),
+            ));
         }
         1usize << shift
     } else if raw_cpfr == 0 {
@@ -1243,7 +1401,9 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         (raw_cpfr as usize).saturating_mul(cluster_size)
     };
     if !(256..=65_536).contains(&record_size) {
-        return Err(ZiprError::CorruptHeader("NTFS MFT record size out of bounds".into()));
+        return Err(ZiprError::CorruptHeader(
+            "NTFS MFT record size out of bounds".into(),
+        ));
     }
 
     let mut entries = Vec::new();
@@ -1252,10 +1412,16 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let max_records = 65_536usize;
 
     for idx in 0..max_records {
-        let Some(rec_off) = idx.checked_mul(record_size).and_then(|v| mft_off.checked_add(v)) else {
+        let Some(rec_off) = idx
+            .checked_mul(record_size)
+            .and_then(|v| mft_off.checked_add(v))
+        else {
             break;
         };
-        if rec_off.checked_add(record_size).is_none_or(|end| end > bytes.len()) {
+        if rec_off
+            .checked_add(record_size)
+            .is_none_or(|end| end > bytes.len())
+        {
             break;
         }
         let raw_rec = &bytes[rec_off..rec_off + record_size];
@@ -1318,7 +1484,8 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                 // $DATA attribute
                 if non_res == 0 {
                     let val_len =
-                        u32::from_le_bytes(rec[apos + 16..apos + 20].try_into().expect("4")) as usize;
+                        u32::from_le_bytes(rec[apos + 16..apos + 20].try_into().expect("4"))
+                            as usize;
                     let val_off = u16::from_le_bytes([rec[apos + 20], rec[apos + 21]]) as usize;
                     let dstart = apos.saturating_add(val_off);
                     let dend = dstart.saturating_add(val_len).min(apos + alen);
@@ -1357,7 +1524,6 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 
     Ok((entries, spans))
 }
-
 
 /// Restores original sector-tail bytes in an NTFS MFT `FILE` record from its Update Sequence Array.
 /// Returns `false` if the USA bounds are malformed or a sector tail does not match the USN.
@@ -1413,7 +1579,10 @@ fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)
         }
         let len_bytes = (hdr & 0x0F) as usize;
         let off_bytes = (hdr >> 4) as usize;
-        if len_bytes > 8 || off_bytes > 8 || pos.saturating_add(len_bytes).saturating_add(off_bytes) > runs.len() {
+        if len_bytes > 8
+            || off_bytes > 8
+            || pos.saturating_add(len_bytes).saturating_add(off_bytes) > runs.len()
+        {
             break;
         }
         let mut run_len = 0u64;
@@ -1442,7 +1611,9 @@ fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)
 
 fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 28 || &bytes[0..4] != b"\x3A\xFF\x26\xED" {
-        return Err(ZiprError::CorruptHeader("missing Android sparse magic".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing Android sparse magic".into(),
+        ));
     }
     let hdr_sz = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
     let chunk_hdr_sz = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
@@ -1471,7 +1642,11 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
         let ctype = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
         let chunk_sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("4")) as usize;
         let total_sz = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().expect("4")) as usize;
-        if total_sz < chunk_hdr_sz || pos.checked_add(total_sz).is_none_or(|end| end > bytes.len()) {
+        if total_sz < chunk_hdr_sz
+            || pos
+                .checked_add(total_sz)
+                .is_none_or(|end| end > bytes.len())
+        {
             return Err(ZiprError::CorruptHeader(
                 "Android sparse chunk truncated or invalid total_sz".into(),
             ));
@@ -1544,10 +1719,7 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
     let mut e = VfsEntry::from_raw_path(0, "raw_partition.img", false);
     e.size = total_bytes;
     e.packed_size = bytes.len() as u64;
-    Ok((
-        vec![e],
-        vec![DiskSpan::AndroidSparse { runs, total_bytes }],
-    ))
+    Ok((vec![e], vec![DiskSpan::AndroidSparse { runs, total_bytes }]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1774,10 +1946,11 @@ fn materialize_dynamic_vhd(
 ) -> Result<Vec<u8>> {
     let target_len = resolve_in_memory_target_len("VHD-Dynamic", virtual_size, max_bytes)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
-        codec: "VHD-Dynamic".into(),
-        message: format!("cannot allocate {target_len} bytes for dynamic VHD"),
-    })?;
+    out.try_reserve_exact(target_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "VHD-Dynamic".into(),
+            message: format!("cannot allocate {target_len} bytes for dynamic VHD"),
+        })?;
 
     let mut block_idx = 0usize;
     while out.len() < target_len {
@@ -1850,7 +2023,9 @@ fn parse_vhd(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let body_len = bytes.len() - 512;
     let f = &bytes[body_len..];
     if &f[0..8] != b"conectix" {
-        return Err(ZiprError::CorruptHeader("missing VHD conectix footer".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing VHD conectix footer".into(),
+        ));
     }
     let data_offset_u64 = u64::from_be_bytes(f[16..24].try_into().expect("8"));
     let cur_size = u64::from_be_bytes(f[48..56].try_into().expect("8"));
@@ -1895,15 +2070,14 @@ fn parse_vhd(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                     "invalid VHD dynamic block size {block_size}"
                 )));
             }
-            let table_offset = usize::try_from(table_off_u64).map_err(|_| {
-                ZiprError::CorruptHeader("VHD BAT offset overflow".into())
-            })?;
-            let bat_bytes = max_entries.checked_mul(4).ok_or_else(|| {
-                ZiprError::CorruptHeader("VHD BAT size overflow".into())
-            })?;
-            let bat_end = table_offset.checked_add(bat_bytes).ok_or_else(|| {
-                ZiprError::CorruptHeader("VHD BAT end overflow".into())
-            })?;
+            let table_offset = usize::try_from(table_off_u64)
+                .map_err(|_| ZiprError::CorruptHeader("VHD BAT offset overflow".into()))?;
+            let bat_bytes = max_entries
+                .checked_mul(4)
+                .ok_or_else(|| ZiprError::CorruptHeader("VHD BAT size overflow".into()))?;
+            let bat_end = table_offset
+                .checked_add(bat_bytes)
+                .ok_or_else(|| ZiprError::CorruptHeader("VHD BAT end overflow".into()))?;
             if bat_end > body_len {
                 return Err(ZiprError::CorruptHeader("VHD BAT truncated".into()));
             }
@@ -1933,7 +2107,9 @@ fn parse_vhd(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 /// Parse a QEMU QCOW2 (v2/v3) disk image header. Rejects encrypted or backing-file chains explicitly.
 fn parse_qcow2(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 72 || &bytes[0..4] != b"QFI\xFB" {
-        return Err(ZiprError::CorruptHeader("missing QCOW2 QFI signature".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing QCOW2 QFI signature".into(),
+        ));
     }
     let version = u32::from_be_bytes(bytes[4..8].try_into().expect("4"));
     if version != 2 && version != 3 {
@@ -1964,15 +2140,14 @@ fn parse_qcow2(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     }
     let l1_size = u32::from_be_bytes(bytes[36..40].try_into().expect("4")) as usize;
     let l1_off_u64 = u64::from_be_bytes(bytes[40..48].try_into().expect("8"));
-    let l1_offset = usize::try_from(l1_off_u64).map_err(|_| {
-        ZiprError::CorruptHeader("QCOW2 L1 table offset overflow".into())
-    })?;
-    let l1_bytes = l1_size.checked_mul(8).ok_or_else(|| {
-        ZiprError::CorruptHeader("QCOW2 L1 table size overflow".into())
-    })?;
-    let l1_end = l1_offset.checked_add(l1_bytes).ok_or_else(|| {
-        ZiprError::CorruptHeader("QCOW2 L1 table end overflow".into())
-    })?;
+    let l1_offset = usize::try_from(l1_off_u64)
+        .map_err(|_| ZiprError::CorruptHeader("QCOW2 L1 table offset overflow".into()))?;
+    let l1_bytes = l1_size
+        .checked_mul(8)
+        .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 L1 table size overflow".into()))?;
+    let l1_end = l1_offset
+        .checked_add(l1_bytes)
+        .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 L1 table end overflow".into()))?;
     if l1_end > bytes.len() {
         return Err(ZiprError::CorruptHeader("QCOW2 L1 table truncated".into()));
     }
@@ -2092,9 +2267,8 @@ fn stream_qcow2<W: Write + ?Sized>(
                 "QCOW2 L2 table offset 0x{l2_table_off:x} is not aligned to cluster size {cluster_size}"
             )));
         }
-        let l2_off = usize::try_from(l2_table_off).map_err(|_| {
-            ZiprError::CorruptHeader("QCOW2 L2 table offset overflow".into())
-        })?;
+        let l2_off = usize::try_from(l2_table_off)
+            .map_err(|_| ZiprError::CorruptHeader("QCOW2 L2 table offset overflow".into()))?;
         let l2_entry_pos = l2_off
             .checked_add(l2_idx * 8)
             .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 L2 entry offset overflow".into()))?;
@@ -2106,8 +2280,7 @@ fn stream_qcow2<W: Write + ?Sized>(
                 "QCOW2 L2 table for cluster {virt_cluster} out of bounds"
             )));
         }
-        let l2_entry =
-            u64::from_be_bytes(bytes[l2_entry_pos..l2_entry_end].try_into().expect("8"));
+        let l2_entry = u64::from_be_bytes(bytes[l2_entry_pos..l2_entry_end].try_into().expect("8"));
         if (l2_entry & COMPRESSED_FLAG) != 0 {
             let x = 62 - (cluster_bits - 8);
             let host_off_u64 = l2_entry & ((1u64 << x) - 1);
@@ -2167,9 +2340,9 @@ fn stream_qcow2<W: Write + ?Sized>(
                 let host_off = usize::try_from(host_off_u64).map_err(|_| {
                     ZiprError::CorruptHeader("QCOW2 cluster offset overflow".into())
                 })?;
-                let host_end = host_off.checked_add(copy_len).ok_or_else(|| {
-                    ZiprError::CorruptHeader("QCOW2 cluster end overflow".into())
-                })?;
+                let host_end = host_off
+                    .checked_add(copy_len)
+                    .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 cluster end overflow".into()))?;
                 if host_end > bytes.len() {
                     return Err(ZiprError::CorruptHeader(format!(
                         "QCOW2 cluster {virt_cluster} truncated"
@@ -2209,10 +2382,11 @@ fn materialize_qcow2(
 
     let target_len = resolve_in_memory_target_len("QCOW2", virtual_size, max_bytes)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
-        codec: "QCOW2".into(),
-        message: format!("cannot allocate {target_len} bytes for QCOW2 image"),
-    })?;
+    out.try_reserve_exact(target_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "QCOW2".into(),
+            message: format!("cannot allocate {target_len} bytes for QCOW2 image"),
+        })?;
 
     let l2_entries = cluster_size / 8;
     let max_comp_decoded = (bytes.len() as u64)
@@ -2243,9 +2417,8 @@ fn materialize_qcow2(
                 "QCOW2 L2 table offset 0x{l2_table_off:x} is not aligned to cluster size {cluster_size}"
             )));
         }
-        let l2_off = usize::try_from(l2_table_off).map_err(|_| {
-            ZiprError::CorruptHeader("QCOW2 L2 table offset overflow".into())
-        })?;
+        let l2_off = usize::try_from(l2_table_off)
+            .map_err(|_| ZiprError::CorruptHeader("QCOW2 L2 table offset overflow".into()))?;
         let l2_entry_pos = l2_off
             .checked_add(l2_idx * 8)
             .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 L2 entry offset overflow".into()))?;
@@ -2257,8 +2430,7 @@ fn materialize_qcow2(
                 "QCOW2 L2 table for cluster {virt_cluster} out of bounds"
             )));
         }
-        let l2_entry =
-            u64::from_be_bytes(bytes[l2_entry_pos..l2_entry_end].try_into().expect("8"));
+        let l2_entry = u64::from_be_bytes(bytes[l2_entry_pos..l2_entry_end].try_into().expect("8"));
         if (l2_entry & COMPRESSED_FLAG) != 0 {
             let x = 62 - (cluster_bits - 8);
             let host_off_u64 = l2_entry & ((1u64 << x) - 1);
@@ -2305,9 +2477,9 @@ fn materialize_qcow2(
                 let host_off = usize::try_from(host_off_u64).map_err(|_| {
                     ZiprError::CorruptHeader("QCOW2 cluster offset overflow".into())
                 })?;
-                let host_end = host_off.checked_add(copy_len).ok_or_else(|| {
-                    ZiprError::CorruptHeader("QCOW2 cluster end overflow".into())
-                })?;
+                let host_end = host_off
+                    .checked_add(copy_len)
+                    .ok_or_else(|| ZiprError::CorruptHeader("QCOW2 cluster end overflow".into()))?;
                 if host_end > bytes.len() {
                     return Err(ZiprError::CorruptHeader(format!(
                         "QCOW2 cluster {virt_cluster} truncated"
@@ -2321,10 +2493,370 @@ fn materialize_qcow2(
     Ok(out)
 }
 
-/// Parse a VirtualBox VDI v1.1 (dynamic or fixed) disk image header.
+/// Parse a VMware VMDK sparse extent (`monolithicSparse` or `streamOptimized`) header.
+fn parse_vmdk(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
+    const VMDK_FLAG_COMPRESSED: u32 = 1 << 16;
+    const VMDK_FLAG_MARKERS: u32 = 1 << 17;
+
+    fn u64_at(b: &[u8], o: usize) -> Result<u64> {
+        let s = b
+            .get(
+                o..o.checked_add(8)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VMDK offset overflow".into()))?,
+            )
+            .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK header".into()))?;
+        Ok(u64::from_le_bytes(s.try_into().map_err(|_| {
+            ZiprError::CorruptHeader("bad VMDK u64".into())
+        })?))
+    }
+    fn u32_at(b: &[u8], o: usize) -> Result<u32> {
+        let s = b
+            .get(
+                o..o.checked_add(4)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VMDK offset overflow".into()))?,
+            )
+            .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK header".into()))?;
+        Ok(u32::from_le_bytes(s.try_into().map_err(|_| {
+            ZiprError::CorruptHeader("bad VMDK u32".into())
+        })?))
+    }
+    if bytes.len() < 512 || &bytes[..4] != b"KDMV" {
+        return Err(ZiprError::CorruptHeader(
+            "invalid VMDK sparse extent signature".into(),
+        ));
+    }
+    let mut header = &bytes[..512];
+    let mut gd_sector = u64_at(header, 56)?;
+    if gd_sector == u64::MAX {
+        // streamOptimized stores the active SparseExtentHeader footer at len - 1024.
+        let foot = bytes
+            .len()
+            .checked_sub(1024)
+            .ok_or_else(|| ZiprError::CorruptHeader("missing VMDK footer".into()))?;
+        header = bytes
+            .get(foot..foot + 512)
+            .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK footer".into()))?;
+        if &header[..4] != b"KDMV" {
+            return Err(ZiprError::CorruptHeader("invalid VMDK footer".into()));
+        }
+        gd_sector = u64_at(header, 56)?;
+        if gd_sector == u64::MAX {
+            return Err(ZiprError::CorruptHeader(
+                "VMDK footer gdOffset is invalid (u64::MAX)".into(),
+            ));
+        }
+    }
+    let version = u32_at(header, 4)?;
+    if !(1..=3).contains(&version) {
+        return Err(ZiprError::CorruptHeader("unsupported VMDK version".into()));
+    }
+    let flags = u32_at(header, 8)?;
+    let capacity = u64_at(header, 12)?;
+    let grain_sectors = u64_at(header, 20)?;
+    let num_gtes = u32_at(header, 44)? as usize;
+    let algorithm = u32::from(u16::from_le_bytes([header[77], header[78]]));
+    let grain_bytes_u64 = grain_sectors
+        .checked_mul(512)
+        .ok_or_else(|| ZiprError::CorruptHeader("VMDK grain size overflow".into()))?;
+    if grain_sectors < 8 || !grain_sectors.is_power_of_two() || grain_bytes_u64 > 16 * 1024 * 1024 {
+        return Err(ZiprError::CorruptHeader("invalid VMDK grain size".into()));
+    }
+    if !(1..=4096).contains(&num_gtes) {
+        return Err(ZiprError::CorruptHeader("invalid VMDK GTE count".into()));
+    }
+    let virtual_size = capacity
+        .checked_mul(512)
+        .ok_or_else(|| ZiprError::CorruptHeader("VMDK capacity overflow".into()))?;
+    validate_virtual_disk_size("VMDK", virtual_size)?;
+    let compressed = algorithm == 1;
+    let has_markers = (flags & VMDK_FLAG_MARKERS) != 0;
+    if algorithm > 1 || (compressed && (flags & VMDK_FLAG_COMPRESSED) == 0) {
+        return Err(ZiprError::UnsupportedFormat(
+            "unsupported VMDK compression algorithm or flags".into(),
+        ));
+    }
+    let grain_bytes = usize::try_from(grain_bytes_u64)
+        .map_err(|_| ZiprError::CorruptHeader("VMDK grain size is not addressable".into()))?;
+    let grain_count_u64 = capacity.div_ceil(grain_sectors);
+    let grain_count = usize::try_from(grain_count_u64)
+        .map_err(|_| ZiprError::CorruptHeader("VMDK grain table too large".into()))?;
+    if grain_count > 4_194_304 {
+        return Err(ZiprError::CorruptHeader(
+            "VMDK grain table exceeds bounded metadata limit".into(),
+        ));
+    }
+    let gd_count = grain_count.div_ceil(num_gtes);
+    let gd_off_u64 = gd_sector
+        .checked_mul(512)
+        .ok_or_else(|| ZiprError::CorruptHeader("VMDK GD offset overflow".into()))?;
+    let gd_off = usize::try_from(gd_off_u64)
+        .map_err(|_| ZiprError::CorruptHeader("VMDK GD offset invalid".into()))?;
+    let gd_len = gd_count
+        .checked_mul(4)
+        .ok_or_else(|| ZiprError::CorruptHeader("VMDK GD size overflow".into()))?;
+    let gd = bytes
+        .get(
+            gd_off
+                ..gd_off
+                    .checked_add(gd_len)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VMDK GD range overflow".into()))?,
+        )
+        .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK grain directory".into()))?;
+    let mut grains = Vec::with_capacity(grain_count);
+    for i in 0..gd_count {
+        let gt_sector = u32::from_le_bytes(
+            gd[i * 4..i * 4 + 4]
+                .try_into()
+                .map_err(|_| ZiprError::CorruptHeader("bad VMDK GT entry".into()))?,
+        ) as u64;
+        if gt_sector == 0 {
+            grains.extend(std::iter::repeat_n(
+                0,
+                num_gtes.min(grain_count - grains.len()),
+            ));
+            continue;
+        }
+        let gt_off = usize::try_from(
+            gt_sector
+                .checked_mul(512)
+                .ok_or_else(|| ZiprError::CorruptHeader("VMDK GT offset overflow".into()))?,
+        )
+        .map_err(|_| ZiprError::CorruptHeader("VMDK GT offset invalid".into()))?;
+        let gt_len = num_gtes
+            .checked_mul(4)
+            .ok_or_else(|| ZiprError::CorruptHeader("VMDK GT size overflow".into()))?;
+        let gt = bytes
+            .get(
+                gt_off
+                    ..gt_off
+                        .checked_add(gt_len)
+                        .ok_or_else(|| ZiprError::CorruptHeader("VMDK GT range overflow".into()))?,
+            )
+            .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK grain table".into()))?;
+        let take = num_gtes.min(grain_count - grains.len());
+        for j in 0..take {
+            grains.push(u32::from_le_bytes(
+                gt[j * 4..j * 4 + 4]
+                    .try_into()
+                    .map_err(|_| ZiprError::CorruptHeader("bad VMDK grain entry".into()))?,
+            ) as u64);
+        }
+    }
+    let mut e = VfsEntry::from_raw_path(0, "disk0.img", false);
+    e.size = virtual_size;
+    e.packed_size = bytes.len() as u64;
+    e.codec = if compressed {
+        CodecId::Deflate
+    } else {
+        CodecId::Store
+    };
+    Ok((
+        vec![e],
+        vec![DiskSpan::Vmdk {
+            grains,
+            grain_bytes,
+            virtual_size,
+            compressed,
+            has_markers,
+        }],
+    ))
+}
+
+fn materialize_vmdk(
+    bytes: &[u8],
+    grains: &[u64],
+    grain_bytes: usize,
+    virtual_size: u64,
+    compressed: bool,
+    has_markers: bool,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>> {
+    let target = resolve_in_memory_target_len("VMDK", virtual_size, max_bytes)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(target)
+        .map_err(|_| ZiprError::Codec {
+            codec: "VMDK".into(),
+            message: "cannot allocate virtual disk".into(),
+        })?;
+    let mut written = 0;
+    let zero_buf = vec![0; STREAM_SCRATCH_BYTES.min(target.max(4096))];
+    let guard = BombGuard::new(zipr_core::BombLimits {
+        max_compression_ratio: None,
+        ..Default::default()
+    });
+    stream_vmdk(
+        bytes,
+        grains,
+        grain_bytes,
+        target as u64,
+        compressed,
+        has_markers,
+        &mut out,
+        &zero_buf,
+        "disk0.img",
+        bytes.len() as u64,
+        &mut written,
+        &guard,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_vmdk<W: Write + ?Sized>(
+    bytes: &[u8],
+    grains: &[u64],
+    grain_bytes: usize,
+    virtual_size: u64,
+    compressed: bool,
+    has_markers: bool,
+    writer: &mut W,
+    zero_buf: &[u8],
+    name: &str,
+    packed: u64,
+    written: &mut u64,
+    guard: &BombGuard,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let grain_sectors = (grain_bytes / 512) as u64;
+    let mut remaining = virtual_size;
+    for (grain_idx, &sector) in grains.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(grain_bytes as u64) as usize;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        if sector == 0 {
+            stream_write_zeros(
+                writer,
+                take as u64,
+                zero_buf,
+                name,
+                packed,
+                written,
+                guard,
+                cancel,
+            )?;
+        } else {
+            let off =
+                usize::try_from(sector.checked_mul(512).ok_or_else(|| {
+                    ZiprError::CorruptHeader("VMDK grain offset overflow".into())
+                })?)
+                .map_err(|_| ZiprError::CorruptHeader("VMDK grain offset invalid".into()))?;
+            if compressed {
+                if !has_markers {
+                    return Err(ZiprError::CorruptHeader(
+                        "compressed VMDK extent missing grain marker flag (bit 17)".into(),
+                    ));
+                }
+                let marker = bytes
+                    .get(
+                        off..off.checked_add(12).ok_or_else(|| {
+                            ZiprError::CorruptHeader("VMDK marker overflow".into())
+                        })?,
+                    )
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader("truncated VMDK grain marker".into())
+                    })?;
+                let lba = u64::from_le_bytes(
+                    marker[..8]
+                        .try_into()
+                        .map_err(|_| ZiprError::CorruptHeader("bad VMDK marker".into()))?,
+                );
+                let size = u32::from_le_bytes(
+                    marker[8..12]
+                        .try_into()
+                        .map_err(|_| ZiprError::CorruptHeader("bad VMDK marker".into()))?,
+                ) as usize;
+                let expected_lba = (grain_idx as u64)
+                    .checked_mul(grain_sectors)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VMDK grain LBA overflow".into()))?;
+                if lba != expected_lba {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "VMDK grain marker LBA mismatch: expected {expected_lba}, got {lba}"
+                    )));
+                }
+                if size == 0 || size > grain_bytes.saturating_add(1024) {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "VMDK compressed grain size {size} out of bounds for {grain_bytes}-byte grain"
+                    )));
+                }
+                let end = off
+                    .checked_add(12)
+                    .and_then(|v| v.checked_add(size))
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader("VMDK compressed range overflow".into())
+                    })?;
+                let packed_grain = bytes.get(off + 12..end).ok_or_else(|| {
+                    ZiprError::CorruptHeader("truncated VMDK compressed grain".into())
+                })?;
+                let decoded = decompress_zlib_bounded(packed_grain, grain_bytes)?;
+                if decoded.len() < take {
+                    return Err(ZiprError::CorruptHeader(
+                        "short VMDK compressed grain".into(),
+                    ));
+                }
+                stream_write_slice(
+                    writer,
+                    &decoded[..take],
+                    name,
+                    packed,
+                    written,
+                    guard,
+                    cancel,
+                )?;
+            } else {
+                let data_off = if has_markers {
+                    let marker = bytes
+                        .get(
+                            off..off.checked_add(12).ok_or_else(|| {
+                                ZiprError::CorruptHeader("VMDK marker overflow".into())
+                            })?,
+                        )
+                        .ok_or_else(|| {
+                            ZiprError::CorruptHeader("truncated VMDK grain marker".into())
+                        })?;
+                    let size = u32::from_le_bytes(
+                        marker[8..12]
+                            .try_into()
+                            .map_err(|_| ZiprError::CorruptHeader("bad VMDK marker".into()))?,
+                    ) as usize;
+                    if size != 0 && size != grain_bytes {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "unexpected uncompressed VMDK grain marker size {size}"
+                        )));
+                    }
+                    off.checked_add(12)
+                        .ok_or_else(|| ZiprError::CorruptHeader("VMDK offset overflow".into()))?
+                } else {
+                    off
+                };
+                let end = data_off
+                    .checked_add(take)
+                    .ok_or_else(|| ZiprError::CorruptHeader("VMDK grain range overflow".into()))?;
+                let raw = bytes
+                    .get(data_off..end)
+                    .ok_or_else(|| ZiprError::CorruptHeader("truncated VMDK grain".into()))?;
+                stream_write_slice(writer, raw, name, packed, written, guard, cancel)?;
+            }
+        }
+        remaining -= take as u64;
+    }
+    if remaining != 0 {
+        return Err(ZiprError::CorruptHeader(
+            "VMDK grain map shorter than virtual disk".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_vdi(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     if bytes.len() < 400 || &bytes[64..68] != b"\x7F\x10\xDA\xBE" {
-        return Err(ZiprError::CorruptHeader("missing VirtualBox VDI signature".into()));
+        return Err(ZiprError::CorruptHeader(
+            "missing VirtualBox VDI signature".into(),
+        ));
     }
     let version = u32::from_le_bytes(bytes[68..72].try_into().expect("4"));
     if (version >> 16) != 1 {
@@ -2357,24 +2889,28 @@ fn parse_vdi(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     }
     let hdd_capacity = (blocks_in_hdd as u64)
         .checked_mul(block_size as u64)
-        .ok_or_else(|| ZiprError::CorruptHeader("VDI blocks_in_hdd * block_size overflow".into()))?;
+        .ok_or_else(|| {
+            ZiprError::CorruptHeader("VDI blocks_in_hdd * block_size overflow".into())
+        })?;
     if image_type == 1 {
         if virtual_size > hdd_capacity {
             return Err(ZiprError::CorruptHeader(format!(
                 "VDI virtual_size ({virtual_size}) exceeds blocks_in_hdd * block_size ({hdd_capacity})"
             )));
         }
-        let tbl_bytes = blocks_in_hdd.checked_mul(4).ok_or_else(|| {
-            ZiprError::CorruptHeader("VDI block map size overflow".into())
-        })?;
-        let tbl_end = offset_blocks.checked_add(tbl_bytes).ok_or_else(|| {
-            ZiprError::CorruptHeader("VDI block map end overflow".into())
-        })?;
+        let tbl_bytes = blocks_in_hdd
+            .checked_mul(4)
+            .ok_or_else(|| ZiprError::CorruptHeader("VDI block map size overflow".into()))?;
+        let tbl_end = offset_blocks
+            .checked_add(tbl_bytes)
+            .ok_or_else(|| ZiprError::CorruptHeader("VDI block map end overflow".into()))?;
         if tbl_end > bytes.len() {
             return Err(ZiprError::CorruptHeader("VDI block map truncated".into()));
         }
     } else if offset_data > bytes.len() {
-        return Err(ZiprError::CorruptHeader("VDI data offset out of bounds".into()));
+        return Err(ZiprError::CorruptHeader(
+            "VDI data offset out of bounds".into(),
+        ));
     }
 
     let mut e = VfsEntry::from_raw_path(0, "disk0.img", false);
@@ -2416,9 +2952,9 @@ fn stream_vdi<W: Write + ?Sized>(
             codec: "VDI".into(),
             message: "virtual disk size exceeds addressable memory".into(),
         })?;
-        let end = offset_data.checked_add(target_len).ok_or_else(|| {
-            ZiprError::CorruptHeader("VDI fixed data end overflow".into())
-        })?;
+        let end = offset_data
+            .checked_add(target_len)
+            .ok_or_else(|| ZiprError::CorruptHeader("VDI fixed data end overflow".into()))?;
         if end > bytes.len() {
             return Err(ZiprError::CorruptHeader("VDI fixed image truncated".into()));
         }
@@ -2461,9 +2997,9 @@ fn stream_vdi<W: Write + ?Sized>(
                 .checked_mul(block_size)
                 .and_then(|rel| offset_data.checked_add(rel))
                 .ok_or_else(|| ZiprError::CorruptHeader("VDI block offset overflow".into()))?;
-            let host_end = host_off.checked_add(copy_len).ok_or_else(|| {
-                ZiprError::CorruptHeader("VDI block end overflow".into())
-            })?;
+            let host_end = host_off
+                .checked_add(copy_len)
+                .ok_or_else(|| ZiprError::CorruptHeader("VDI block end overflow".into()))?;
             if host_end > bytes.len() {
                 return Err(ZiprError::CorruptHeader(format!(
                     "VDI block {block_idx} truncated"
@@ -2498,19 +3034,20 @@ fn materialize_vdi(
 ) -> Result<Vec<u8>> {
     let target_len = resolve_in_memory_target_len("VDI", virtual_size, max_bytes)?;
     if image_type == 2 {
-        let end = offset_data.checked_add(target_len).ok_or_else(|| {
-            ZiprError::CorruptHeader("VDI fixed data end overflow".into())
-        })?;
+        let end = offset_data
+            .checked_add(target_len)
+            .ok_or_else(|| ZiprError::CorruptHeader("VDI fixed data end overflow".into()))?;
         if end > bytes.len() {
             return Err(ZiprError::CorruptHeader("VDI fixed image truncated".into()));
         }
         return Ok(bytes[offset_data..end].to_vec());
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
-        codec: "VDI".into(),
-        message: format!("cannot allocate {target_len} bytes for dynamic VDI"),
-    })?;
+    out.try_reserve_exact(target_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "VDI".into(),
+            message: format!("cannot allocate {target_len} bytes for dynamic VDI"),
+        })?;
 
     let mut block_idx = 0usize;
     while out.len() < target_len {
@@ -2528,9 +3065,9 @@ fn materialize_vdi(
                 .checked_mul(block_size)
                 .and_then(|rel| offset_data.checked_add(rel))
                 .ok_or_else(|| ZiprError::CorruptHeader("VDI block offset overflow".into()))?;
-            let host_end = host_off.checked_add(copy_len).ok_or_else(|| {
-                ZiprError::CorruptHeader("VDI block end overflow".into())
-            })?;
+            let host_end = host_off
+                .checked_add(copy_len)
+                .ok_or_else(|| ZiprError::CorruptHeader("VDI block end overflow".into()))?;
             if host_end > bytes.len() {
                 return Err(ZiprError::CorruptHeader(format!(
                     "VDI block {block_idx} truncated"
@@ -2634,7 +3171,8 @@ fn parse_vhdx_region_table(bytes: &[u8], off: usize) -> Option<((usize, usize), 
         let eoff = 16usize.checked_add(i.checked_mul(32)?)?;
         let e = tbl.get(eoff..eoff.checked_add(32)?)?;
         let guid: [u8; 16] = e[0..16].try_into().expect("16");
-        let file_off = usize::try_from(u64::from_le_bytes(e[16..24].try_into().expect("8"))).ok()?;
+        let file_off =
+            usize::try_from(u64::from_le_bytes(e[16..24].try_into().expect("8"))).ok()?;
         let len = u32::from_le_bytes(e[24..28].try_into().expect("4")) as usize;
         if guid == VHDX_BAT_GUID {
             bat = Some((file_off, len));
@@ -2654,7 +3192,13 @@ fn parse_vhdx(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
     let h1 = validate_vhdx_header(bytes, VHDX_HEADER_1_OFF);
     let h2 = validate_vhdx_header(bytes, VHDX_HEADER_2_OFF);
     let (_seq, version) = match (h1, h2) {
-        (Some(a), Some(b)) => if a.0 >= b.0 { a } else { b },
+        (Some(a), Some(b)) => {
+            if a.0 >= b.0 {
+                a
+            } else {
+                b
+            }
+        }
         (Some(a), None) => a,
         (None, Some(b)) => b,
         (None, None) => {
@@ -2920,10 +3464,11 @@ fn materialize_vhdx(
 ) -> Result<Vec<u8>> {
     let target_len = resolve_in_memory_target_len("VHDX", virtual_size, max_bytes)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(target_len).map_err(|_| ZiprError::Codec {
-        codec: "VHDX".into(),
-        message: format!("cannot allocate {target_len} bytes for VHDX image"),
-    })?;
+    out.try_reserve_exact(target_len)
+        .map_err(|_| ZiprError::Codec {
+            codec: "VHDX".into(),
+            message: format!("cannot allocate {target_len} bytes for VHDX image"),
+        })?;
     let guard = BombGuard::new(zipr_core::BombLimits {
         max_compression_ratio: None,
         ..Default::default()
@@ -3008,11 +3553,8 @@ mod tests {
 
         img.extend_from_slice(&footer); // trailing footer
 
-        let c = DiskImageContainer::open(
-            FormatId::Vhd,
-            ArchiveSource::from_bytes("dyn.vhd", img),
-        )
-        .unwrap();
+        let c = DiskImageContainer::open(FormatId::Vhd, ArchiveSource::from_bytes("dyn.vhd", img))
+            .unwrap();
         assert_eq!(c.entries()[0].size, 3072);
 
         let full = c.read_entry_bytes(0, None, None).unwrap();
@@ -3090,11 +3632,9 @@ mod tests {
         s.extend_from_slice(&(12 + 16u32).to_le_bytes());
         s.extend_from_slice(&[0x22u8; 16]);
 
-        let c = DiskImageContainer::open(
-            FormatId::Sparse,
-            ArchiveSource::from_bytes("system.img", s),
-        )
-        .unwrap();
+        let c =
+            DiskImageContainer::open(FormatId::Sparse, ArchiveSource::from_bytes("system.img", s))
+                .unwrap();
         let out = c.read_entry_bytes(0, None, None).unwrap();
         assert_eq!(out.len(), 64);
         assert_eq!(&out[0..16], &[0x11u8; 16]);
@@ -3137,11 +3677,9 @@ mod tests {
         img[0x410..0x418].copy_from_slice(&l2_comp_entry.to_be_bytes());
         img[0x800..0xC00].fill(0x55);
 
-        let c = DiskImageContainer::open(
-            FormatId::Qcow2,
-            ArchiveSource::from_bytes("vm.qcow2", img),
-        )
-        .unwrap();
+        let c =
+            DiskImageContainer::open(FormatId::Qcow2, ArchiveSource::from_bytes("vm.qcow2", img))
+                .unwrap();
         let out = c.read_entry_bytes(0, None, None).unwrap();
         assert_eq!(out.len(), 3072);
         assert!(out[0..1024].iter().all(|&b| b == 0x55));
@@ -3212,11 +3750,8 @@ mod tests {
         vdi[512..1024].fill(0x33); // host slot 0 -> virtual block 2
         vdi[1024..1536].fill(0x99); // host slot 1 -> virtual block 0
 
-        let c = DiskImageContainer::open(
-            FormatId::Vdi,
-            ArchiveSource::from_bytes("vbox.vdi", vdi),
-        )
-        .unwrap();
+        let c = DiskImageContainer::open(FormatId::Vdi, ArchiveSource::from_bytes("vbox.vdi", vdi))
+            .unwrap();
         let out = c.read_entry_bytes(0, None, None).unwrap();
         assert_eq!(out.len(), 1536);
         assert!(out[0..512].iter().all(|&b| b == 0x99));
@@ -3323,11 +3858,9 @@ mod tests {
             vdi[400 + i * 4..404 + i * 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         }
 
-        let vc = DiskImageContainer::open(
-            FormatId::Vdi,
-            ArchiveSource::from_bytes("sparse.vdi", vdi),
-        )
-        .unwrap();
+        let vc =
+            DiskImageContainer::open(FormatId::Vdi, ArchiveSource::from_bytes("sparse.vdi", vdi))
+                .unwrap();
         let mut v_bomb_opts = ExtractOptions::new(tmp.path().join("v_bomb"));
         v_bomb_opts.conflict = ConflictPolicy::Overwrite;
         v_bomb_opts.bomb_limits = BombLimits {
@@ -3454,11 +3987,9 @@ mod tests {
 
         let vs = 2 * 1024 * 1024u64; // 2 MiB: block 0 zero, block 1 = 0x5A
         let img = build_synthetic_vhdx(vs, 0);
-        let c = DiskImageContainer::open(
-            FormatId::Vhdx,
-            ArchiveSource::from_bytes("test.vhdx", img),
-        )
-        .unwrap();
+        let c =
+            DiskImageContainer::open(FormatId::Vhdx, ArchiveSource::from_bytes("test.vhdx", img))
+                .unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = ExtractOptions::new(tmp.path().join("ok"));
@@ -3480,30 +4011,167 @@ mod tests {
 
         let mut c_opts = ExtractOptions::new(tmp.path().join("cancel"));
         c_opts.cancel_flag = Arc::new(AtomicBool::new(true));
-        assert!(matches!(c.extract_to(&c_opts, None), Err(ZiprError::Cancelled)));
+        assert!(matches!(
+            c.extract_to(&c_opts, None),
+            Err(ZiprError::Cancelled)
+        ));
     }
 
     #[test]
     fn vhdx_rejects_huge_virtual_size_without_oom() {
         let img = build_synthetic_vhdx(1024 * 1024 * 1024 * 1024u64, 0); // 1 TiB
-        let err = DiskImageContainer::open(
-            FormatId::Vhdx,
-            ArchiveSource::from_bytes("huge.vhdx", img),
-        )
-        .err()
-        .expect("1 TiB VHDX must fail safety limit without OOM");
+        let err =
+            DiskImageContainer::open(FormatId::Vhdx, ArchiveSource::from_bytes("huge.vhdx", img))
+                .err()
+                .expect("1 TiB VHDX must fail safety limit without OOM");
         assert!(err.to_string().contains("safety limit"), "{err}");
     }
 
     #[test]
     fn vhdx_rejects_differencing_parent() {
         let img = build_synthetic_vhdx(2 * 1024 * 1024u64, 0x02); // HasParent=1
-        let err = DiskImageContainer::open(
-            FormatId::Vhdx,
-            ArchiveSource::from_bytes("diff.vhdx", img),
-        )
-        .err()
-        .expect("differencing VHDX must be rejected");
+        let err =
+            DiskImageContainer::open(FormatId::Vhdx, ArchiveSource::from_bytes("diff.vhdx", img))
+                .err()
+                .expect("differencing VHDX must be rejected");
         assert!(matches!(err, ZiprError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn vmdk_monolithic_sparse_streams_and_writes_entry_to() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use zipr_core::{BombLimits, ConflictPolicy};
+
+        // 2 grains of 4 KiB (8 sectors each): grain 0 sparse (0), grain 1 = 0x5A
+        let mut img = vec![0u8; 512 * 11];
+        img[0..4].copy_from_slice(b"KDMV");
+        img[4..8].copy_from_slice(&1u32.to_le_bytes()); // version
+        img[12..20].copy_from_slice(&16u64.to_le_bytes()); // capacity = 16 sectors = 8 KiB
+        img[20..28].copy_from_slice(&8u64.to_le_bytes()); // grain_size = 8 sectors = 4 KiB
+        img[44..48].copy_from_slice(&512u32.to_le_bytes()); // num_gtes_per_gt
+        img[56..64].copy_from_slice(&1u64.to_le_bytes()); // gd_offset = sector 1
+        img[512..516].copy_from_slice(&2u32.to_le_bytes()); // GD[0] -> GT at sector 2
+        img[1024..1028].copy_from_slice(&0u32.to_le_bytes()); // GT[0] = sparse
+        img[1028..1032].copy_from_slice(&3u32.to_le_bytes()); // GT[1] -> sector 3
+        img[1536..1536 + 4096].fill(0x5A);
+
+        let c =
+            DiskImageContainer::open(FormatId::Vmdk, ArchiveSource::from_bytes("disk.vmdk", img))
+                .unwrap();
+
+        // write_entry_to streaming path
+        let mut streamed = Vec::new();
+        let written = c
+            .write_entry_to(0, None, &BombLimits::default(), None, &mut streamed)
+            .unwrap();
+        assert_eq!(written, 8192);
+        assert!(streamed[..4096].iter().all(|&b| b == 0));
+        assert!(streamed[4096..].iter().all(|&b| b == 0x5A));
+
+        // extract_to path
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path().join("ok"));
+        opts.conflict = ConflictPolicy::Overwrite;
+        let sum = c.extract_to(&opts, None).unwrap();
+        assert_eq!(sum.bytes_written, 8192);
+        assert_eq!(fs::read(opts.dest_dir.join("disk0.img")).unwrap(), streamed);
+
+        // BombGuard cleans up newly created partial file
+        let mut b_opts = ExtractOptions::new(tmp.path().join("bomb"));
+        b_opts.bomb_limits = BombLimits {
+            max_total_bytes: Some(2048),
+            ..Default::default()
+        };
+        assert!(c.extract_to(&b_opts, None).is_err());
+        assert!(!b_opts.dest_dir.join("disk0.img").exists());
+
+        // cancel_flag honoured
+        let mut c_opts = ExtractOptions::new(tmp.path().join("cancel"));
+        c_opts.cancel_flag = Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            c.extract_to(&c_opts, None),
+            Err(ZiprError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn vmdk_stream_optimized_footer_and_zlib_marker_roundtrip() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use zipr_core::BombLimits;
+
+        // 2 grains of 4 KiB (8 sectors each): grain 0 zlib-compressed (0x3C), grain 1 sparse.
+        let grain0_plain: Vec<u8> = (0..4096).map(|i| (i * 13 + 7) as u8).collect();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&grain0_plain).unwrap();
+        let grain0_zlib = enc.finish().unwrap();
+
+        let mut img = Vec::new();
+        // Sector 0: primary header with gd_offset = u64::MAX (signals footer at len - 1024).
+        let mut hdr = [0u8; 512];
+        hdr[0..4].copy_from_slice(b"KDMV");
+        hdr[4..8].copy_from_slice(&3u32.to_le_bytes()); // version 3
+        hdr[8..12].copy_from_slice(&((1u32 << 16) | (1u32 << 17)).to_le_bytes()); // compressed + markers
+        hdr[12..20].copy_from_slice(&16u64.to_le_bytes()); // capacity = 16 sectors = 8 KiB
+        hdr[20..28].copy_from_slice(&8u64.to_le_bytes()); // grain_size = 8 sectors = 4 KiB
+        hdr[44..48].copy_from_slice(&512u32.to_le_bytes()); // num_gtes_per_gt
+        hdr[56..64].copy_from_slice(&u64::MAX.to_le_bytes()); // gd_offset in footer
+        hdr[77..79].copy_from_slice(&1u16.to_le_bytes()); // compressAlgorithm = deflate/zlib
+        img.extend_from_slice(&hdr);
+
+        // Sector 1: grain 0 marker (lba=0, size=grain0_zlib.len()) + zlib payload, padded to sector.
+        let grain0_sector = 1u32;
+        img.extend_from_slice(&0u64.to_le_bytes()); // marker lba
+        img.extend_from_slice(&(grain0_zlib.len() as u32).to_le_bytes()); // marker size
+        img.extend_from_slice(&grain0_zlib);
+        let pad = (512 - (img.len() % 512)) % 512;
+        img.resize(img.len() + pad, 0);
+
+        // Grain table sector
+        let gt_sector = (img.len() / 512) as u32;
+        let mut gt = [0u8; 2048];
+        gt[0..4].copy_from_slice(&grain0_sector.to_le_bytes());
+        img.extend_from_slice(&gt);
+
+        // Grain directory sector
+        let gd_sector = (img.len() / 512) as u64;
+        let mut gd = [0u8; 512];
+        gd[0..4].copy_from_slice(&gt_sector.to_le_bytes());
+        img.extend_from_slice(&gd);
+
+        // Footer header at len - 1024, followed by 512-byte EOS sector.
+        let mut footer = hdr;
+        footer[56..64].copy_from_slice(&gd_sector.to_le_bytes());
+        img.extend_from_slice(&footer);
+        img.extend_from_slice(&[0u8; 512]); // EOS marker
+
+        let c =
+            DiskImageContainer::open(FormatId::Vmdk, ArchiveSource::from_bytes("so.vmdk", img))
+                .unwrap();
+        let mut out = Vec::new();
+        let n = c
+            .write_entry_to(0, None, &BombLimits::default(), None, &mut out)
+            .unwrap();
+        assert_eq!(n, 8192);
+        assert_eq!(&out[..4096], &grain0_plain[..]);
+        assert!(out[4096..].iter().all(|&b| b == 0));
+        assert_eq!(c.verify_all(None).unwrap(), (1, 8192));
+    }
+
+    #[test]
+    fn vmdk_rejects_huge_capacity_without_oom() {
+        let mut img = vec![0u8; 512];
+        img[0..4].copy_from_slice(b"KDMV");
+        img[4..8].copy_from_slice(&1u32.to_le_bytes());
+        img[12..20].copy_from_slice(&((64u64 * 1024 * 1024 * 1024 / 512) + 1).to_le_bytes());
+        img[20..28].copy_from_slice(&8u64.to_le_bytes());
+        img[44..48].copy_from_slice(&512u32.to_le_bytes());
+        img[56..64].copy_from_slice(&1u64.to_le_bytes());
+        let err =
+            DiskImageContainer::open(FormatId::Vmdk, ArchiveSource::from_bytes("huge.vmdk", img))
+                .err()
+                .expect("oversized VMDK must be rejected");
+        assert!(err.to_string().contains("safety limit"), "{err}");
     }
 }

@@ -183,15 +183,11 @@ impl FormatId {
             | Self::Bzip2
             | Self::Brotli
             | Self::Lz4 => FormatSupport::Full,
-            Self::Wim
-            | Self::Chm
-            | Self::Nsis
-            | Self::Dmg
+            Self::Nsis
             | Self::Udf
             | Self::Hfs
             | Self::Apfs
             | Self::CramFs
-            | Self::Vmdk
             | Self::Uefi
             | Self::Avb
             | Self::Lvm
@@ -202,7 +198,9 @@ impl FormatId {
             | Self::Split
             | Self::Rar4
             | Self::Rar5
+            | Self::Wim
             | Self::Cab
+            | Self::Chm
             | Self::MsiCom
             | Self::Ar
             | Self::Deb
@@ -211,6 +209,7 @@ impl FormatId {
             | Self::Arj
             | Self::Lzh
             | Self::Xar
+            | Self::Dmg
             | Self::Mslz
             | Self::Ihex
             | Self::Swf
@@ -231,7 +230,8 @@ impl FormatId {
             | Self::Vhd
             | Self::Vhdx
             | Self::Qcow2
-            | Self::Vdi => FormatSupport::ExtractOnly,
+            | Self::Vdi
+            | Self::Vmdk => FormatSupport::ExtractOnly,
         }
     }
 
@@ -442,7 +442,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: true,
-                notes: "Identify-only: WIM/ESD signature detection; archive extraction not yet implemented",
+                notes: "Streaming MSWIM reader (lookup table, UTF-16LE DIRENTRY, XPRESS-Huffman/LZX, SHA-1 verify)",
             },
             Self::Cab => FormatDescriptor {
                 id: self,
@@ -466,7 +466,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: true,
-                notes: "Identify-only: ITSF/ITSP signature detection; CHM extraction not yet implemented",
+                notes: "Streaming ITSF/ITSP/PMGL CHM reader (Section 0 raw & Section 1 LZXC ResetTable)",
             },
             Self::MsiCom => FormatDescriptor {
                 id: self,
@@ -586,7 +586,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: UDIF koly footer detection; DMG extraction not yet implemented",
+                notes: "Streaming UDIF koly/XML plist/mish DMG reader (zero/raw/ADC/zlib/bzip2/LZMA)",
             },
             Self::Mslz => FormatDescriptor {
                 id: self,
@@ -886,7 +886,7 @@ impl FormatId {
                 can_write,
                 supports_encryption: false,
                 supports_solid: false,
-                notes: "Identify-only: KDMV sparse container detection; extraction not yet implemented",
+                notes: "KDMV sparse extent extraction with bounded sparse grains and zlib-compressed grain support",
             },
             Self::Qcow2 => FormatDescriptor {
                 id: self,
