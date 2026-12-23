@@ -1,7 +1,22 @@
+use std::collections::HashMap;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+use rayon::prelude::*;
+use zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT;
 use zipr_codecs::crc32_hash;
+#[cfg(unix)]
+use zipr_core::set_file_permissions_safe;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, FormatId, Result, VfsEntry, ZiprError,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
+    ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
+    open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes,
+    set_file_mtime_safe, should_drop_source_cache,
 };
+
+use crate::rar29::Rar4SolidState;
 
 pub const RAR4_MAGIC: &[u8; 7] = b"Rar!\x1A\x07\x00";
 
@@ -17,14 +32,21 @@ const LHD_EXTTIME: u16 = 0x1000;
 const LHD_SALT: u16 = 0x0400;
 const LHD_DIRECTORY_MASK: u16 = 0x00E0;
 
+const STORE_CHUNK_SIZE: usize = 256 * 1024;
+
 #[derive(Debug, Clone)]
 struct Rar4FileMeta {
     data_offset: usize,
     packed_size: usize,
-    unpacked_size: usize,
+    unpacked_size: u64,
     method: u8,
+    unp_ver: u8,
+    is_solid: bool,
+    solid_group: u32,
     crc32: u32,
     encrypted: bool,
+    mode: Option<u32>,
+    mtime: Option<i64>,
 }
 
 pub struct Rar4Container {
@@ -88,7 +110,8 @@ impl Rar4Container {
                     u32::from_le_bytes(bytes[pos + 11..pos + 15].try_into().expect("4")) as u64;
                 let host_os = bytes[pos + 15];
                 let file_crc = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().expect("4"));
-                let _dos_time = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().expect("4"));
+                let dos_dt = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().expect("4"));
+                let unp_ver = bytes[pos + 24];
                 let method = bytes[pos + 25];
                 let name_size =
                     u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
@@ -109,8 +132,7 @@ impl Rar4Container {
 
                 let pack_size = usize::try_from(pack_lo | pack_hi)
                     .map_err(|_| ZiprError::CorruptHeader("RAR4 packed size overflow".into()))?;
-                let unp_size = usize::try_from(unp_lo | unp_hi)
-                    .map_err(|_| ZiprError::CorruptHeader("RAR4 unpacked size overflow".into()))?;
+                let unp_size = unp_lo | unp_hi;
 
                 let name_end = cursor.saturating_add(name_size).min(hdr_end);
                 let name_raw = &bytes[cursor..name_end];
@@ -123,25 +145,28 @@ impl Rar4Container {
                 let is_dir = (hflags & LHD_DIRECTORY_MASK) == LHD_DIRECTORY_MASK;
                 let is_solid = (hflags & LHD_SOLID) != 0;
                 if !is_solid && !is_dir {
-                    solid_group += 1;
+                    solid_group = solid_group.saturating_add(1);
                 }
 
                 let _has_salt = (hflags & LHD_SALT) != 0;
                 let _has_exttime = (hflags & LHD_EXTTIME) != 0;
                 let encrypted = (hflags & LHD_PASSWORD) != 0;
+                // RAR4 host_os: 3 = Unix (POSIX mode); 0=MS-DOS, 1=OS/2, 2=Windows store DOS attrs.
+                let mode = if host_os == 3 { Some(attr) } else { None };
+                let mtime = dos_datetime_to_unix((dos_dt & 0xFFFF) as u16, (dos_dt >> 16) as u16);
 
                 let data_offset = hdr_end;
                 let id = entries.len() as u64;
                 let mut entry = VfsEntry::from_raw_path(id, &decoded_name, is_dir);
-                entry.size = if is_dir { 0 } else { unp_size as u64 };
+                entry.size = if is_dir { 0 } else { unp_size };
                 entry.packed_size = pack_size as u64;
                 entry.codec = match method {
                     0x30 => CodecId::Store,
                     0x31..=0x35 => CodecId::Rar4Lz,
                     _ => CodecId::Unknown,
                 };
-                // RAR4 host_os: 3 = Unix (POSIX mode); 0=MS-DOS, 1=OS/2, 2=Windows store DOS attrs.
-                entry.permissions = if host_os == 3 { Some(attr) } else { None };
+                entry.permissions = mode;
+                entry.modified_unix = mtime;
                 entry.crc32 = Some(file_crc);
                 entry.encrypted = encrypted;
                 entry.solid_group = if is_solid { Some(solid_group) } else { None };
@@ -154,8 +179,13 @@ impl Rar4Container {
                     packed_size: pack_size,
                     unpacked_size: unp_size,
                     method,
+                    unp_ver,
+                    is_solid,
+                    solid_group,
                     crc32: file_crc,
                     encrypted,
+                    mode,
+                    mtime,
                 });
 
                 pos = data_offset
@@ -175,6 +205,208 @@ impl Rar4Container {
             metas,
         })
     }
+
+    /// Find the first non-solid file index belonging to `idx`'s solid group.
+    fn solid_chain_anchor(&self, idx: usize) -> usize {
+        let target_group = self.metas[idx].solid_group;
+        let mut cur = idx;
+        while cur > 0 {
+            let prev = cur - 1;
+            if self.entries[prev].is_dir {
+                cur = prev;
+                continue;
+            }
+            if self.metas[prev].solid_group != target_group {
+                break;
+            }
+            cur = prev;
+            if !self.metas[prev].is_solid {
+                break;
+            }
+        }
+        cur
+    }
+
+    /// Partition non-directory file indices into standalone entries vs solid chain ranges.
+    fn partition_solid_chains(&self) -> (Vec<usize>, Vec<(usize, usize)>) {
+        let mut solid_chain_ranges = Vec::new();
+        let mut in_solid_chain = vec![false; self.metas.len()];
+        let mut i = 0usize;
+        while i < self.metas.len() {
+            if self.entries[i].is_dir || self.entries[i].is_symlink {
+                i += 1;
+                continue;
+            }
+            let mut next_file = i + 1;
+            while next_file < self.metas.len()
+                && (self.entries[next_file].is_dir || self.entries[next_file].is_symlink)
+            {
+                next_file += 1;
+            }
+            if next_file < self.metas.len() && self.metas[next_file].is_solid {
+                let chain_start = i;
+                let mut chain_end = next_file;
+                let mut probe = next_file + 1;
+                while probe < self.metas.len() {
+                    if self.entries[probe].is_dir || self.entries[probe].is_symlink {
+                        probe += 1;
+                        continue;
+                    }
+                    if self.metas[probe].is_solid {
+                        chain_end = probe;
+                        probe += 1;
+                    } else {
+                        break;
+                    }
+                }
+                solid_chain_ranges.push((chain_start, chain_end));
+                for flag in &mut in_solid_chain[chain_start..=chain_end] {
+                    *flag = true;
+                }
+                i = chain_end + 1;
+            } else {
+                i += 1;
+            }
+        }
+        let non_solid = (0..self.metas.len())
+            .filter(|&idx| {
+                !self.entries[idx].is_dir
+                    && !self.entries[idx].is_symlink
+                    && !in_solid_chain[idx]
+            })
+            .collect();
+        (non_solid, solid_chain_ranges)
+    }
+
+    fn check_encrypted(meta: &Rar4FileMeta, password: Option<&str>) -> Result<()> {
+        if !meta.encrypted {
+            return Ok(());
+        }
+        if password.is_none() {
+            return Err(ZiprError::PasswordRequired);
+        }
+        Err(ZiprError::Codec {
+            codec: "RAR4-AES128".into(),
+            message: "RAR4 encryption (AES-128-CBC) is not supported yet; unencrypted RAR4 and encrypted RAR5 are supported".into(),
+        })
+    }
+
+    fn entry_slice(&self, meta: &Rar4FileMeta) -> Result<&[u8]> {
+        let bytes = self.source.as_bytes();
+        let end = meta
+            .data_offset
+            .checked_add(meta.packed_size)
+            .ok_or_else(|| ZiprError::CorruptHeader("RAR4 entry offset overflow".into()))?;
+        if end > bytes.len() {
+            return Err(ZiprError::CorruptHeader("RAR4 entry truncated".into()));
+        }
+        Ok(&bytes[meta.data_offset..end])
+    }
+
+    /// Stream-decode a single RAR4 entry (updating `state` for `m1..=m5` streams).
+    /// Returns `(decoded_bytes, computed_crc32)`.
+    fn decode_entry_streaming(
+        &self,
+        idx: usize,
+        password: Option<&str>,
+        state: &mut Option<Rar4SolidState>,
+        cancel_flag: Option<&AtomicBool>,
+        verify_crc: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(u64, u32)> {
+        let meta = &self.metas[idx];
+        let entry = &self.entries[idx];
+        Self::check_encrypted(meta, password)?;
+        let slice = self.entry_slice(meta)?;
+        let drop_cache = should_drop_source_cache(self.source.len(), slice.len());
+
+        let mut hasher = if verify_crc {
+            Some(crc32fast::Hasher::new())
+        } else {
+            None
+        };
+        let mut total_out = 0u64;
+
+        let res: Result<()> = if meta.method == 0x30 {
+            let take = usize::try_from(meta.unpacked_size)
+                .map_err(|_| ZiprError::CorruptHeader("RAR4 unpacked size overflow".into()))?
+                .min(slice.len());
+            if (take as u64) < meta.unpacked_size {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "RAR4 store entry '{}' is truncated ({} < {})",
+                    entry.path, take, meta.unpacked_size
+                )));
+            }
+            let payload = &slice[..take];
+            for (chunk_idx, chunk) in payload.chunks(STORE_CHUNK_SIZE).enumerate() {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(ZiprError::Cancelled);
+                }
+                if let Some(h) = hasher.as_mut() {
+                    h.update(chunk);
+                }
+                sink(chunk)?;
+                total_out = total_out.saturating_add(chunk.len() as u64);
+                if drop_cache && (chunk_idx + 1).is_multiple_of(16) {
+                    let off = meta.data_offset + (chunk_idx + 1).saturating_sub(16) * STORE_CHUNK_SIZE;
+                    self.source.advise_dontneed(off, 16 * STORE_CHUNK_SIZE);
+                }
+            }
+            Ok(())
+        } else if (0x31..=0x35).contains(&meta.method) {
+            if state.is_none() || !meta.is_solid {
+                let need_new = match (state.as_ref(), meta.unp_ver) {
+                    (Some(Rar4SolidState::V29(_)), 29 | 30 | 36) => false,
+                    (Some(Rar4SolidState::V20(_)), 20 | 26) => false,
+                    _ => true,
+                };
+                if need_new {
+                    *state = Some(Rar4SolidState::for_version(meta.unp_ver)?);
+                }
+            }
+            let dec = state.as_mut().expect("initialized above");
+            dec.decode_entry(
+                slice,
+                meta.unpacked_size,
+                meta.is_solid,
+                cancel_flag,
+                &mut |chunk| {
+                    if let Some(h) = hasher.as_mut() {
+                        h.update(chunk);
+                    }
+                    total_out = total_out.saturating_add(chunk.len() as u64);
+                    sink(chunk)
+                },
+            )
+        } else {
+            let level = meta.method.checked_sub(0x30).unwrap_or(meta.method);
+            Err(ZiprError::Codec {
+                codec: format!("RAR4-m{level}"),
+                message: format!(
+                    "unsupported RAR4 compression method m{level} (0x{:02x})",
+                    meta.method
+                ),
+            })
+        };
+
+        if drop_cache {
+            self.source.advise_dontneed(meta.data_offset, slice.len());
+        }
+        res?;
+        let crc = hasher.map_or(0, |h| h.finalize());
+        Ok((total_out, crc))
+    }
+
+    fn verify_crc(entry: &VfsEntry, meta: &Rar4FileMeta, actual: u32) -> Result<()> {
+        if actual != meta.crc32 {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: entry.path.clone(),
+                expected: format!("{:08x}", meta.crc32),
+                actual: format!("{actual:08x}"),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl ArchiveContainer for Rar4Container {
@@ -190,58 +422,495 @@ impl ArchiveContainer for Rar4Container {
         &self.entries
     }
 
+    fn try_borrow_store_slice(&self, entry_id: u64) -> Option<&[u8]> {
+        let idx = entry_id as usize;
+        let entry = self.entries.get(idx)?;
+        let meta = self.metas.get(idx)?;
+        if entry.is_dir || entry.is_symlink || meta.encrypted || meta.method != 0x30 {
+            return None;
+        }
+        let len = usize::try_from(meta.unpacked_size).ok()?;
+        let bytes = self.source.as_bytes();
+        let end = meta.data_offset.checked_add(meta.packed_size)?;
+        bytes.get(meta.data_offset..end)?.get(..len)
+    }
+
     fn read_entry_bytes(
         &self,
         entry_id: u64,
-        _password: Option<&str>,
+        password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
+        let idx = entry_id as usize;
         let meta = self
             .metas
-            .get(entry_id as usize)
+            .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = &self.entries[entry_id as usize];
-        if entry.is_dir {
+        let entry = &self.entries[idx];
+        if entry.is_dir || entry.is_symlink {
             return Ok(Vec::new());
         }
-        if meta.encrypted {
-            return Err(ZiprError::PasswordRequired);
-        }
-        let bytes = self.source.as_bytes();
-        let end = meta
-            .data_offset
-            .checked_add(meta.packed_size)
-            .ok_or_else(|| ZiprError::CorruptHeader("RAR4 entry offset overflow".into()))?;
-        if end > bytes.len() {
-            return Err(ZiprError::CorruptHeader("RAR4 entry truncated".into()));
-        }
-        let slice = &bytes[meta.data_offset..end];
+        Self::check_encrypted(meta, password)?;
 
-        if meta.method == 0x30 {
-            let take = max_bytes
-                .unwrap_or(meta.unpacked_size)
-                .min(meta.unpacked_size)
-                .min(slice.len());
-            let out = slice[..take].to_vec();
-            if max_bytes.is_none() && crc32_hash(&out) != meta.crc32 {
-                return Err(ZiprError::ChecksumMismatch {
-                    entry: entry.path.clone(),
-                    expected: format!("{:08x}", meta.crc32),
-                    actual: format!("{:08x}", crc32_hash(&out)),
+        let cap = max_bytes
+            .unwrap_or(MAX_DECOMPRESS_LIMIT)
+            .min(MAX_DECOMPRESS_LIMIT);
+        let mut out = Vec::new();
+        let mut truncated_by_cap = false;
+        let mut state: Option<Rar4SolidState> = None;
+
+        if meta.is_solid {
+            let anchor = self.solid_chain_anchor(idx);
+            for cur in anchor..idx {
+                if self.entries[cur].is_dir || self.entries[cur].is_symlink {
+                    continue;
+                }
+                self.decode_entry_streaming(cur, password, &mut state, None, false, &mut |_| {
+                    Ok(())
+                })?;
+            }
+        }
+
+        let verify_crc = max_bytes.is_none();
+        let decode_res = self.decode_entry_streaming(
+            idx,
+            password,
+            &mut state,
+            None,
+            verify_crc,
+            &mut |chunk| {
+                let remaining = cap.saturating_sub(out.len());
+                if remaining == 0 {
+                    truncated_by_cap = true;
+                    return if max_bytes.is_some() {
+                        Err(ZiprError::Cancelled)
+                    } else {
+                        Ok(())
+                    };
+                }
+                let take = chunk.len().min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() || (max_bytes.is_some() && out.len() >= cap) {
+                    truncated_by_cap = true;
+                    if max_bytes.is_some() {
+                        return Err(ZiprError::Cancelled);
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        let crc = match decode_res {
+            Ok((_written, crc)) => crc,
+            Err(ZiprError::Cancelled) if truncated_by_cap && max_bytes.is_some() => 0,
+            Err(e) => return Err(e),
+        };
+
+        if verify_crc && !truncated_by_cap {
+            Self::verify_crc(entry, meta, crc)?;
+        }
+        Ok(out)
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let meta = self
+            .metas
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir || entry.is_symlink {
+            return Ok(0);
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ZiprError::Cancelled);
+        }
+        Self::check_encrypted(meta, password)?;
+
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+
+        let mut state: Option<Rar4SolidState> = None;
+        if meta.is_solid {
+            let anchor = self.solid_chain_anchor(idx);
+            for cur in anchor..idx {
+                if self.entries[cur].is_dir || self.entries[cur].is_symlink {
+                    continue;
+                }
+                self.decode_entry_streaming(
+                    cur,
+                    password,
+                    &mut state,
+                    cancel_flag,
+                    false,
+                    &mut |_| Ok(()),
+                )?;
+            }
+        }
+
+        let mut streamed = 0u64;
+        let (written, crc) = self.decode_entry_streaming(
+            idx,
+            password,
+            &mut state,
+            cancel_flag,
+            true,
+            &mut |chunk| {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(ZiprError::Cancelled);
+                }
+                let next_total = streamed.saturating_add(chunk.len() as u64);
+                guard.record_bytes(chunk.len() as u64)?;
+                guard.check_ratio(&entry.path, next_total, entry.packed_size)?;
+                out.write_all(chunk)?;
+                streamed = next_total;
+                Ok(())
+            },
+        )?;
+        Self::verify_crc(entry, meta, crc)?;
+        Ok(written)
+    }
+
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        let verified_files = AtomicU64::new(0);
+        let verified_bytes = AtomicU64::new(0);
+        let (non_solid, solid_chains) = self.partition_solid_chains();
+
+        let (res_non_solid, res_solid) = rayon::join(
+            || -> Result<()> {
+                non_solid.par_iter().try_for_each(|&idx| -> Result<()> {
+                    let entry = &self.entries[idx];
+                    let meta = &self.metas[idx];
+                    let mut state: Option<Rar4SolidState> = None;
+                    let (len, crc) = self.decode_entry_streaming(
+                        idx,
+                        password,
+                        &mut state,
+                        None,
+                        true,
+                        &mut |_| Ok(()),
+                    )?;
+                    Self::verify_crc(entry, meta, crc)?;
+                    verified_files.fetch_add(1, Ordering::Relaxed);
+                    verified_bytes.fetch_add(len, Ordering::Relaxed);
+                    Ok(())
+                })
+            },
+            || -> Result<()> {
+                solid_chains
+                    .par_iter()
+                    .try_for_each(|&(chain_start, chain_end)| -> Result<()> {
+                        let mut state: Option<Rar4SolidState> = None;
+                        for cur in chain_start..=chain_end {
+                            let entry = &self.entries[cur];
+                            if entry.is_dir || entry.is_symlink {
+                                continue;
+                            }
+                            let meta = &self.metas[cur];
+                            let (len, crc) = self.decode_entry_streaming(
+                                cur,
+                                password,
+                                &mut state,
+                                None,
+                                true,
+                                &mut |_| Ok(()),
+                            )?;
+                            Self::verify_crc(entry, meta, crc)?;
+                            verified_files.fetch_add(1, Ordering::Relaxed);
+                            verified_bytes.fetch_add(len, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    })
+            },
+        );
+        res_non_solid?;
+        res_solid?;
+        Ok((
+            verified_files.load(Ordering::Relaxed),
+            verified_bytes.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn extract_to(
+        &self,
+        options: &ExtractOptions,
+        progress: Option<&flume::Sender<ProgressUpdate>>,
+    ) -> Result<ExtractSummary> {
+        let start = Instant::now();
+        let (file_targets, dirs_created) = prepare_extract_targets(self.entries(), options)?;
+
+        let total_files = file_targets.len() as u64;
+        let total_bytes: u64 = file_targets
+            .iter()
+            .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
+        let completed_files = AtomicU64::new(0);
+        let processed_bytes = AtomicU64::new(0);
+        let skipped = AtomicU64::new(0);
+        let files_extracted = AtomicU64::new(0);
+        let bomb_guard = BombGuard::new(options.bomb_limits);
+
+        let mut target_map: HashMap<usize, Vec<&Path>> = HashMap::with_capacity(file_targets.len());
+        for (entry, path) in &file_targets {
+            if entry.is_symlink {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            target_map
+                .entry(entry.id as usize)
+                .or_default()
+                .push(path.as_path());
+        }
+
+        let (all_non_solid, all_solid_chains) = self.partition_solid_chains();
+        let non_solid: Vec<usize> = all_non_solid
+            .into_iter()
+            .filter(|idx| target_map.contains_key(idx))
+            .collect();
+        let solid_chains: Vec<(usize, usize)> = all_solid_chains
+            .into_iter()
+            .filter(|&(cs, ce)| (cs..=ce).any(|k| target_map.contains_key(&k)))
+            .collect();
+
+        let extract_one = |idx: usize,
+                           paths: &[&Path],
+                           state: &mut Option<Rar4SolidState>|
+         -> Result<()> {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let entry = &self.entries[idx];
+            let meta = &self.metas[idx];
+            let req_mode = if options.preserve_permissions {
+                meta.mode
+            } else {
+                None
+            };
+
+            // Primary target streamed through DropCacheBufWriter; duplicate targets (if any) reuse it.
+            let Some((&first_path, rest_paths)) = paths.split_first() else {
+                return Ok(());
+            };
+            bomb_guard.record_file()?;
+            let Some(opened) =
+                open_target_for_policy_checked(first_path, options.conflict, req_mode)?
+            else {
+                // Target skipped by conflict policy; still advance decoder state if inside solid chain.
+                skipped.fetch_add(1, Ordering::Relaxed);
+                if meta.is_solid || self.metas.get(idx + 1).is_some_and(|m| m.is_solid) {
+                    let (_, _) = self.decode_entry_streaming(
+                        idx,
+                        options.password.as_deref(),
+                        state,
+                        Some(&options.cancel_flag),
+                        false,
+                        &mut |_| Ok(()),
+                    )?;
+                }
+                return Ok(());
+            };
+
+            let created_new = opened.created_new;
+            let opened_path = opened.path.clone();
+            let mut writer =
+                DropCacheBufWriter::new(BufWriter::with_capacity(STORE_CHUNK_SIZE, opened.file));
+            let mut entry_bytes = 0u64;
+
+            let decode_res = self.decode_entry_streaming(
+                idx,
+                options.password.as_deref(),
+                state,
+                Some(&options.cancel_flag),
+                options.verify_checksums,
+                &mut |chunk| {
+                    if options.cancel_flag.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    let next_total = entry_bytes.saturating_add(chunk.len() as u64);
+                    bomb_guard.record_bytes(chunk.len() as u64)?;
+                    bomb_guard.check_ratio(&entry.path, next_total, entry.packed_size)?;
+                    writer.write_all(chunk)?;
+                    entry_bytes = next_total;
+                    Ok(())
+                },
+            );
+
+            let finish_res: Result<()> = match decode_res {
+                Ok((_written, crc)) => {
+                    let crc_res = if options.verify_checksums {
+                        Self::verify_crc(entry, meta, crc)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = crc_res {
+                        drop(writer);
+                        Err(e)
+                    } else {
+                        match writer.finish() {
+                            Ok(file) => {
+                                #[cfg(unix)]
+                                if options.preserve_permissions
+                                    && let Some(mode) = meta.mode
+                                {
+                                    set_file_permissions_safe(&file, mode);
+                                }
+                                set_file_mtime_safe(&file, meta.mtime);
+                                Ok(())
+                            }
+                            Err(e) => Err(ZiprError::Io(e)),
+                        }
+                    }
+                }
+                Err(e) => {
+                    drop(writer);
+                    Err(e)
+                }
+            };
+
+            if let Err(err) = finish_res {
+                if created_new {
+                    let _ = std::fs::remove_file(&opened_path);
+                }
+                return Err(err);
+            }
+
+            // If entry mapped to multiple destination paths (rare alias), copy cleanly.
+            for &dup_path in rest_paths {
+                bomb_guard.record_file()?;
+                let Some(dup_opened) =
+                    open_target_for_policy_checked(dup_path, options.conflict, req_mode)?
+                else {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let dup_created = dup_opened.created_new;
+                let dup_target = dup_opened.path.clone();
+                let mut dup_writer = dup_opened.file;
+                let copy_res = std::fs::File::open(&opened_path).and_then(|mut src| {
+                    std::io::copy(&mut src, &mut dup_writer)
+                });
+                match copy_res {
+                    Ok(_) => {
+                        #[cfg(unix)]
+                        if options.preserve_permissions
+                            && let Some(mode) = meta.mode
+                        {
+                            set_file_permissions_safe(&dup_writer, mode);
+                        }
+                        set_file_mtime_safe(&dup_writer, meta.mtime);
+                    }
+                    Err(e) => {
+                        drop(dup_writer);
+                        if dup_created {
+                            let _ = std::fs::remove_file(&dup_target);
+                        }
+                        return Err(ZiprError::Io(e));
+                    }
+                }
+            }
+
+            let done_b = processed_bytes.fetch_add(entry_bytes, Ordering::Relaxed) + entry_bytes;
+            let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+            files_extracted.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = progress
+                && (done_f.is_multiple_of(64) || done_f == total_files)
+            {
+                let _ = tx.try_send(ProgressUpdate {
+                    completed_files: done_f,
+                    total_files,
+                    processed_bytes: done_b,
+                    total_bytes,
+                    current_entry: entry.path.clone(),
                 });
             }
-            return Ok(out);
-        }
+            Ok(())
+        };
 
-        let level = meta.method.checked_sub(0x30).unwrap_or(meta.method);
-        Err(ZiprError::Codec {
-            codec: format!("RAR4-m{level}"),
-            message: format!(
-                "RAR4/RAR3 compressed method m{level} (0x{:02x}) is not supported yet; zipR supports RAR4 Store (m0) and RAR5 decompression",
-                meta.method
-            ),
+        let (res_non_solid, res_solid) = rayon::join(
+            || -> Result<()> {
+                non_solid.par_iter().try_for_each(|&idx| -> Result<()> {
+                    let mut state: Option<Rar4SolidState> = None;
+                    let paths = target_map.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
+                    extract_one(idx, paths, &mut state)
+                })
+            },
+            || -> Result<()> {
+                solid_chains
+                    .par_iter()
+                    .try_for_each(|&(chain_start, chain_end)| -> Result<()> {
+                        let Some(last_needed) =
+                            (chain_start..=chain_end).rfind(|k| target_map.contains_key(k))
+                        else {
+                            return Ok(());
+                        };
+                        let mut state: Option<Rar4SolidState> = None;
+                        for cur in chain_start..=last_needed {
+                            if options.cancel_flag.load(Ordering::Relaxed) {
+                                return Err(ZiprError::Cancelled);
+                            }
+                            if self.entries[cur].is_dir || self.entries[cur].is_symlink {
+                                continue;
+                            }
+                            if let Some(paths) = target_map.get(&cur) {
+                                extract_one(cur, paths.as_slice(), &mut state)?;
+                            } else {
+                                self.decode_entry_streaming(
+                                    cur,
+                                    options.password.as_deref(),
+                                    &mut state,
+                                    Some(&options.cancel_flag),
+                                    false,
+                                    &mut |_| Ok(()),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+            },
+        );
+        res_non_solid?;
+        res_solid?;
+        restore_dir_mtimes(self.entries(), options);
+
+        Ok(ExtractSummary {
+            files_extracted: files_extracted.load(Ordering::Relaxed),
+            dirs_created,
+            bytes_written: processed_bytes.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
+            elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Convert MS-DOS packed time/date (as stored in RAR4 file headers) to Unix epoch seconds.
+fn dos_datetime_to_unix(dos_time: u16, dos_date: u16) -> Option<i64> {
+    if dos_time == 0 && dos_date == 0 {
+        return None;
+    }
+    let sec = ((dos_time & 0x1F) * 2) as u32;
+    let min = ((dos_time >> 5) & 0x3F) as u32;
+    let hour = ((dos_time >> 11) & 0x1F) as u32;
+    let day = (dos_date & 0x1F) as i64;
+    let month = ((dos_date >> 5) & 0x0F) as i64;
+    let year = ((dos_date >> 9) & 0x7F) as i64 + 1980;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec >= 60
+    {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64))
 }
 
 /// Decode RAR3/RAR4 hybrid ASCII + packed UTF-16 filename encoding.
@@ -308,7 +977,9 @@ fn decode_rar3_unicode_name(raw: &[u8]) -> String {
                     let cnt = ((len & 0x7F) + 2) as usize;
                     for _ in 0..cnt {
                         if ascii_pos < ascii.len() {
-                            utf16.push((((ascii[ascii_pos] as u16) + (corr as u16)) & 0xFF) | high_byte);
+                            utf16.push(
+                                (((ascii[ascii_pos] as u16) + (corr as u16)) & 0xFF) | high_byte,
+                            );
                             ascii_pos += 1;
                         }
                     }
@@ -326,4 +997,581 @@ fn decode_rar3_unicode_name(raw: &[u8]) -> String {
     }
 
     String::from_utf16_lossy(&utf16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use zipr_core::{ConflictPolicy};
+
+    use crate::rar29::test_enc::{
+        BitWriter, build_simple_rar29_table, canonical_codes, encode_rar29_literals,
+        write_rar29_table, write_rar29_vm_filter,
+    };
+    use crate::rar29::{
+        LDC, NC, Rar29Decoder, StandardFilter, apply_rar3_delta, apply_rar3_e8,
+        apply_rar3_itanium, apply_rar3_rgb, apply_rar3_upcase, apply_standard_filter,
+    };
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("zipr_rar4_{tag}_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rar4_file(
+        archive: &mut Vec<u8>,
+        name: &[u8],
+        packed: &[u8],
+        unpacked_len: u32,
+        crc32: u32,
+        method: u8,
+        unp_ver: u8,
+        extra_flags: u16,
+        dos_dt: u32,
+        host_os: u8,
+        attr: u32,
+    ) {
+        let mut hdr = Vec::new();
+        hdr.push(HEAD_FILE);
+        hdr.extend_from_slice(&(0x8000u16 | extra_flags).to_le_bytes());
+        let total_hdr_len = (32 + name.len()) as u16;
+        hdr.extend_from_slice(&total_hdr_len.to_le_bytes());
+        hdr.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&unpacked_len.to_le_bytes());
+        hdr.push(host_os);
+        hdr.extend_from_slice(&crc32.to_le_bytes());
+        hdr.extend_from_slice(&dos_dt.to_le_bytes());
+        hdr.push(unp_ver);
+        hdr.push(method);
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&attr.to_le_bytes());
+        hdr.extend_from_slice(name);
+        let crc16 = (crc32_hash(&hdr) & 0xFFFF) as u16;
+        archive.extend_from_slice(&crc16.to_le_bytes());
+        archive.extend_from_slice(&hdr);
+        archive.extend_from_slice(packed);
+    }
+
+    fn write_ld(bw: &mut BitWriter, ld: &[(u32, u8)], sym: usize) {
+        let (c, cl) = ld[sym];
+        bw.write_bits(c, cl);
+    }
+
+    fn write_dd(bw: &mut BitWriter, dd: &[(u32, u8)], sym: usize) {
+        let (c, cl) = dd[sym];
+        bw.write_bits(c, cl);
+    }
+
+    fn write_rd(bw: &mut BitWriter, rd: &[(u32, u8)], sym: usize) {
+        let (c, cl) = rd[sym];
+        bw.write_bits(c, cl);
+    }
+
+    /// Minimal carryless range encoder matching `PpmdModelH`'s initial order-0 uniform model
+    /// (`num_stats = 256`, `summ_freq = 257`, each symbol freq = 1, incremented by +4 on use).
+    struct SimplePpmdEncoder {
+        low: u32,
+        range: u32,
+        out: Vec<u8>,
+        freqs: [u16; 256],
+        summ: u16,
+    }
+
+    impl SimplePpmdEncoder {
+        fn new() -> Self {
+            Self {
+                low: 0,
+                range: u32::MAX,
+                out: Vec::new(),
+                freqs: [1; 256],
+                summ: 257,
+            }
+        }
+
+        fn encode_symbol(&mut self, sym: u8) {
+            let mut cum = 0u32;
+            for i in 0..sym as usize {
+                cum += self.freqs[i] as u32;
+            }
+            let freq = self.freqs[sym as usize] as u32;
+            let total = self.summ as u32;
+            self.range /= total;
+            self.low = self.low.wrapping_add(cum.wrapping_mul(self.range));
+            self.range = freq.wrapping_mul(self.range);
+            self.normalize();
+            let nf = self.freqs[sym as usize].saturating_add(4);
+            self.freqs[sym as usize] = nf;
+            self.summ = self.summ.saturating_add(4);
+            assert!(nf <= 124, "test helper does not rescale");
+        }
+
+        fn normalize(&mut self) {
+            const TOP: u32 = 1 << 24;
+            const BOT: u32 = 1 << 15;
+            while (self.low ^ self.low.wrapping_add(self.range)) < TOP
+                || (self.range < BOT && {
+                    self.range = 0u32.wrapping_sub(self.low) & (BOT - 1);
+                    true
+                })
+            {
+                self.out.push((self.low >> 24) as u8);
+                self.range <<= 8;
+                self.low <<= 8;
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..4 {
+                self.out.push((self.low >> 24) as u8);
+                self.low <<= 8;
+            }
+            self.out
+        }
+    }
+
+    #[test]
+    fn rar4_m3_lz_decompress_and_crc32_roundtrip() {
+        // Exercises literals, LZ match (271+), LRU old_dist[0] (259), repeat last (257),
+        // short distance (263), and multi-block table switch (256 + bit=1).
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let dd = canonical_codes(&table[NC..NC + crate::rar29::DC]);
+        let rd = canonical_codes(&table[NC + crate::rar29::DC + LDC..crate::rar29::HUFF_TABLE_SIZE]);
+
+        let mut bw = BitWriter::new();
+        write_rar29_table(&mut bw, true, &table);
+
+        // Emit "ABCD"
+        for &b in b"ABCD" {
+            write_ld(&mut bw, &ld, b as usize);
+        }
+        // Match sym 272 => len=4, d_slot=3 => dist=4 -> "ABCDABCD"
+        write_ld(&mut bw, &ld, 272);
+        write_dd(&mut bw, &dd, 3);
+        // Repeat last (sym 257) => len=4, dist=4 -> "ABCDABCDABCD"
+        write_ld(&mut bw, &ld, 257);
+        // LRU old_dist[0] (sym 259) + RD 2 (len=4) -> dist=4, len=4 -> "ABCD"*4
+        write_ld(&mut bw, &ld, 259);
+        write_rd(&mut bw, &rd, 2);
+        // Short dist (sym 263, extra 2 bits = 3 => dist=4, len=2) -> "ABCD"*4 + "AB"
+        write_ld(&mut bw, &ld, 263);
+        bw.write_bits(3, 2);
+        // Multi-block table switch: sym 256 + bit=1, then fresh table header
+        write_ld(&mut bw, &ld, 256);
+        bw.write_bits(1, 1);
+        write_rar29_table(&mut bw, true, &table);
+        // Emit "END!"
+        for &b in b"END!" {
+            write_ld(&mut bw, &ld, b as usize);
+        }
+        // End of file: sym 256 + 00
+        write_ld(&mut bw, &ld, 256);
+        bw.write_bits(0b00, 2);
+        let packed = bw.finish();
+
+        let expected = b"ABCDABCDABCDABCDABEND!";
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"lz_multi.txt",
+            &packed,
+            expected.len() as u32,
+            crc32_hash(expected),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("m3_lz.rar", archive)).unwrap();
+        let got = c.read_entry_bytes(0, None, None).unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(c.verify_all(None).unwrap(), (1, expected.len() as u64));
+    }
+
+    #[test]
+    fn rar4_solid_chain_extract_to_and_verify_all() {
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let dd = canonical_codes(&table[NC..NC + crate::rar29::DC]);
+
+        let file1 = b"SOLID_DICT_SEED!";
+        let mut bw1 = BitWriter::new();
+        write_rar29_table(&mut bw1, true, &table);
+        for &b in file1 {
+            write_ld(&mut bw1, &ld, b as usize);
+        }
+        // Keep table active for solid child (sym 256 + 0b00)
+        write_ld(&mut bw1, &ld, 256);
+        bw1.write_bits(0b00, 2);
+        let packed1 = bw1.finish();
+
+        // File 2 (LHD_SOLID) starts immediately with a match referencing file1 bytes at dist=16!
+        // Match sym 274 => len=6, d_slot=7 (bits=2, base=8) => 8 + 3 + 1 = 12...
+        // Use d_slot=8 (base=16, bits=3) => extra=0 => dist=17? Wait: d_slot=7 (base=8, bits=2) covers 9..12.
+        // d_slot=8 (base=16, bits=3) => dist = 16 + 0 + 1 = 17, wait: emit one prefix byte '-' first so
+        // distance to "SOLID_" (16 + 1 = 17) is exact d_slot=8 extra=0!
+        let mut bw2 = BitWriter::new();
+        write_ld(&mut bw2, &ld, b'-' as usize);
+        // sym 274 => len=6, d_slot=8 extra=0 => dist=17 -> copies "SOLID_" from file1!
+        write_ld(&mut bw2, &ld, 274);
+        write_dd(&mut bw2, &dd, 8);
+        bw2.write_bits(0, 3);
+        for &b in b"OK" {
+            write_ld(&mut bw2, &ld, b as usize);
+        }
+        write_ld(&mut bw2, &ld, 256);
+        bw2.write_bits(0b00, 2);
+        let packed2 = bw2.finish();
+        let file2 = b"-SOLID_OK";
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        // DOS timestamp: 2024-06-15 12:30:00
+        let dos_time = (12u16 << 11) | (30u16 << 5);
+        let dos_date = ((2024u16 - 1980) << 9) | (6u16 << 5) | 15u16;
+        let dos_dt = (dos_time as u32) | ((dos_date as u32) << 16);
+        push_rar4_file(
+            &mut archive,
+            b"sub/first.txt",
+            &packed1,
+            file1.len() as u32,
+            crc32_hash(file1),
+            0x33,
+            29,
+            0,
+            dos_dt,
+            3,
+            0o100640,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"sub/second.txt",
+            &packed2,
+            file2.len() as u32,
+            crc32_hash(file2),
+            0x33,
+            29,
+            LHD_SOLID,
+            dos_dt,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("solid.rar", archive)).unwrap();
+        assert_eq!(c.entries().len(), 2);
+        assert_eq!(c.entries()[1].solid_group, Some(1));
+        assert!(c.entries()[0].modified_unix.is_some());
+
+        // read_entry_bytes on solid child walks chain transparently
+        assert_eq!(c.read_entry_bytes(1, None, None).unwrap(), file2);
+        // Single-pass zero-disk verify_all
+        assert_eq!(
+            c.verify_all(None).unwrap(),
+            (2, (file1.len() + file2.len()) as u64)
+        );
+        // Full streaming extract_to
+        let out = unique_tmp_dir("solid");
+        let opts = ExtractOptions::new(&out);
+        let summary = c.extract_to(&opts, None).unwrap();
+        assert_eq!(summary.files_extracted, 2);
+        assert_eq!(std::fs::read(out.join("sub/first.txt")).unwrap(), file1);
+        assert_eq!(std::fs::read(out.join("sub/second.txt")).unwrap(), file2);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn rar4_e8_and_delta_vm_filters_decode_accurately() {
+        // E8 filter roundtrip: encoded address at pos 0 (offset=1) = 0x100 + 1 = 0x101 -> decoded 0x100.
+        let mut e8_buf = vec![0xE8, 0x01, 0x01, 0x00, 0x00, 0x90, 0x90];
+        apply_rar3_e8(&mut e8_buf, 0, false);
+        assert_eq!(&e8_buf[1..5], &0x0000_0100u32.to_le_bytes());
+
+        // E8E9 filter handles 0xE9 jump too.
+        let mut e8e9_buf = vec![0xE9, 0x11, 0x02, 0x00, 0x00, 0x00];
+        apply_rar3_e8(&mut e8e9_buf, 0x10, true);
+        assert_eq!(&e8e9_buf[1..5], &0x0000_0200u32.to_le_bytes());
+
+        // Planar DELTA filter (2 channels): encode [10, 20, 13, 25] -> ch0 deltas [-10, -3], ch1 deltas [-20, -5].
+        let mut delta_buf = vec![
+            0u8.wrapping_sub(10),
+            0u8.wrapping_sub(3),
+            0u8.wrapping_sub(20),
+            0u8.wrapping_sub(5),
+        ];
+        apply_rar3_delta(&mut delta_buf, 2).unwrap();
+        assert_eq!(delta_buf, vec![10, 20, 13, 25]);
+
+        // RGB / Itanium / Upcase sanity checks (must decode deterministically without panicking).
+        let mut rgb = vec![10u8, 20, 30, 1, 2, 3, 4, 5, 6];
+        apply_rar3_rgb(&mut rgb, 3, 0).unwrap();
+        assert_eq!(rgb.len(), 9);
+
+        let mut ia64 = vec![0u8; 32];
+        ia64[0] = 0x10;
+        apply_rar3_itanium(&mut ia64, 0x20);
+        assert_eq!(ia64.len(), 32);
+
+        assert_eq!(apply_rar3_upcase(&[b'h', 2, b'i', 2, 2]), vec![b'h', b'I', 2]);
+
+        let mut regs = [0u32; 7];
+        regs[0] = 2;
+        let mut d_vec = vec![
+            0u8.wrapping_sub(5),
+            0u8.wrapping_sub(2),
+            0u8.wrapping_sub(8),
+            0u8.wrapping_sub(1),
+        ];
+        apply_standard_filter(StandardFilter::Delta, &mut d_vec, &regs).unwrap();
+        assert_eq!(d_vec, vec![5, 8, 7, 9]);
+
+        // Non-standard bytecode must NOT match the allow-list.
+        assert_eq!(StandardFilter::identify(b"arbitrary-untrusted-vm"), None);
+    }
+
+    #[test]
+    fn rar4_ppmd_block_decodes_cleanly() {
+        let payload = b"PPMD-H_CLEAN_ROOM_OK!";
+        let mut enc = SimplePpmdEncoder::new();
+        for &b in payload {
+            enc.encode_symbol(b);
+        }
+        // Emit esc_char (2) + opcode 2 (end of file)
+        enc.encode_symbol(2);
+        enc.encode_symbol(2);
+        let range_bytes = enc.finish();
+
+        // Header byte: 0x80 (PPMd) | 0x20 (Reset) | 0x03 (max_order = 4)
+        // Next byte: 0x00 (max_mb = 1 MiB)
+        let mut packed = vec![0x80 | 0x20 | 0x03, 0x00];
+        packed.extend_from_slice(&range_bytes);
+
+        let mut dec = Rar29Decoder::new();
+        let mut out = Vec::new();
+        dec.decode_entry(&packed, payload.len() as u64, false, None, &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn rar4_corrupt_huffman_and_unknown_vm_rejected_without_panic() {
+        // 1. Unknown custom VM bytecode must be explicitly rejected with ZiprError::Codec.
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let mut bw = BitWriter::new();
+        write_rar29_table(&mut bw, true, &table);
+        write_rar29_vm_filter(
+            &mut bw,
+            &ld,
+            0,
+            16,
+            Some(&[(0, 1)]),
+            b"EVIL_CUSTOM_VM_BYTECODE_PAYLOAD",
+        );
+        write_ld(&mut bw, &ld, 256);
+        bw.write_bits(0b00, 2);
+        let vm_stream = bw.finish();
+
+        let mut dec = Rar29Decoder::new();
+        let err = dec
+            .decode_entry(&vm_stream, 64, false, None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(err, ZiprError::Codec { ref codec, .. } if codec == "RAR4-VM"),
+            "expected RAR4-VM rejection, got: {err}"
+        );
+
+        // 2. Truncated / corrupt Huffman table must error cleanly without panicking.
+        let corrupt = [0x00u8, 0xFF, 0xFF, 0xFF];
+        assert!(
+            dec.decode_entry(&corrupt, 128, false, None, &mut |_| Ok(()))
+                .is_err()
+        );
+
+        // 3. Repeat distance referencing uninitialized LRU slot (sym 259) must error.
+        let mut bw_lru = BitWriter::new();
+        write_rar29_table(&mut bw_lru, true, &table);
+        write_ld(&mut bw_lru, &ld, 259);
+        write_ld(&mut bw_lru, &ld, 256);
+        bw_lru.write_bits(0b00, 2);
+        let lru_stream = bw_lru.finish();
+        assert!(
+            dec.decode_entry(&lru_stream, 16, false, None, &mut |_| Ok(()))
+                .is_err()
+        );
+
+        // 4. Unsupported legacy RAR 1.5 version returns a clear version-specific error.
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"old.bin",
+            b"1234",
+            16,
+            0,
+            0x33,
+            15,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("old.rar", archive)).unwrap();
+        let verr = c.read_entry_bytes(0, None, None).unwrap_err();
+        assert!(verr.to_string().contains("15"), "unexpected error: {verr}");
+    }
+
+    #[test]
+    fn rar4_extract_to_enforces_bomb_guard_and_cancel_flag() {
+        let payload = b"BOMB_GUARD_AND_CANCEL_TEST_PAYLOAD_".repeat(64);
+        let packed = encode_rar29_literals(&payload);
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"big.txt",
+            &packed,
+            payload.len() as u32,
+            crc32_hash(&payload),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("bomb.rar", archive)).unwrap();
+
+        // Bomb guard rejects oversized extraction and cleans up newly created partial file.
+        let out_bomb = unique_tmp_dir("bomb");
+        let mut opts = ExtractOptions::new(&out_bomb);
+        opts.conflict = ConflictPolicy::Overwrite;
+        opts.bomb_limits.max_total_bytes = Some(128);
+        assert!(c.extract_to(&opts, None).is_err());
+        assert!(
+            !out_bomb.join("big.txt").exists(),
+            "created_new partial file must be removed on bomb error"
+        );
+        let _ = std::fs::remove_dir_all(&out_bomb);
+
+        // Pre-set cancel flag aborts before creating output file.
+        let out_cancel = unique_tmp_dir("cancel");
+        let mut cancel_opts = ExtractOptions::new(&out_cancel);
+        cancel_opts.cancel_flag = Arc::new(AtomicBool::new(true));
+        let err = c.extract_to(&cancel_opts, None).unwrap_err();
+        assert!(matches!(err, ZiprError::Cancelled));
+        assert!(!out_cancel.join("big.txt").exists());
+        let _ = std::fs::remove_dir_all(&out_cancel);
+
+        // CRC mismatch removes newly created output file.
+        let mut bad_archive = Vec::new();
+        bad_archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut bad_archive,
+            b"bad_crc.txt",
+            &packed,
+            payload.len() as u32,
+            crc32_hash(&payload) ^ 0xDEAD_BEEF,
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        let c_bad = Rar4Container::open(ArchiveSource::from_bytes("bad.rar", bad_archive)).unwrap();
+        let out_crc = unique_tmp_dir("badcrc");
+        assert!(c_bad.extract_to(&ExtractOptions::new(&out_crc), None).is_err());
+        assert!(
+            !out_crc.join("bad_crc.txt").exists(),
+            "created_new output must be removed on CRC mismatch"
+        );
+        let _ = std::fs::remove_dir_all(&out_crc);
+    }
+
+    #[test]
+    fn rar4_write_entry_to_streams_and_enforces_limits() {
+        let store_data = b"store-stream-data";
+        let lz_data = b"compressed-stream-data-payload!";
+        let packed_lz = encode_rar29_literals(lz_data);
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"s.bin",
+            store_data,
+            store_data.len() as u32,
+            crc32_hash(store_data),
+            0x30,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"z.txt",
+            &packed_lz,
+            lz_data.len() as u32,
+            crc32_hash(lz_data),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("stream.rar", archive)).unwrap();
+        let mut sink0 = Vec::new();
+        assert_eq!(
+            c.write_entry_to(0, None, &BombLimits::default(), None, &mut sink0)
+                .unwrap(),
+            store_data.len() as u64
+        );
+        assert_eq!(sink0, store_data);
+
+        let mut sink1 = Vec::new();
+        assert_eq!(
+            c.write_entry_to(1, None, &BombLimits::default(), None, &mut sink1)
+                .unwrap(),
+            lz_data.len() as u64
+        );
+        assert_eq!(sink1, lz_data);
+
+        // Enforce BombLimits
+        let tiny = BombLimits {
+            max_total_bytes: Some(8),
+            ..BombLimits::default()
+        };
+        assert!(
+            c.write_entry_to(1, None, &tiny, None, &mut Vec::new())
+                .is_err()
+        );
+
+        // Enforce cancel_flag
+        let cancel = AtomicBool::new(true);
+        let err = c
+            .write_entry_to(1, None, &BombLimits::default(), Some(&cancel), &mut Vec::new())
+            .unwrap_err();
+        assert!(matches!(err, ZiprError::Cancelled));
+    }
 }

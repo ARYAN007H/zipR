@@ -1,4 +1,5 @@
 pub mod bitstream;
+pub mod rar29;
 pub mod rar4;
 pub mod rar5;
 
@@ -221,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn rar4_compressed_method_returns_honest_error() {
+    fn rar4_corrupt_m3_stream_returns_codec_error() {
         let name = b"comp.txt";
         let payload = b"FAKE-COMPRESSED-BYTES";
         let mut hdr = Vec::new();
@@ -248,8 +249,10 @@ mod tests {
 
         let c = Rar4Container::open(ArchiveSource::from_bytes("m3.rar", archive)).unwrap();
         let err = c.read_entry_bytes(0, None, None).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("m3") && msg.contains("not supported"), "unexpected error: {msg}");
+        assert!(
+            matches!(err, ZiprError::Codec { .. }),
+            "expected ZiprError::Codec for corrupt m3 stream, got: {err}"
+        );
     }
 
     #[test]
