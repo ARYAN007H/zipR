@@ -1,14 +1,16 @@
 //! Clean-room Apple DMG (UDIF `koly` + XML plist + `mish` blkx chunk stream) parser.
 //!
 //! Zero external XML/base64/DMG crates. Supports ZeroFill, Ignore, Raw, ADC, Zlib,
-//! Bzip2, and LZMA/XZ chunks, returning an explicit codec error for LZFSE.
+//! Bzip2, LZFSE/LZVN, and LZMA/XZ chunks.
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use zipr_codecs::{decompress_bzip2, decompress_lzma, decompress_xz, decompress_zlib_bounded};
+use zipr_codecs::{
+    decompress_bzip2, decompress_lzfse, decompress_lzma, decompress_xz, decompress_zlib_bounded,
+};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
@@ -159,10 +161,10 @@ impl DmgContainer {
                     write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
                 }
                 CHUNK_LZFSE => {
-                    return Err(ZiprError::Codec {
-                        codec: "DMG/LZFSE".into(),
-                        message: "LZFSE DMG compression not yet supported".into(),
-                    });
+                    let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
+                    let expected = chunk_expected_len(chunk.sector_count, "DMG/LZFSE")?;
+                    let decoded = decompress_lzfse(slice, expected)?;
+                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
                 }
                 other => {
                     return Err(ZiprError::UnsupportedFormat(format!(
@@ -1210,11 +1212,52 @@ mod tests {
     }
 
     #[test]
-    fn dmg_lzfse_returns_explicit_error_and_corrupt_koly_rejected() {
-        let chunks = [(CHUNK_LZFSE, 1, 0, 16), (CHUNK_TERMINATOR, 0, 0, 0)];
-        let dmg = build_synthetic_dmg("LZFSE_Vol", &[0u8; 16], &chunks);
+    fn dmg_lzfse_lzvn_extracts_and_rejects_corrupt_streams() {
+        // Build a valid 512-byte LZFSE stream using an LZVN block (`bvxn`) + `bvx$`.
+        // 16 literal bytes "APPLE_LZFSE_DMG!" + repeated match of distance 16 to reach 512 bytes.
+        let pattern = b"APPLE_LZFSE_DMG!";
+        let mut lzvn = Vec::new();
+        lzvn.push(0xE0); // lrg_l: 0 + 16 = 16
+        lzvn.push(0);
+        lzvn.extend_from_slice(pattern);
+        // Set prev_d = 16 via sml_d (L=0, M=10, D=16) -> op = (7 << 3) | 0 = 0x38, b1 = 16
+        lzvn.push(0x38);
+        lzvn.push(16);
+        let mut produced = 16 + 10;
+        while produced < 512 {
+            let take = (512 - produced).min(271);
+            if take >= 16 {
+                lzvn.push(0xF0);
+                lzvn.push((take - 16) as u8);
+            } else {
+                lzvn.push(0xF0 | (take as u8));
+            }
+            produced += take;
+        }
+        lzvn.push(0x06); // eos
+
+        let mut lzfse_stream = Vec::new();
+        lzfse_stream.extend_from_slice(b"bvxn");
+        lzfse_stream.extend_from_slice(&512u32.to_le_bytes());
+        lzfse_stream.extend_from_slice(&(lzvn.len() as u32).to_le_bytes());
+        lzfse_stream.extend_from_slice(&lzvn);
+        lzfse_stream.extend_from_slice(b"bvx$");
+
+        let expected: Vec<u8> = pattern.iter().copied().cycle().take(512).collect();
+        let chunks = [
+            (CHUNK_LZFSE, 1, 0, lzfse_stream.len() as u64),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let dmg = build_synthetic_dmg("LZFSE_Vol", &lzfse_stream, &chunks);
         let c = DmgContainer::open(ArchiveSource::from_bytes("lzfse.dmg", dmg)).unwrap();
-        let err = c.verify_all(None).unwrap_err();
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), expected);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 512));
+
+        // Corrupt LZFSE payload must return explicit LZFSE codec error.
+        let bad_chunks = [(CHUNK_LZFSE, 1, 0, 16), (CHUNK_TERMINATOR, 0, 0, 0)];
+        let bad_dmg = build_synthetic_dmg("LZFSE_Bad", &[0u8; 16], &bad_chunks);
+        let c_bad = DmgContainer::open(ArchiveSource::from_bytes("bad_lzfse.dmg", bad_dmg)).unwrap();
+        let err = c_bad.verify_all(None).unwrap_err();
         assert!(
             matches!(err, ZiprError::Codec { ref codec, .. } if codec.contains("LZFSE")),
             "expected explicit LZFSE codec error, got {err:?}"

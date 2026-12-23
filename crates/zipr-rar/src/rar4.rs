@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT;
-use zipr_codecs::crc32_hash;
+use zipr_codecs::{crc32_hash, decrypt_rar4_aes128_cbc};
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
 use zipr_core::{
@@ -45,6 +45,7 @@ struct Rar4FileMeta {
     solid_group: u32,
     crc32: u32,
     encrypted: bool,
+    salt: Option<[u8; 8]>,
     mode: Option<u32>,
     mtime: Option<i64>,
 }
@@ -148,7 +149,20 @@ impl Rar4Container {
                     solid_group = solid_group.saturating_add(1);
                 }
 
-                let _has_salt = (hflags & LHD_SALT) != 0;
+                let has_salt = (hflags & LHD_SALT) != 0;
+                let salt = if has_salt {
+                    if name_end.checked_add(8).is_some_and(|e| e <= hdr_end) {
+                        let mut s = [0u8; 8];
+                        s.copy_from_slice(&bytes[name_end..name_end + 8]);
+                        Some(s)
+                    } else {
+                        return Err(ZiprError::CorruptHeader(
+                            "RAR4 LHD_SALT flag set but header lacks 8-byte salt".into(),
+                        ));
+                    }
+                } else {
+                    None
+                };
                 let _has_exttime = (hflags & LHD_EXTTIME) != 0;
                 let encrypted = (hflags & LHD_PASSWORD) != 0;
                 // RAR4 host_os: 3 = Unix (POSIX mode); 0=MS-DOS, 1=OS/2, 2=Windows store DOS attrs.
@@ -184,6 +198,7 @@ impl Rar4Container {
                     solid_group,
                     crc32: file_crc,
                     encrypted,
+                    salt,
                     mode,
                     mtime,
                 });
@@ -285,10 +300,13 @@ impl Rar4Container {
         if password.is_none() {
             return Err(ZiprError::PasswordRequired);
         }
-        Err(ZiprError::Codec {
-            codec: "RAR4-AES128".into(),
-            message: "RAR4 encryption (AES-128-CBC) is not supported yet; unencrypted RAR4 and encrypted RAR5 are supported".into(),
-        })
+        if meta.salt.is_none() {
+            return Err(ZiprError::Codec {
+                codec: "RAR4-AES128".into(),
+                message: "encrypted RAR4 entry is missing LHD_SALT 8-byte salt (legacy RAR 2.x cipher is not supported)".into(),
+            });
+        }
+        Ok(())
     }
 
     fn entry_slice(&self, meta: &Rar4FileMeta) -> Result<&[u8]> {
@@ -317,8 +335,19 @@ impl Rar4Container {
         let meta = &self.metas[idx];
         let entry = &self.entries[idx];
         Self::check_encrypted(meta, password)?;
-        let slice = self.entry_slice(meta)?;
-        let drop_cache = should_drop_source_cache(self.source.len(), slice.len());
+        let raw_slice = self.entry_slice(meta)?;
+        let drop_cache = should_drop_source_cache(self.source.len(), raw_slice.len());
+        let decrypted_owned: Option<Vec<u8>> = if meta.encrypted {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            let salt = meta.salt.as_ref().ok_or_else(|| ZiprError::Codec {
+                codec: "RAR4-AES128".into(),
+                message: "encrypted RAR4 entry is missing 8-byte salt".into(),
+            })?;
+            Some(decrypt_rar4_aes128_cbc(raw_slice, pw, salt)?)
+        } else {
+            None
+        };
+        let slice = decrypted_owned.as_deref().unwrap_or(raw_slice);
 
         let mut hasher = if verify_crc {
             Some(crc32fast::Hasher::new())
@@ -1573,5 +1602,118 @@ mod tests {
             .write_entry_to(1, None, &BombLimits::default(), Some(&cancel), &mut Vec::new())
             .unwrap_err();
         assert!(matches!(err, ZiprError::Cancelled));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rar4_file_with_salt(
+        archive: &mut Vec<u8>,
+        name: &[u8],
+        salt: &[u8; 8],
+        packed: &[u8],
+        unpacked_len: u32,
+        crc32: u32,
+        method: u8,
+        unp_ver: u8,
+        extra_flags: u16,
+    ) {
+        let mut hdr = Vec::new();
+        hdr.push(HEAD_FILE);
+        hdr.extend_from_slice(&(0x8000u16 | LHD_PASSWORD | LHD_SALT | extra_flags).to_le_bytes());
+        let total_hdr_len = (32 + name.len() + 8) as u16;
+        hdr.extend_from_slice(&total_hdr_len.to_le_bytes());
+        hdr.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&unpacked_len.to_le_bytes());
+        hdr.push(3); // Unix host_os
+        hdr.extend_from_slice(&crc32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.push(unp_ver);
+        hdr.push(method);
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0o100644u32.to_le_bytes());
+        hdr.extend_from_slice(name);
+        hdr.extend_from_slice(salt);
+        let crc16 = (crc32_hash(&hdr) & 0xFFFF) as u16;
+        archive.extend_from_slice(&crc16.to_le_bytes());
+        archive.extend_from_slice(&hdr);
+        archive.extend_from_slice(packed);
+    }
+
+    #[test]
+    fn rar4_aes128_kdf_and_decrypt_m0_and_m3_roundtrip() {
+        use zipr_codecs::encrypt_rar4_aes128_cbc;
+
+        let salt_m0 = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let pt_m0 = b"RAR4 AES-128-CBC stored secret payload!!";
+        let ct_m0 = encrypt_rar4_aes128_cbc(pt_m0, "hunter2", &salt_m0).unwrap();
+
+        let salt_m3 = [0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10];
+        let pt_m3 = b"RAR4_AES128_M3_COMPRESSED_PAYLOAD_OK!".repeat(3);
+        let raw_m3 = encode_rar29_literals(&pt_m3);
+        let ct_m3 = encrypt_rar4_aes128_cbc(&raw_m3, "hunter2", &salt_m3).unwrap();
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file_with_salt(
+            &mut archive,
+            b"secret_m0.txt",
+            &salt_m0,
+            &ct_m0,
+            pt_m0.len() as u32,
+            crc32_hash(pt_m0),
+            0x30,
+            29,
+            0,
+        );
+        push_rar4_file_with_salt(
+            &mut archive,
+            b"secret_m3.txt",
+            &salt_m3,
+            &ct_m3,
+            pt_m3.len() as u32,
+            crc32_hash(&pt_m3),
+            0x33,
+            29,
+            0,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("enc.rar", archive)).unwrap();
+        assert!(c.entries()[0].encrypted);
+        assert!(c.entries()[1].encrypted);
+        assert!(matches!(
+            c.read_entry_bytes(0, None, None),
+            Err(ZiprError::PasswordRequired)
+        ));
+        assert_eq!(c.read_entry_bytes(0, Some("hunter2"), None).unwrap(), pt_m0);
+        assert_eq!(c.read_entry_bytes(1, Some("hunter2"), None).unwrap(), pt_m3);
+        assert_eq!(
+            c.verify_all(Some("hunter2")).unwrap(),
+            (2, (pt_m0.len() + pt_m3.len()) as u64)
+        );
+    }
+
+    #[test]
+    fn rar4_aes128_wrong_password_fails_cleanly() {
+        use zipr_codecs::encrypt_rar4_aes128_cbc;
+
+        let salt = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+        let pt = b"confidential m0 payload";
+        let ct = encrypt_rar4_aes128_cbc(pt, "right-password", &salt).unwrap();
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file_with_salt(
+            &mut archive,
+            b"sec.txt",
+            &salt,
+            &ct,
+            pt.len() as u32,
+            crc32_hash(pt),
+            0x30,
+            29,
+            0,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("wrongpw.rar", archive)).unwrap();
+        assert!(c.read_entry_bytes(0, Some("wrong-password"), None).is_err());
+        assert!(c.verify_all(Some("wrong-password")).is_err());
     }
 }
