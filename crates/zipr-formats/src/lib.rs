@@ -1,12 +1,16 @@
+pub mod android_fw;
 pub mod chm;
 pub mod core_archives;
+pub mod cramfs;
 pub mod detect;
 pub mod disk_fs;
 pub mod dmg;
 pub mod extfs;
 pub mod installers;
+pub mod lvm;
 pub mod mutate;
 pub mod squashfs;
+pub mod udf;
 pub mod wim;
 pub mod xar;
 pub mod zip_writer;
@@ -136,6 +140,12 @@ impl ZiprRegistry {
                 format, source,
             )?)),
             FormatId::SquashFs => Ok(Arc::new(squashfs::SquashFsContainer::open(source)?)),
+            FormatId::CramFs => Ok(Arc::new(cramfs::CramFsContainer::open(source)?)),
+            FormatId::Udf => Ok(Arc::new(udf::UdfContainer::open(source)?)),
+            FormatId::Lp => Ok(Arc::new(android_fw::LpContainer::open(source)?)),
+            FormatId::Avb => Ok(Arc::new(android_fw::AvbContainer::open(source)?)),
+            FormatId::Uefi => Ok(Arc::new(android_fw::UefiContainer::open(source)?)),
+            FormatId::Lvm => Ok(Arc::new(lvm::LvmContainer::open(source)?)),
             FormatId::Ext => Ok(Arc::new(extfs::ExtFsContainer::open(source)?)),
             FormatId::Xar => Ok(Arc::new(xar::XarContainer::open(source)?)),
             FormatId::Dmg => Ok(Arc::new(dmg::DmgContainer::open(source)?)),
@@ -161,7 +171,6 @@ impl ZiprRegistry {
                 format, source,
             )?)),
             FormatId::Iso
-            | FormatId::Udf
             | FormatId::Gpt
             | FormatId::Mbr
             | FormatId::Apm
@@ -169,17 +178,12 @@ impl ZiprRegistry {
             | FormatId::Ntfs
             | FormatId::Hfs
             | FormatId::Apfs
-            | FormatId::CramFs
             | FormatId::Sparse
             | FormatId::Vhd
             | FormatId::Vhdx
             | FormatId::Vdi
             | FormatId::Vmdk
-            | FormatId::Qcow2
-            | FormatId::Uefi
-            | FormatId::Avb
-            | FormatId::Lvm
-            | FormatId::Lp => Ok(Arc::new(disk_fs::DiskImageContainer::open(format, source)?)),
+            | FormatId::Qcow2 => Ok(Arc::new(disk_fs::DiskImageContainer::open(format, source)?)),
         }
     }
 
@@ -3755,17 +3759,11 @@ mod chaos_and_security_tests {
         nsis[512 + 4..512 + 20].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
 
         let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
-            ("disc.udf", FormatId::Udf, udf),
             ("disk.hfs", FormatId::Hfs, hfs),
             ("disk.apfs", FormatId::Apfs, apfs),
-            ("disk.cramfs", FormatId::CramFs, cramfs),
-            ("fw.fd", FormatId::Uefi, uefi),
-            ("boot.avb", FormatId::Avb, avb),
-            ("disk.lvm", FormatId::Lvm, lvm),
-            ("super.img", FormatId::Lp, lp),
             ("setup.exe", FormatId::Nsis, nsis),
         ];
-        assert_eq!(cases.len(), 9);
+        assert_eq!(cases.len(), 3);
         for (name, expected, bytes) in cases {
             let detected = detect_format(&bytes, Some(name)).unwrap();
             assert_eq!(
@@ -3780,6 +3778,25 @@ mod chaos_and_security_tests {
             assert!(
                 matches!(err, ZiprError::UnsupportedFormat(_)),
                 "{name} returned {err:?} instead of UnsupportedFormat"
+            );
+        }
+
+        // Promoted Wave 24A formats are ExtractOnly and reject truncated stubs cleanly.
+        for (name, expected, bytes) in [
+            ("disc.udf", FormatId::Udf, udf),
+            ("disk.cramfs", FormatId::CramFs, cramfs),
+            ("fw.fd", FormatId::Uefi, uefi),
+            ("boot.avb", FormatId::Avb, avb),
+            ("disk.lvm", FormatId::Lvm, lvm),
+            ("super.img", FormatId::Lp, lp),
+        ] {
+            let detected = detect_format(&bytes, Some(name)).unwrap();
+            assert_eq!(detected, expected);
+            assert_eq!(expected.support(), FormatSupport::ExtractOnly);
+            assert!(
+                reg.open_source(ArchiveSource::from_bytes(name, bytes), None)
+                    .is_err(),
+                "{name} truncated stub must return Err"
             );
         }
 

@@ -66,8 +66,8 @@ mod tests {
             }
         }
         assert_eq!(full, 10);
-        assert_eq!(extract_only, 40);
-        assert_eq!(identify_only, 9);
+        assert_eq!(extract_only, 46);
+        assert_eq!(identify_only, 3);
     }
 
     #[test]

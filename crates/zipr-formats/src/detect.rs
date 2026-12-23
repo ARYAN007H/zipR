@@ -222,13 +222,27 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
     if bytes.len() >= 48 && &bytes[40..44] == b"_FVH" {
         return Ok(FormatId::Uefi);
     }
-    // Check Linux LVM2 "LABELONE" at offset 512
-    if bytes.len() >= 520 && &bytes[512..520] == b"LABELONE" {
-        return Ok(FormatId::Lvm);
+    // Check Linux LVM2 "LABELONE" in first 4 sectors (0..2048)
+    for sec in 0..4usize {
+        let off = sec * 512;
+        if bytes.len() >= off + 8 && &bytes[off..off + 8] == b"LABELONE" {
+            return Ok(FormatId::Lvm);
+        }
     }
-    // Check Android Dynamic Partitions (LP) at offset 4096
+    // Check Android Dynamic Partitions (LP): header at 4096 or geometry at 4096/0
     if bytes.len() >= 4100
         && u32::from_le_bytes(bytes[4096..4100].try_into().expect("4")) == 0x414C_5030
+    {
+        return Ok(FormatId::Lp);
+    }
+    if bytes.len() >= 4100
+        && u32::from_le_bytes(bytes[4096..4100].try_into().expect("4")) == 0x616C_4467
+        && (bytes
+            .get(12288..12292)
+            .is_some_and(|s| u32::from_le_bytes(s.try_into().expect("4")) == 0x414C_5030)
+            || bytes
+                .get(8192..8196)
+                .is_some_and(|s| u32::from_le_bytes(s.try_into().expect("4")) == 0x414C_5030))
     {
         return Ok(FormatId::Lp);
     }
