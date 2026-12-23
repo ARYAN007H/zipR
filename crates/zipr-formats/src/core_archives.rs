@@ -1571,6 +1571,8 @@ pub(crate) fn open_pipelined_stream_reader(
     }
     const CHUNK_BYTES: usize = 256 * 1024;
     const CHAN_CAP: usize = 12;
+    let advise_input = should_drop_source_cache(source.len(), source.len())
+        || is_tight_memory_budget();
     let (tx, rx) = flume::bounded::<Result<StreamChunk>>(CHAN_CAP);
     let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(CHAN_CAP + 4);
     let pool_tx_consumer = pool_tx.clone();
@@ -1604,6 +1606,9 @@ pub(crate) fn open_pipelined_stream_reader(
             if let Some((deflate_start, _, _)) = single_gz_info {
                 let raw = source.as_bytes();
                 let compressed = &raw[deflate_start..raw.len() - 8];
+                let mut input_advice = advise_input.then(|| {
+                    InputAdviceTracker::new(source.clone(), deflate_start, true)
+                });
                 let mut dec = Decompress::new(false);
                 let mut in_off = 0usize;
                 let hit_end;
@@ -1624,6 +1629,9 @@ pub(crate) fn open_pipelined_stream_reader(
                             let consumed = dec.total_in().saturating_sub(prev_in) as usize;
                             let produced = dec.total_out().saturating_sub(prev_out) as usize;
                             in_off = in_off.saturating_add(consumed);
+                            if let Some(tracker) = input_advice.as_mut() {
+                                tracker.advance(in_off);
+                            }
                             if produced > 0 {
                                 buf.truncate(produced);
                                 if tx.send(Ok(StreamChunk::Data(buf))).is_err() {
@@ -1671,7 +1679,18 @@ pub(crate) fn open_pipelined_stream_reader(
                         let _ = tx.send(Ok(StreamChunk::VerifyMember1AndContinue(m1_crc, m1_isize)));
                         let tail = &raw[member1_trailer_off + 8..];
                         if !tail.is_empty() {
-                            let mut rest = flate2::read::MultiGzDecoder::new(Cursor::new(tail));
+                            let tail_input: Box<dyn Read + '_> = if advise_input {
+                                let tail_reader = SourceTrackingReader::new(
+                                    source.clone(),
+                                    member1_trailer_off + 8,
+                                    tail,
+                                    true,
+                                );
+                                Box::new(tail_reader)
+                            } else {
+                                Box::new(Cursor::new(tail))
+                            };
+                            let mut rest = flate2::read::MultiGzDecoder::new(tail_input);
                             loop {
                                 let mut buf = pool_rx.try_recv().unwrap_or_default();
                                 if buf.len() < CHUNK_BYTES {
@@ -1700,7 +1719,18 @@ pub(crate) fn open_pipelined_stream_reader(
                 return;
             }
 
-            let mut reader = match open_stream_reader(format, source.as_bytes()) {
+            let opened = if advise_input {
+                let input = SourceTrackingReader::new(
+                    source.clone(),
+                    0,
+                    source.as_bytes(),
+                    true,
+                );
+                open_stream_reader_from_reader(format, Box::new(input))
+            } else {
+                open_stream_reader(format, source.as_bytes())
+            };
+            let mut reader = match opened {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -1742,26 +1772,97 @@ pub(crate) fn open_pipelined_stream_reader(
     }))
 }
 
+struct InputAdviceTracker {
+    source: ArchiveSource,
+    base_offset: usize,
+    dropped_end: usize,
+    consumed_end: usize,
+    enabled: bool,
+}
+
+impl InputAdviceTracker {
+    const WINDOW: usize = 4 * 1024 * 1024;
+
+    fn new(source: ArchiveSource, base_offset: usize, enabled: bool) -> Self {
+        Self {
+            source,
+            base_offset,
+            dropped_end: 0,
+            consumed_end: 0,
+            enabled,
+        }
+    }
+
+    fn advance(&mut self, consumed: usize) {
+        self.consumed_end = self.consumed_end.max(consumed);
+        if self.enabled && consumed.saturating_sub(self.dropped_end) >= Self::WINDOW {
+            self.source
+                .advise_dontneed(self.base_offset + self.dropped_end, consumed - self.dropped_end);
+            self.dropped_end = consumed;
+        }
+    }
+}
+
+impl Drop for InputAdviceTracker {
+    fn drop(&mut self) {
+        if self.enabled && self.consumed_end > self.dropped_end {
+            self.source.advise_dontneed(
+                self.base_offset + self.dropped_end,
+                self.consumed_end - self.dropped_end,
+            );
+        }
+    }
+}
+
+struct SourceTrackingReader<'a> {
+    input: Cursor<&'a [u8]>,
+    tracker: InputAdviceTracker,
+}
+
+impl<'a> SourceTrackingReader<'a> {
+    fn new(source: ArchiveSource, base_offset: usize, raw: &'a [u8], enabled: bool) -> Self {
+        Self {
+            input: Cursor::new(raw),
+            tracker: InputAdviceTracker::new(source, base_offset, enabled),
+        }
+    }
+}
+
+impl Read for SourceTrackingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.tracker.advance(self.input.position() as usize);
+        Ok(n)
+    }
+}
+
 fn open_stream_reader<'a>(format: FormatId, raw: &'a [u8]) -> Result<Box<dyn Read + 'a>> {
+    open_stream_reader_from_reader(format, Box::new(Cursor::new(raw)))
+}
+
+fn open_stream_reader_from_reader<'a>(
+    format: FormatId,
+    input: Box<dyn Read + 'a>,
+) -> Result<Box<dyn Read + 'a>> {
     match format {
-        FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(Cursor::new(raw)))),
-        FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(Cursor::new(raw), true))),
+        FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(input))),
+        FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(input, true))),
         FormatId::Lzma => Ok(Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(Cursor::new(raw), 128 * 1024 * 1024, None)
+            lzma_rust2::LzmaReader::new_mem_limit(input, 128 * 1024 * 1024, None)
                 .map_err(|e| ZiprError::Codec {
                     codec: "LZMA".into(),
                     message: e.to_string(),
                 })?,
         )),
-        FormatId::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(Cursor::new(raw)))),
+        FormatId::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(input))),
         FormatId::Zstd => Ok(Box::new(
-            zstd::stream::read::Decoder::new(Cursor::new(raw)).map_err(|e| ZiprError::Codec {
+            zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
                 codec: "Zstd".into(),
                 message: e.to_string(),
             })?,
         )),
-        FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(Cursor::new(raw), 64 * 1024))),
-        FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(Cursor::new(raw)))),
+        FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(input, 64 * 1024))),
+        FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(input))),
         FormatId::Split => Err(ZiprError::UnsupportedFormat(
             "split volume (.001) requires a filesystem path for multi-volume assembly; use open_path instead of open_source".into(),
         )),
@@ -4499,5 +4600,32 @@ mod streaming_write_tests {
         assert_eq!(out_multi.len(), p1.len() + p2.len());
         assert_eq!(&out_multi[..p1.len()], &p1[..]);
         assert_eq!(&out_multi[p1.len()..], &p2[..]);
+    }
+
+    #[test]
+    fn pipelined_gzip_mapped_input_advising_preserves_decoded_bytes() {
+        let mut state = 0x91E1_0DA5_C79E_7B1Du64;
+        let mut payload = vec![0u8; 8 * 1024 * 1024];
+        for byte in &mut payload {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 33) as u8;
+        }
+        let compressed = zipr_codecs::compress_gzip(&payload, 1).unwrap();
+        assert!(compressed.len() >= 2 * 1024 * 1024);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), &compressed).unwrap();
+        let source = ArchiveSource::open_file(file.path()).unwrap();
+        let mut tracked = SourceTrackingReader::new(source.clone(), 0, source.as_bytes(), true);
+        let mut copied = io::sink();
+        io::copy(&mut tracked, &mut copied).unwrap();
+        drop(tracked);
+
+        let mut reader = open_pipelined_stream_reader(FormatId::Gzip, source).unwrap();
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
     }
 }
