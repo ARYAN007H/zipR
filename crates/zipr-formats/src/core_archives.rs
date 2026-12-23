@@ -1291,7 +1291,9 @@ fn open_owned_stream_reader(format: FormatId, source: ArchiveSource) -> Result<B
         )?)),
         FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(cursor, 64 * 1024))),
         FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(cursor))),
-        FormatId::Split => Ok(Box::new(cursor)),
+        FormatId::Split => Err(ZiprError::UnsupportedFormat(
+            "split volume (.001) requires a filesystem path for multi-volume assembly; use open_path instead of open_source".into(),
+        )),
         other => Err(ZiprError::UnsupportedFormat(other.descriptor().name.into())),
     }
 }
@@ -1364,7 +1366,9 @@ fn open_stream_reader<'a>(format: FormatId, raw: &'a [u8]) -> Result<Box<dyn Rea
         )),
         FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(Cursor::new(raw), 64 * 1024))),
         FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(Cursor::new(raw)))),
-        FormatId::Split => Ok(Box::new(Cursor::new(raw))),
+        FormatId::Split => Err(ZiprError::UnsupportedFormat(
+            "split volume (.001) requires a filesystem path for multi-volume assembly; use open_path instead of open_source".into(),
+        )),
         other => Err(ZiprError::UnsupportedFormat(other.descriptor().name.into())),
     }
 }
@@ -2971,7 +2975,11 @@ impl SingleStreamContainer {
             FormatId::Lz4 => decompress_bytes(CodecId::Lz4, raw, None)?,
             FormatId::CompressZ => decode_unix_compress_z(raw)?,
             FormatId::Base64 => decode_pem_or_base64(raw)?,
-            FormatId::Split => raw.to_vec(),
+            FormatId::Split => {
+                return Err(ZiprError::UnsupportedFormat(
+                    "split volume (.001) requires a filesystem path for multi-volume assembly; use open_path instead of open_source".into(),
+                ));
+            }
             other => {
                 return Err(ZiprError::UnsupportedFormat(other.descriptor().name.into()));
             }
