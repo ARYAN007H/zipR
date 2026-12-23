@@ -1,10 +1,13 @@
+pub mod chm;
 pub mod core_archives;
 pub mod detect;
 pub mod disk_fs;
+pub mod dmg;
 pub mod extfs;
 pub mod installers;
 pub mod mutate;
 pub mod squashfs;
+pub mod wim;
 pub mod xar;
 pub mod zip_writer;
 
@@ -135,9 +138,10 @@ impl ZiprRegistry {
             FormatId::SquashFs => Ok(Arc::new(squashfs::SquashFsContainer::open(source)?)),
             FormatId::Ext => Ok(Arc::new(extfs::ExtFsContainer::open(source)?)),
             FormatId::Xar => Ok(Arc::new(xar::XarContainer::open(source)?)),
-            FormatId::Wim
-            | FormatId::Cab
-            | FormatId::Chm
+            FormatId::Dmg => Ok(Arc::new(dmg::DmgContainer::open(source)?)),
+            FormatId::Chm => Ok(Arc::new(chm::ChmContainer::open(source)?)),
+            FormatId::Wim => Ok(Arc::new(wim::WimContainer::open(source)?)),
+            FormatId::Cab
             | FormatId::MsiCom
             | FormatId::Nsis
             | FormatId::Ar
@@ -166,7 +170,6 @@ impl ZiprRegistry {
             | FormatId::Hfs
             | FormatId::Apfs
             | FormatId::CramFs
-            | FormatId::Dmg
             | FormatId::Sparse
             | FormatId::Vhd
             | FormatId::Vhdx
@@ -3735,9 +3738,6 @@ mod chaos_and_security_tests {
         let mut vhdx = vec![0u8; 128];
         vhdx[0..8].copy_from_slice(b"vhdxfile");
 
-        let mut vmdk = vec![0u8; 128];
-        vmdk[0..4].copy_from_slice(b"KDMV");
-
         let mut uefi = vec![0u8; 64];
         uefi[40..44].copy_from_slice(b"_FVH");
 
@@ -3755,21 +3755,17 @@ mod chaos_and_security_tests {
         nsis[512 + 4..512 + 20].copy_from_slice(b"\xEF\xBE\xAD\xDENullsoftInst");
 
         let cases: Vec<(&str, FormatId, Vec<u8>)> = vec![
-            ("install.wim", FormatId::Wim, wim),
-            ("help.chm", FormatId::Chm, chm),
-            ("disk.dmg", FormatId::Dmg, dmg),
             ("disc.udf", FormatId::Udf, udf),
             ("disk.hfs", FormatId::Hfs, hfs),
             ("disk.apfs", FormatId::Apfs, apfs),
             ("disk.cramfs", FormatId::CramFs, cramfs),
-            ("disk.vmdk", FormatId::Vmdk, vmdk),
             ("fw.fd", FormatId::Uefi, uefi),
             ("boot.avb", FormatId::Avb, avb),
             ("disk.lvm", FormatId::Lvm, lvm),
             ("super.img", FormatId::Lp, lp),
             ("setup.exe", FormatId::Nsis, nsis),
         ];
-        assert_eq!(cases.len(), 13);
+        assert_eq!(cases.len(), 9);
         for (name, expected, bytes) in cases {
             let detected = detect_format(&bytes, Some(name)).unwrap();
             assert_eq!(
@@ -3786,6 +3782,51 @@ mod chaos_and_security_tests {
                 "{name} returned {err:?} instead of UnsupportedFormat"
             );
         }
+
+        // Promoted Wave 23B formats are ExtractOnly and reject truncated stubs cleanly.
+        for (name, expected, bytes) in [
+            ("install.wim", FormatId::Wim, wim),
+            ("help.chm", FormatId::Chm, chm),
+            ("disk.dmg", FormatId::Dmg, dmg),
+        ] {
+            let detected = detect_format(&bytes, Some(name)).unwrap();
+            assert_eq!(detected, expected);
+            assert_eq!(expected.support(), FormatSupport::ExtractOnly);
+            assert!(
+                reg.open_source(ArchiveSource::from_bytes(name, bytes), None)
+                    .is_err(),
+                "{name} truncated stub must return Err"
+            );
+        }
+
+        let mut sparse = vec![0u8; 512 + 512 + 512 + 4096];
+        sparse[..4].copy_from_slice(b"KDMV");
+        sparse[4..8].copy_from_slice(&1u32.to_le_bytes());
+        sparse[12..20].copy_from_slice(&8u64.to_le_bytes());
+        sparse[20..28].copy_from_slice(&8u64.to_le_bytes());
+        sparse[44..48].copy_from_slice(&512u32.to_le_bytes());
+        sparse[56..64].copy_from_slice(&1u64.to_le_bytes());
+        sparse[512..516].copy_from_slice(&2u32.to_le_bytes());
+        sparse[1024..1028].copy_from_slice(&3u32.to_le_bytes());
+        sparse[1536..].fill(0x5a);
+        let vmdk = reg
+            .open_source(ArchiveSource::from_bytes("disk.vmdk", sparse), None)
+            .unwrap();
+        assert_eq!(vmdk.format(), FormatId::Vmdk);
+        assert_eq!(vmdk.read_entry_bytes(0, None, None).unwrap(), vec![0x5a; 4096]);
+        assert_eq!(vmdk.verify_all(None).unwrap(), (1, 4096));
+
+        let mut huge = vec![0u8; 512];
+        huge[..4].copy_from_slice(b"KDMV");
+        huge[4..8].copy_from_slice(&1u32.to_le_bytes());
+        huge[12..20].copy_from_slice(&((64u64 * 1024 * 1024 * 1024 / 512) + 1).to_le_bytes());
+        huge[20..28].copy_from_slice(&8u64.to_le_bytes());
+        huge[44..48].copy_from_slice(&512u32.to_le_bytes());
+        huge[56..64].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            reg.open_source(ArchiveSource::from_bytes("huge.vmdk", huge), None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
 
         // Promoted Wave 22B formats are ExtractOnly and reject truncated headers cleanly.
         for (name, expected, bytes) in [

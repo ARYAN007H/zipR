@@ -1,14 +1,17 @@
 pub mod codecs;
 pub mod crypto;
 pub mod filters;
+pub mod lzx;
 
 pub use codecs::{
     CodecBenchRow, ZstdBulkCompressor, ZstdBulkDecompressor, compress_bytes, compress_gzip, compress_lz4_block_into,
     compress_raw_deflate, compress_raw_deflate_into, compress_zstd_into, compress_zstd_with,
-    decompress_bytes, decompress_gzip, decompress_lz4_into, decompress_raw_deflate, decompress_raw_deflate_into,
-    decompress_raw_lzma2, decompress_zlib, decompress_zstd_into, decompress_zstd_single_frame,
+    decompress_bytes, decompress_bzip2, decompress_gzip, decompress_lz4_into, decompress_lzma,
+    decompress_raw_deflate, decompress_raw_deflate_into, decompress_raw_lzma2, decompress_xz,
+    decompress_zlib, decompress_zlib_bounded, decompress_zstd_into, decompress_zstd_single_frame,
     decompress_zstd_with, run_live_benchmark,
 };
+pub use lzx::{LzxDecoder, decompress_lzx, decompress_xpress_huffman, decompress_xpress_lz77};
 pub use crypto::{
     Blake2spHasher, Crc64Hasher, DigestSet, WinZipAes256Encryptor, ZIPR_V2_ARGON2_M_COST_KIB,
     ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys, blake2sp_hash, blake3_hash,

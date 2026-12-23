@@ -765,6 +765,33 @@ pub fn decompress_zlib(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Bounded zlib decompression enforcing `expected_size` as a hard upper ceiling.
+pub fn decompress_zlib_bounded(input: &[u8], expected_size: usize) -> Result<Vec<u8>> {
+    if expected_size == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = bounded_prealloc(input.len(), Some(expected_size));
+    let mut out = Vec::with_capacity(cap);
+    let dec = ZlibDecoder::new(input);
+    read_to_end_bounded(dec, &mut out, "Zlib", expected_size)?;
+    Ok(out)
+}
+
+/// Bounded BZip2 decompression helper.
+pub fn decompress_bzip2(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+    decompress_bytes(CodecId::Bzip2, input, expected_size)
+}
+
+/// Bounded XZ/LZMA2 container decompression helper.
+pub fn decompress_xz(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+    decompress_bytes(CodecId::Lzma2, input, expected_size)
+}
+
+/// Bounded raw LZMA1 stream decompression helper.
+pub fn decompress_lzma(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
+    decompress_bytes(CodecId::Lzma, input, expected_size)
+}
+
 #[derive(Debug, Clone)]
 pub struct CodecBenchRow {
     pub codec: CodecId,

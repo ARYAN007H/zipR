@@ -62,7 +62,7 @@ pub fn detect_format(bytes: &[u8], filename: Option<&str>) -> Result<FormatId> {
     if bytes.starts_with(b"MSCF\0\0\0\0") {
         return Ok(FormatId::Cab);
     }
-    if bytes.starts_with(b"ITSF\x03\0\0\0") {
+    if bytes.starts_with(b"ITSF\x03\0\0\0") || bytes.starts_with(b"ITSF\x02\0\0\0") {
         return Ok(FormatId::Chm);
     }
     if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
