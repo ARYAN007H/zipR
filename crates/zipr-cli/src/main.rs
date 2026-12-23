@@ -963,19 +963,54 @@ fn main() -> Result<()> {
             stdout,
         } => {
             let password = resolve_password(password, password_stdin)?;
-            let container = registry.open_path(&archive, password.as_deref())?;
-            let found = container
-                .entries()
-                .iter()
-                .find(|e| e.path == entry || e.name == entry)
-                .ok_or_else(|| anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false)))?;
-            if stdout {
+            let (found, data) = if !stdout {
+                let src = ArchiveSource::open_file(&archive)?;
+                let b = src.as_bytes();
+                let is_zipr = b.len() >= zipr_format::HEADER_SIZE + zipr_format::FOOTER_SIZE
+                    && ((&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC
+                        && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC)
+                        || (&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC_V2
+                            && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC_V2));
+                if is_zipr {
+                    zipr_format::ZiprContainer::read_single_entry_fast(
+                        &src,
+                        &entry,
+                        password.as_deref(),
+                        Some(max_bytes),
+                    )?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false))
+                    })?
+                } else {
+                    let container = registry.open_source(src, password.as_deref())?;
+                    let f = container
+                        .entries()
+                        .iter()
+                        .find(|e| e.path == entry || e.name == entry)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Entry '{}' not found",
+                                sanitize_terminal_text(&entry, false)
+                            )
+                        })?;
+                    let d = container.read_entry_bytes(f.id, password.as_deref(), Some(max_bytes))?;
+                    (f.clone(), d)
+                }
+            } else {
+                let container = registry.open_path(&archive, password.as_deref())?;
+                let f = container
+                    .entries()
+                    .iter()
+                    .find(|e| e.path == entry || e.name == entry)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false))
+                    })?;
                 use std::io::Write;
                 let limits = zipr_core::BombLimits::default();
                 let mut out_lock =
                     std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout().lock());
                 container.write_entry_to(
-                    found.id,
+                    f.id,
                     password.as_deref(),
                     &limits,
                     None,
@@ -983,8 +1018,7 @@ fn main() -> Result<()> {
                 )?;
                 out_lock.flush()?;
                 return Ok(());
-            }
-            let data = container.read_entry_bytes(found.id, password.as_deref(), Some(max_bytes))?;
+            };
             match classify_preview(&found.name, found.size, &data, max_bytes) {
                 PreviewKind::Code {
                     language,

@@ -11,7 +11,7 @@ pub use codecs::{
     decompress_bytes, decompress_bzip2, decompress_gzip, decompress_lz4_into, decompress_lzma,
     decompress_raw_deflate, decompress_raw_deflate_into, decompress_raw_lzma2, decompress_xz,
     decompress_zlib, decompress_zlib_bounded, decompress_zstd_into, decompress_zstd_single_frame,
-    decompress_zstd_with, run_live_benchmark,
+    decompress_zstd_with, parse_rfc1952_header, run_live_benchmark,
 };
 pub use lzfse::{decode_lzvn, decompress_lzfse};
 pub use lzms::{decode_lzms_x86, decompress_lzms};

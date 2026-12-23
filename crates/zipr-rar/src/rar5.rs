@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +14,8 @@ use zipr_codecs::{
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
-    ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, ExtractOptions,
+    ExtractSummary, FormatId, OutputCacheFlusher, ProgressUpdate, Result, VfsEntry, ZiprError,
     has_duplicate_target_paths, open_target_for_policy_checked, prepare_extract_targets,
     set_file_mtime_safe, should_drop_source_cache,
 };
@@ -781,11 +781,12 @@ impl Rar5Container {
             st.trim_to_dict(st.dict_size);
         } else {
             let mut local_state = Rar5SolidState::new(dict_size);
-            let filters =
-                decode_rar5_lzss_with_state(payload, unpacked_len, &mut local_state, false)?;
-            output.extend_from_slice(
-                &local_state.window[..unpacked_len.min(local_state.window.len())],
-            );
+            std::mem::swap(&mut local_state.window, output);
+            local_state.window.clear();
+            let res = decode_rar5_lzss_with_state(payload, unpacked_len, &mut local_state, false);
+            std::mem::swap(&mut local_state.window, output);
+            let filters = res?;
+            output.truncate(unpacked_len.min(output.len()));
             apply_rar5_filters(output, &filters)?;
         }
 
@@ -1205,34 +1206,47 @@ impl ArchiveContainer for Rar5Container {
             bomb_guard.record_file()?;
             bomb_guard.record_bytes(data.len() as u64)?;
             bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
-            let Some(opened) =
-                open_target_for_policy_checked(target_ref, options.conflict, None)?
+            let req_mode = if options.preserve_permissions {
+                entry.permissions
+            } else {
+                None
+            };
+            let Some(mut opened) =
+                open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            let mut writer = DropCacheBufWriter::new(BufWriter::with_capacity(256 * 1024, opened.file));
-            if let Err(err) = writer.write_all(data) {
+            let mut flusher = OutputCacheFlusher::new();
+            let write_res: std::io::Result<()> = (|| {
+                if (data.len() as u64) >= flusher.threshold() {
+                    let step = flusher.window() as usize;
+                    let mut pos = 0usize;
+                    while pos < data.len() {
+                        let end = (pos + step).min(data.len());
+                        opened.file.write_all(&data[pos..end])?;
+                        flusher.on_write(&opened.file, (end - pos) as u64);
+                        pos = end;
+                    }
+                    flusher.finish(&opened.file);
+                } else {
+                    opened.file.write_all(data)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = write_res {
                 let created_new = opened.created_new;
                 let opened_path = opened.path;
-                drop(writer);
+                drop(opened.file);
                 if created_new {
                     let _ = std::fs::remove_file(&opened_path);
                 }
                 return Err(ZiprError::Io(err));
             }
-            let f = match writer.finish() {
-                Ok(f) => f,
-                Err(err) => {
-                    if opened.created_new {
-                        let _ = std::fs::remove_file(&opened.path);
-                    }
-                    return Err(ZiprError::Io(err));
-                }
-            };
+            let f = opened.file;
             #[cfg(unix)]
-            if options.preserve_permissions
-                && let Some(mode) = entry.permissions
+            if opened.needs_fchmod
+                && let Some(mode) = req_mode
             {
                 set_file_permissions_safe(&f, mode);
             }

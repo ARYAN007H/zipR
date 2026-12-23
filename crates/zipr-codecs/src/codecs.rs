@@ -412,8 +412,15 @@ pub fn decompress_zstd_into(
         return Ok(());
     }
     const MAX_FAST_ZSTD_BUF: usize = 2 * 1024 * 1024;
-    let prealloc = bounded_prealloc(input.len(), expected_size);
-    if let Some(cap) = expected_size
+    let effective_expected = expected_size.or_else(|| {
+        zstd::zstd_safe::get_frame_content_size(input)
+            .ok()
+            .flatten()
+            .and_then(|s| usize::try_from(s).ok())
+            .filter(|&s| s <= MAX_PREALLOC_CAP)
+    });
+    let prealloc = bounded_prealloc(input.len(), effective_expected);
+    if let Some(cap) = effective_expected
         && cap <= MAX_FAST_ZSTD_BUF
         && let Some(d) = dec.inner.as_mut()
     {
@@ -518,14 +525,16 @@ pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8
     match codec {
         CodecId::Store => Ok(input.to_vec()),
         CodecId::Zstd => {
-            let lvl = (level as i32).clamp(1, 22);
-            zstd::stream::encode_all(input, lvl).map_err(|e| ZiprError::Codec {
-                codec: "Zstd".into(),
-                message: e.to_string(),
-            })
+            let mut comp = ZstdBulkCompressor::new(level);
+            let mut out = Vec::new();
+            compress_zstd_into(&mut comp, input, &mut out)?;
+            Ok(out)
         }
         CodecId::Deflate => {
-            let mut enc = DeflateEncoder::new(Vec::new(), FlateLevel::new(level.clamp(1, 9)));
+            let mut enc = DeflateEncoder::new(
+                Vec::with_capacity(input.len() / 2 + 64),
+                FlateLevel::new(level.clamp(1, 9)),
+            );
             enc.write_all(input)?;
             Ok(enc.finish()?)
         }
@@ -546,7 +555,7 @@ pub fn compress_bytes(codec: CodecId, input: &[u8], level: u32) -> Result<Vec<u8
             let mut out = Vec::new();
             {
                 let mut enc =
-                    brotli::CompressorWriter::new(&mut out, 4096, level.clamp(1, 11), 22);
+                    brotli::CompressorWriter::new(&mut out, 131_072, level.clamp(1, 11), 22);
                 enc.write_all(input)?;
             }
             Ok(out)
@@ -617,12 +626,9 @@ pub fn decompress_bytes(
     match codec {
         CodecId::Store => Ok(input.to_vec()),
         CodecId::Zstd => {
-            let mut out = Vec::with_capacity(cap);
-            let dec = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
-                codec: "Zstd".into(),
-                message: e.to_string(),
-            })?;
-            read_to_end_bounded(dec, &mut out, "Zstd", limit)?;
+            let mut dec = ZstdBulkDecompressor::new();
+            let mut out = Vec::new();
+            decompress_zstd_into(&mut dec, input, expected_size, &mut out)?;
             Ok(out)
         }
         CodecId::Deflate => decompress_raw_deflate(input, expected_size),
@@ -639,7 +645,7 @@ pub fn decompress_bytes(
         }
         CodecId::Brotli => {
             let mut out = Vec::with_capacity(cap);
-            let dec = brotli::Decompressor::new(input, 4096);
+            let dec = brotli::Decompressor::new(input, 131_072);
             read_to_end_bounded(dec, &mut out, "Brotli", limit)?;
             Ok(out)
         }
@@ -681,7 +687,7 @@ pub fn compress_gzip(input: &[u8], level: u32) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
-fn parse_rfc1952_header(input: &[u8]) -> Option<usize> {
+pub fn parse_rfc1952_header(input: &[u8]) -> Option<usize> {
     if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 0x08 {
         return None;
     }
@@ -821,15 +827,81 @@ pub fn run_live_benchmark(sample_bytes: usize) -> Result<Vec<CodecBenchRow>> {
     ];
 
     let mut rows = Vec::with_capacity(targets.len());
+    let mut zstd_comp = ZstdBulkCompressor::new(3);
+    let mut zstd_dec = ZstdBulkDecompressor::new();
+    let mut deflate_comp = Compress::new(FlateLevel::new(6), false);
+    let mut deflate_dec = Decompress::new(false);
     for (codec, level) in targets {
-        let t0 = Instant::now();
-        let packed = compress_bytes(codec, &payload, level)?;
-        let comp_sec = t0.elapsed().as_secs_f64().max(1e-6);
+        let (packed, comp_sec, unpacked_len, dec_sec) = match codec {
+            CodecId::Zstd => {
+                let bound = zstd::zstd_safe::compress_bound(payload.len());
+                let mut packed = vec![0u8; bound];
+                let t0 = Instant::now();
+                let cwritten = match zstd_comp.inner.as_mut() {
+                    Some(c) => c
+                        .compress_to_buffer(&payload, &mut packed)
+                        .map_err(|e| ZiprError::Codec {
+                            codec: "Zstd".into(),
+                            message: e.to_string(),
+                        })?,
+                    None => {
+                        let tmp = compress_bytes(codec, &payload, level)?;
+                        let n = tmp.len();
+                        packed[..n].copy_from_slice(&tmp);
+                        n
+                    }
+                };
+                let cs = t0.elapsed().as_secs_f64().max(1e-6);
+                packed.truncate(cwritten);
 
-        let t1 = Instant::now();
-        let unpacked = decompress_bytes(codec, &packed, Some(payload.len()))?;
-        let dec_sec = t1.elapsed().as_secs_f64().max(1e-6);
-        debug_assert_eq!(unpacked.len(), payload.len());
+                let mut unpacked = vec![0u8; payload.len()];
+                let t1 = Instant::now();
+                let written = match zstd_dec.inner.as_mut() {
+                    Some(d) => d
+                        .decompress_to_buffer(&packed, &mut unpacked)
+                        .map_err(|e| ZiprError::Codec {
+                            codec: "Zstd".into(),
+                            message: e.to_string(),
+                        })?,
+                    None => {
+                        let tmp = decompress_bytes(codec, &packed, Some(payload.len()))?;
+                        let n = tmp.len();
+                        unpacked[..n].copy_from_slice(&tmp);
+                        n
+                    }
+                };
+                let ds = t1.elapsed().as_secs_f64().max(1e-6);
+                (packed, cs, written, ds)
+            }
+            CodecId::Deflate => {
+                let mut packed = Vec::with_capacity(payload.len() / 2 + 64);
+                let t0 = Instant::now();
+                compress_raw_deflate_into(&payload, &mut deflate_comp, &mut packed)?;
+                let cs = t0.elapsed().as_secs_f64().max(1e-6);
+
+                let mut unpacked = Vec::with_capacity(payload.len());
+                let t1 = Instant::now();
+                decompress_raw_deflate_into(
+                    &packed,
+                    Some(payload.len()),
+                    &mut deflate_dec,
+                    &mut unpacked,
+                )?;
+                let ds = t1.elapsed().as_secs_f64().max(1e-6);
+                (packed, cs, unpacked.len(), ds)
+            }
+            _ => {
+                let t0 = Instant::now();
+                let packed = compress_bytes(codec, &payload, level)?;
+                let cs = t0.elapsed().as_secs_f64().max(1e-6);
+
+                let t1 = Instant::now();
+                let unpacked = decompress_bytes(codec, &packed, Some(payload.len()))?;
+                let ds = t1.elapsed().as_secs_f64().max(1e-6);
+                (packed, cs, unpacked.len(), ds)
+            }
+        };
+        debug_assert_eq!(unpacked_len, payload.len());
 
         rows.push(CodecBenchRow {
             codec,

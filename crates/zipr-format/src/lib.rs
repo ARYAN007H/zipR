@@ -1323,6 +1323,439 @@ pub struct ZiprContainer {
 }
 
 impl ZiprContainer {
+    /// Zero-allocation fast path for reading or previewing a single entry by path or basename.
+    /// Verifies container magic, header/footer bounds, `ZDIR` BLAKE3 digest, and the target
+    /// entry's chunk/file MAC while skipping allocations for all other directory entries.
+    pub fn read_single_entry_fast(
+        source: &ArchiveSource,
+        target_path: &str,
+        password: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<(VfsEntry, Vec<u8>)>> {
+        let bytes = source.as_bytes();
+        if bytes.len() < HEADER_SIZE + FOOTER_SIZE {
+            return Err(ZiprError::CorruptHeader("zipR file too small".into()));
+        }
+        let is_v2 = &bytes[0..6] == ZIPR_HEADER_MAGIC_V2;
+        if !is_v2 && &bytes[0..6] != ZIPR_HEADER_MAGIC {
+            return Err(ZiprError::CorruptHeader("missing ZIPR header magic".into()));
+        }
+        let flags = bytes[6];
+        let footer_start = bytes.len() - FOOTER_SIZE;
+        let footer = &bytes[footer_start..];
+        let expected_footer_magic = if is_v2 {
+            ZIPR_FOOTER_MAGIC_V2
+        } else {
+            ZIPR_FOOTER_MAGIC
+        };
+        if &footer[0..6] != expected_footer_magic {
+            return Err(ZiprError::CorruptHeader("missing RPIZ tail footer".into()));
+        }
+
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&bytes[8..24]);
+
+        let dir_offset_u64 = u64::from_le_bytes(footer[8..16].try_into().expect("8 bytes"));
+        let dir_len_u64 = u64::from_le_bytes(footer[16..24].try_into().expect("8 bytes"));
+        let dir_offset = usize::try_from(dir_offset_u64)
+            .map_err(|_| ZiprError::CorruptHeader("zipR directory offset overflow".into()))?;
+        let dir_len = usize::try_from(dir_len_u64)
+            .map_err(|_| ZiprError::CorruptHeader("zipR directory length overflow".into()))?;
+        let expected_hash: [u8; 32] = footer[32..64].try_into().expect("32 bytes");
+
+        if dir_offset < HEADER_SIZE
+            || dir_offset
+                .checked_add(dir_len)
+                .is_none_or(|end| end > footer_start)
+        {
+            return Err(ZiprError::CorruptHeader(
+                "zipR directory offset out of bounds".into(),
+            ));
+        }
+
+        let enc_dir = &bytes[dir_offset..dir_offset + dir_len];
+        if blake3_hash(enc_dir) != expected_hash {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: "<zipr-directory>".into(),
+                expected: "blake3-ok".into(),
+                actual: "corrupt".into(),
+            });
+        }
+
+        // Fall back for legacy JSON directory archives.
+        if flags & FLAG_BINARY_DIR == 0 {
+            let c = Self::open_with_password(source.clone(), password)?;
+            let Some(found) = c
+                .entries()
+                .iter()
+                .find(|e| e.path == target_path || e.name == target_path)
+            else {
+                return Ok(None);
+            };
+            let data = c.read_entry_bytes(found.id, password, max_bytes)?;
+            return Ok(Some((found.clone(), data)));
+        }
+
+        let mut v2_subkeys = None;
+        let decrypted_dir;
+        let packed_dir: &[u8] = if is_v2 && flags & FLAG_ENCRYPTED != 0 {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            let m_cost_kib = u32::from_le_bytes(bytes[24..28].try_into().expect("4 bytes"));
+            let t_cost = u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes"));
+            let p_cost = u32::from_le_bytes(bytes[32..36].try_into().expect("4 bytes"));
+            let mut dir_nonce = [0u8; 24];
+            dir_nonce.copy_from_slice(&bytes[36..60]);
+
+            let master_key = derive_key_argon2id_params(pw, &salt, m_cost_kib, t_cost, p_cost)?;
+            let subkeys = derive_zipr_v2_subkeys(&master_key);
+            decrypted_dir = decrypt_xchacha20_aad(
+                &subkeys.dir_key,
+                &dir_nonce,
+                enc_dir,
+                &bytes[..HEADER_SIZE],
+            )
+            .map_err(|_| ZiprError::InvalidPassword)?;
+            v2_subkeys = Some(subkeys);
+            &decrypted_dir
+        } else {
+            enc_dir
+        };
+
+        let mut zstd_dec = ZstdBulkDecompressor::new();
+        let raw_dir = decompress_bytes(CodecId::Zstd, packed_dir, None)?;
+        if raw_dir.len() < 12 || &raw_dir[0..4] != b"ZDIR" {
+            return Err(ZiprError::CorruptHeader("bad ZDIR magic".into()));
+        }
+        let chunk_count = u32::from_le_bytes(raw_dir[4..8].try_into().expect("4")) as usize;
+        let entry_count = u32::from_le_bytes(raw_dir[8..12].try_into().expect("4")) as usize;
+        let after_hdr = raw_dir.len() - 12;
+        if chunk_count > after_hdr / 74 || entry_count > after_hdr / 59 {
+            return Err(ZiprError::CorruptHeader(
+                "zipR directory counts exceed buffer size".into(),
+            ));
+        }
+
+        const CHUNK_REC_SIZE: usize = 74;
+        let chunks_base = 12usize;
+        let entries_start = chunks_base + chunk_count * CHUNK_REC_SIZE;
+        let target_bytes = target_path.as_bytes();
+
+        struct MatchedEntry<'a> {
+            id: u64,
+            path_bytes: &'a [u8],
+            is_dir: bool,
+            size: u64,
+            modified_unix: Option<i64>,
+            permissions: Option<u32>,
+            file_blake3: [u8; 32],
+            cidx_bytes: &'a [u8],
+        }
+
+        let mut pos = entries_start;
+        let mut matched: Option<MatchedEntry<'_>> = None;
+        for _ in 0..entry_count {
+            if pos + 12 > raw_dir.len() {
+                return Err(ZiprError::CorruptHeader(
+                    "truncated binary zipR central directory".into(),
+                ));
+            }
+            let id = u64::from_le_bytes(raw_dir[pos..pos + 8].try_into().expect("8"));
+            let path_len = u32::from_le_bytes(raw_dir[pos + 8..pos + 12].try_into().expect("4")) as usize;
+            pos += 12;
+            let path_end = pos
+                .checked_add(path_len)
+                .filter(|&e| e <= raw_dir.len())
+                .ok_or_else(|| ZiprError::CorruptHeader("truncated binary zipR path".into()))?;
+            let path_bytes = &raw_dir[pos..path_end];
+            pos = path_end;
+
+            if pos + 10 > raw_dir.len() {
+                return Err(ZiprError::CorruptHeader("truncated binary zipR entry".into()));
+            }
+            let is_dir = raw_dir[pos] != 0;
+            pos += 1;
+            let size = u64::from_le_bytes(raw_dir[pos..pos + 8].try_into().expect("8"));
+            pos += 8;
+            let has_mtime = raw_dir[pos] != 0;
+            pos += 1;
+            let modified_unix = if has_mtime {
+                if pos + 8 > raw_dir.len() {
+                    return Err(ZiprError::CorruptHeader("truncated binary zipR mtime".into()));
+                }
+                let ts = i64::from_le_bytes(raw_dir[pos..pos + 8].try_into().expect("8"));
+                pos += 8;
+                Some(ts)
+            } else {
+                None
+            };
+            if pos + 1 > raw_dir.len() {
+                return Err(ZiprError::CorruptHeader("truncated binary zipR perms".into()));
+            }
+            let has_perms = raw_dir[pos] != 0;
+            pos += 1;
+            let permissions = if has_perms {
+                if pos + 4 > raw_dir.len() {
+                    return Err(ZiprError::CorruptHeader("truncated binary zipR perms".into()));
+                }
+                let m = u32::from_le_bytes(raw_dir[pos..pos + 4].try_into().expect("4"));
+                pos += 4;
+                Some(m)
+            } else {
+                None
+            };
+            if pos + 36 > raw_dir.len() {
+                return Err(ZiprError::CorruptHeader("truncated binary zipR hash".into()));
+            }
+            let mut file_blake3 = [0u8; 32];
+            file_blake3.copy_from_slice(&raw_dir[pos..pos + 32]);
+            pos += 32;
+            let cidx_len = u32::from_le_bytes(raw_dir[pos..pos + 4].try_into().expect("4")) as usize;
+            pos += 4;
+            let cidx_byte_len = cidx_len
+                .checked_mul(4)
+                .filter(|&l| pos.saturating_add(l) <= raw_dir.len())
+                .ok_or_else(|| {
+                    ZiprError::CorruptHeader("zipR entry chunk_indices exceed buffer size".into())
+                })?;
+            let cidx_bytes = &raw_dir[pos..pos + cidx_byte_len];
+            pos += cidx_byte_len;
+
+            if matched.is_none() {
+                let exact = path_bytes == target_bytes;
+                let base_match = if exact {
+                    true
+                } else {
+                    let base = match path_bytes.iter().rposition(|&b| b == b'/') {
+                        Some(slash) => &path_bytes[slash + 1..],
+                        None => path_bytes,
+                    };
+                    base == target_bytes
+                };
+                if base_match {
+                    matched = Some(MatchedEntry {
+                        id,
+                        path_bytes,
+                        is_dir,
+                        size,
+                        modified_unix,
+                        permissions,
+                        file_blake3,
+                        cidx_bytes,
+                    });
+                    break;
+                }
+            }
+        }
+
+        let Some(m) = matched else {
+            return Ok(None);
+        };
+        let path_str = String::from_utf8_lossy(m.path_bytes).into_owned();
+        let mut entry = VfsEntry::from_raw_path(m.id, &path_str, m.is_dir);
+        entry.size = m.size;
+        entry.modified_unix = m.modified_unix;
+        entry.permissions = m.permissions;
+        entry.blake3 = if m.is_dir || v2_subkeys.is_some() {
+            None
+        } else {
+            Some(m.file_blake3)
+        };
+        if m.is_dir {
+            return Ok(Some((entry, Vec::new())));
+        }
+
+        let read_chunk_desc = |cidx: u32| -> Result<ZiprChunkDesc> {
+            if (cidx as usize) >= chunk_count {
+                return Err(ZiprError::CorruptHeader(
+                    "zipR entry references out-of-bounds chunk index".into(),
+                ));
+            }
+            let off = chunks_base + (cidx as usize) * CHUNK_REC_SIZE;
+            let rec = &raw_dir[off..off + CHUNK_REC_SIZE];
+            let mut blake3 = [0u8; 32];
+            blake3.copy_from_slice(&rec[0..32]);
+            let offset = u64::from_le_bytes(rec[32..40].try_into().expect("8"));
+            let packed_len = u32::from_le_bytes(rec[40..44].try_into().expect("4"));
+            let raw_len = u32::from_le_bytes(rec[44..48].try_into().expect("4"));
+            let codec = codec_from_u8(rec[48]);
+            let encrypted = rec[49] != 0;
+            let mut nonce = [0u8; 24];
+            nonce.copy_from_slice(&rec[50..74]);
+            if codec == CodecId::Unknown {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} uses unknown codec"
+                )));
+            }
+            if offset < HEADER_SIZE as u64
+                || offset
+                    .checked_add(packed_len as u64)
+                    .is_none_or(|e| e > dir_offset_u64)
+            {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} extends past data region"
+                )));
+            }
+            Ok(ZiprChunkDesc {
+                blake3,
+                offset,
+                packed_len,
+                raw_len,
+                codec,
+                encrypted,
+                nonce,
+            })
+        };
+
+        let cidx_count = m.cidx_bytes.len() / 4;
+        let mut packed_sum = 0u64;
+        let mut any_enc = false;
+        let mut first_codec = CodecId::Store;
+        let mut descs = Vec::with_capacity(cidx_count);
+        for (i, chunk_le) in m.cidx_bytes.chunks_exact(4).enumerate() {
+            let cidx = u32::from_le_bytes(chunk_le.try_into().expect("4"));
+            let desc = read_chunk_desc(cidx)?;
+            packed_sum = packed_sum.saturating_add(desc.packed_len as u64);
+            any_enc |= desc.encrypted;
+            if i == 0 {
+                first_codec = desc.codec;
+            }
+            descs.push((cidx, desc));
+        }
+        entry.packed_size = packed_sum;
+        entry.encrypted = any_enc;
+        entry.codec = first_codec;
+
+        let v1_key = if any_enc && v2_subkeys.is_none() {
+            let pw = password.ok_or(ZiprError::PasswordRequired)?;
+            Some(derive_key_argon2id(pw, &salt)?)
+        } else {
+            None
+        };
+
+        let meta_size = usize::try_from(m.size)
+            .map_err(|_| ZiprError::CorruptHeader("zipR entry size exceeds address space".into()))?;
+        let limit = max_bytes.unwrap_or(meta_size).min(meta_size);
+        let mut out = Vec::with_capacity(limit.min(64 * 1024 * 1024));
+        let mut scratch = Vec::new();
+        let verify_full = limit == meta_size;
+        let mut file_hasher = if verify_full && descs.len() > 1 {
+            Some(match v2_subkeys.as_ref() {
+                Some(sk) if is_v2 => blake3::Hasher::new_keyed(&sk.dedup_key),
+                _ => blake3::Hasher::new(),
+            })
+        } else {
+            None
+        };
+
+        for (cidx, desc) in &descs {
+            if out.len() >= limit {
+                break;
+            }
+            let start = usize::try_from(desc.offset)
+                .map_err(|_| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
+            let end = start
+                .checked_add(desc.packed_len as usize)
+                .ok_or_else(|| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
+            if end > bytes.len() {
+                return Err(ZiprError::CorruptHeader("zipR chunk truncated".into()));
+            }
+            let raw_slice = &bytes[start..end];
+            if desc.encrypted {
+                let decrypted = if let Some(subkeys) = v2_subkeys.as_ref() {
+                    let aad = build_v2_chunk_aad(&salt, *cidx, desc.raw_len, desc.codec, true);
+                    decrypt_xchacha20_aad(&subkeys.chunk_key, &desc.nonce, raw_slice, &aad).map_err(
+                        |_| ZiprError::ChecksumMismatch {
+                            entry: format!("<zipr-chunk-{cidx}>"),
+                            expected: "aead-tag-ok".into(),
+                            actual: "tampered".into(),
+                        },
+                    )?
+                } else {
+                    let k = v1_key.as_ref().ok_or(ZiprError::PasswordRequired)?;
+                    decrypt_xchacha20(k, &desc.nonce, raw_slice)?
+                };
+                match desc.codec {
+                    CodecId::Zstd => decompress_zstd_into(
+                        &mut zstd_dec,
+                        &decrypted,
+                        Some(desc.raw_len as usize),
+                        &mut scratch,
+                    )?,
+                    CodecId::Lz4 => {
+                        decompress_lz4_into(&decrypted, Some(desc.raw_len as usize), &mut scratch)?
+                    }
+                    CodecId::Store => {
+                        scratch.clear();
+                        scratch.extend_from_slice(&decrypted);
+                    }
+                    other => {
+                        scratch = decompress_bytes(other, &decrypted, Some(desc.raw_len as usize))?
+                    }
+                }
+            } else {
+                match desc.codec {
+                    CodecId::Zstd => decompress_zstd_into(
+                        &mut zstd_dec,
+                        raw_slice,
+                        Some(desc.raw_len as usize),
+                        &mut scratch,
+                    )?,
+                    CodecId::Lz4 => {
+                        decompress_lz4_into(raw_slice, Some(desc.raw_len as usize), &mut scratch)?
+                    }
+                    CodecId::Store => {
+                        scratch.clear();
+                        scratch.extend_from_slice(raw_slice);
+                    }
+                    other => {
+                        scratch = decompress_bytes(other, raw_slice, Some(desc.raw_len as usize))?
+                    }
+                }
+            }
+
+            let mac = match v2_subkeys.as_ref() {
+                Some(sk) if is_v2 => *blake3::keyed_hash(&sk.dedup_key, &scratch).as_bytes(),
+                _ => blake3_hash(&scratch),
+            };
+            if mac != desc.blake3 {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: format!("chunk#{cidx}"),
+                    expected: "blake3".into(),
+                    actual: "mismatch".into(),
+                });
+            }
+
+            let remaining = limit - out.len();
+            let take = remaining.min(scratch.len());
+            if let Some(h) = file_hasher.as_mut() {
+                h.update(&scratch[..take]);
+            }
+            out.extend_from_slice(&scratch[..take]);
+        }
+
+        if verify_full && !descs.is_empty() {
+            if descs.len() == 1 && descs[0].1.raw_len as u64 == m.size {
+                if descs[0].1.blake3 != m.file_blake3 {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: if is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                        actual: "mismatch".into(),
+                    });
+                }
+            } else if let Some(h) = file_hasher
+                && *h.finalize().as_bytes() != m.file_blake3
+            {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry.path.clone(),
+                    expected: if is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                    actual: "mismatch".into(),
+                });
+            }
+        }
+
+        Ok(Some((entry, out)))
+    }
+
     pub fn open(source: ArchiveSource) -> Result<Self> {
         Self::open_with_password(source, None)
     }
@@ -2767,5 +3200,122 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("bomb limit"), "unexpected err: {err}");
         assert!(capped_out.len() <= 256 * 1024);
+    }
+
+    #[test]
+    fn read_single_entry_fast_matches_full_open_v1_v2_and_detects_tamper() {
+        let multi_chunk: Vec<u8> = (0..(300 * 1024usize))
+            .map(|i| ((i * 37) ^ (i >> 3)) as u8)
+            .collect();
+        let inputs = vec![
+            ZiprInputFile {
+                vfs_path: "a/empty.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: Vec::new(),
+            },
+            ZiprInputFile {
+                vfs_path: "dir_only".into(),
+                is_dir: true,
+                modified_unix: None,
+                permissions: Some(0o755),
+                data: Vec::new(),
+            },
+            ZiprInputFile {
+                vfs_path: "pkg/nested/café.txt".into(),
+                is_dir: false,
+                modified_unix: Some(1_700_000_000),
+                permissions: Some(0o640),
+                data: b"fast-tail-seek-unicode-payload".to_vec(),
+            },
+            ZiprInputFile {
+                vfs_path: "tail/multi.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: multi_chunk.clone(),
+            },
+        ];
+
+        // 1) Unencrypted v1
+        let v1_bytes = encode_zipr_bytes(
+            &inputs,
+            &ZiprPackOptions {
+                chunk_size: 128 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v1_src = ArchiveSource::from_bytes("v1.zipr", v1_bytes.clone());
+        let (e_exact, d_exact) =
+            ZiprContainer::read_single_entry_fast(&v1_src, "tail/multi.bin", None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(e_exact.path, "tail/multi.bin");
+        assert_eq!(d_exact, multi_chunk);
+
+        let (e_base, d_base) =
+            ZiprContainer::read_single_entry_fast(&v1_src, "café.txt", None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(e_base.path, "pkg/nested/café.txt");
+        assert_eq!(d_base, b"fast-tail-seek-unicode-payload");
+
+        let (_, d_trunc) =
+            ZiprContainer::read_single_entry_fast(&v1_src, "tail/multi.bin", None, Some(1024))
+                .unwrap()
+                .unwrap();
+        assert_eq!(d_trunc, &multi_chunk[..1024]);
+
+        assert!(
+            ZiprContainer::read_single_entry_fast(&v1_src, "does/not/exist.txt", None, None)
+                .unwrap()
+                .is_none()
+        );
+
+        let (e_empty, d_empty) =
+            ZiprContainer::read_single_entry_fast(&v1_src, "a/empty.bin", None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(e_empty.size, 0);
+        assert!(d_empty.is_empty());
+
+        // Tampered chunk must fail verification loudly
+        let full_c = ZiprContainer::open(ArchiveSource::from_bytes("v1.zipr", v1_bytes.clone())).unwrap();
+        let last_chunk_meta = full_c.dir.chunks.last().unwrap();
+        let flip_off = (last_chunk_meta.offset as usize) + (last_chunk_meta.packed_len as usize) / 2;
+        let mut bad_chunk = v1_bytes;
+        bad_chunk[flip_off] ^= 0xFF;
+        let bad_src = ArchiveSource::from_bytes("bad.zipr", bad_chunk);
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&bad_src, "tail/multi.bin", None, None),
+            Err(ZiprError::ChecksumMismatch { .. } | ZiprError::Codec { .. })
+        ));
+
+        // 2) Encrypted v2
+        let pw = "fast-path-v2-pw";
+        let v2_bytes = encode_zipr_bytes(
+            &inputs,
+            &ZiprPackOptions {
+                chunk_size: 128 * 1024,
+                password: Some(pw.to_string()),
+                kdf_m_cost_kib: 4096,
+                kdf_t_cost: 1,
+                kdf_p_cost: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v2_src = ArchiveSource::from_bytes("v2.zipr", v2_bytes);
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&v2_src, "tail/multi.bin", None, None),
+            Err(ZiprError::PasswordRequired)
+        ));
+        let (_, d_v2) =
+            ZiprContainer::read_single_entry_fast(&v2_src, "tail/multi.bin", Some(pw), None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(d_v2, multi_chunk);
     }
 }

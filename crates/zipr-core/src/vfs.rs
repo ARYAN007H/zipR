@@ -344,6 +344,10 @@ pub fn stream_copy_guarded<R: Read, W: io::Write>(
         None
     };
     let mut total_written = 0u64;
+    let mut pending_bytes = 0u64;
+    let limits = guard.limits();
+    let has_total_cap = limits.max_total_bytes.is_some();
+    const BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -364,13 +368,23 @@ pub fn stream_copy_guarded<R: Read, W: io::Write>(
                 "entry '{entry_name}' decompressed size exceeds declared/configured limit ({limit} bytes)"
             )));
         }
-        guard.record_bytes(n as u64)?;
-        guard.check_ratio(entry_name, next_total, compressed_size)?;
+        pending_bytes = pending_bytes.saturating_add(n as u64);
+        if has_total_cap || pending_bytes >= BATCH_BYTES {
+            guard.record_bytes(pending_bytes)?;
+            pending_bytes = 0;
+        }
+        if limits.max_compression_ratio.is_some() && next_total >= limits.ratio_check_min_bytes {
+            guard.check_ratio(entry_name, next_total, compressed_size)?;
+        }
         if let Some(h) = hasher.as_mut() {
             h.update(chunk);
         }
         writer.write_all(chunk)?;
         total_written = next_total;
+    }
+
+    if pending_bytes > 0 {
+        guard.record_bytes(pending_bytes)?;
     }
 
     Ok((total_written, hasher.map(|h| h.finalize())))
@@ -1249,6 +1263,11 @@ impl OutputCacheFlusher {
     pub fn would_flush(&self, n: u64) -> bool {
         let next = self.written.saturating_add(n);
         next >= self.threshold && next.saturating_sub(self.sync_pos) >= self.window
+    }
+
+    #[inline]
+    pub fn on_write(&mut self, file: &File, n: u64) {
+        self.record_write(file, n);
     }
 
     #[inline]
