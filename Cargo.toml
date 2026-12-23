@@ -61,7 +61,7 @@ gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 gpui-component = { version = "1.0", features = ["syntect"] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 opt-level = 3
 strip = true

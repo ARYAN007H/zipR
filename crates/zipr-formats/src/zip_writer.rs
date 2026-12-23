@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -151,6 +151,7 @@ impl<W: Write> Write for CountingEncryptingWriter<'_, W> {
 
 const SMALL_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
 const BATCH_TARGET_BYTES: usize = 32 * 1024 * 1024;
+const TIGHT_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_BUF_SIZE: usize = 1024 * 1024;
 const PARALLEL_DEFLATE_BLOCK_BYTES: usize = 1024 * 1024;
 const TRIAL_DEFLATE_BYTES: usize = 64 * 1024;
@@ -564,47 +565,68 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(got)
 }
 
-/// Reads + compresses a batch of small (<= 8 MiB) files in parallel, writes their entries
-/// sequentially to the archive, and drops every payload buffer as soon as it is written.
-fn flush_small_batch<W: Write>(
-    w: &mut W,
-    offset: &mut u64,
-    central: &mut Vec<CentralRecord>,
-    batch: &mut Vec<&ZipPackSource>,
+/// Reads + compresses a batch of small (<= 8 MiB) files in parallel using reusable
+/// per-worker read/compress buffers (avoiding `fs::read`'s redundant `fstat` and per-file
+/// heap clones), returning ready-to-write entries and recycling output buffers via `pool`.
+fn prepare_small_batch(
+    batch: &[&ZipPackSource],
     level: u32,
     password: Option<&str>,
-) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
+    pool_rx: &flume::Receiver<Vec<u8>>,
+) -> Result<Vec<PreparedZipEntry>> {
     let flate_level = FlateLevel::new(level.clamp(1, 9));
-    let prepared: Vec<PreparedZipEntry> = batch
+    batch
         .par_iter()
         .map_init(
-            || (Compress::new(flate_level, false), Vec::<u8>::with_capacity(64 * 1024)),
-            |(comp, scratch), src| -> Result<PreparedZipEntry> {
-                let raw = fs::read(&src.source_path)?;
+            || {
+                (
+                    Compress::new(flate_level, false),
+                    Vec::<u8>::with_capacity(64 * 1024),
+                    Vec::<u8>::with_capacity(64 * 1024),
+                )
+            },
+            |(comp, read_buf, scratch), src| -> Result<PreparedZipEntry> {
+                read_buf.clear();
+                let mut f = File::open(&src.source_path)?;
+                let hinted = usize::try_from(src.size).unwrap_or(0);
+                if hinted > 0 && hinted <= SMALL_FILE_THRESHOLD as usize {
+                    read_buf.resize(hinted, 0);
+                    let got = read_chunk(&mut f, read_buf)?;
+                    read_buf.truncate(got);
+                    if got == hinted {
+                        // Fast check if file grew concurrently after metadata walk
+                        let mut probe = [0u8; 1];
+                        if f.read(&mut probe)? > 0 {
+                            read_buf.push(probe[0]);
+                            f.read_to_end(read_buf)?;
+                        }
+                    }
+                } else {
+                    f.read_to_end(read_buf)?;
+                }
                 let path = zipr_core::normalize_vfs_path(&src.vfs_path);
-                let raw_size = raw.len() as u64;
-                let (actual_method, payload) = if raw.is_empty() {
+                let raw_size = read_buf.len() as u64;
+                let (actual_method, payload) = if read_buf.is_empty() {
                     (METHOD_STORE, Vec::new())
                 } else {
-                    compress_raw_deflate_into(&raw, comp, scratch)?;
-                    if scratch.len() < raw.len() {
-                        (METHOD_DEFLATE, scratch.clone())
+                    compress_raw_deflate_into(read_buf, comp, scratch)?;
+                    if scratch.len() < read_buf.len() {
+                        let mut out_buf = pool_rx.try_recv().unwrap_or_default();
+                        out_buf.clear();
+                        out_buf.extend_from_slice(scratch);
+                        (METHOD_DEFLATE, out_buf)
                     } else {
-                        (METHOD_STORE, raw.clone())
+                        let mut out_buf = pool_rx.try_recv().unwrap_or_default();
+                        out_buf.clear();
+                        out_buf.extend_from_slice(read_buf);
+                        (METHOD_STORE, out_buf)
                     }
                 };
                 let (method, aes_method, crc32, packed_bytes) = if let Some(pw) = password {
-                    (
-                        METHOD_AES,
-                        Some(actual_method),
-                        0u32,
-                        encrypt_zip_payload(pw, payload)?,
-                    )
+                    let enc = encrypt_zip_payload(pw, payload)?;
+                    (METHOD_AES, Some(actual_method), 0u32, enc)
                 } else {
-                    (actual_method, None, crc32_hash(&raw), payload)
+                    (actual_method, None, crc32_hash(read_buf), payload)
                 };
                 let ext_attr = (0o100000u32 | (src.permissions.unwrap_or(0o644) & 0o777)) << 16;
                 let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
@@ -621,12 +643,7 @@ fn flush_small_batch<W: Write>(
                 })
             },
         )
-        .collect::<Result<Vec<_>>>()?;
-    batch.clear();
-    for entry in prepared {
-        write_prepared_entry(w, entry, offset, central)?;
-    }
-    Ok(())
+        .collect::<Result<Vec<_>>>()
 }
 
 /// Streams a large (> 8 MiB) on-disk file directly into the archive in 256 KiB chunks.
@@ -1056,22 +1073,226 @@ pub fn write_zip_streaming_with_password(
     let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
         ZiprError::PathTraversal(dest.to_path_buf())
     })?;
-    let mut w = BufWriter::with_capacity(2 * 1024 * 1024, file);
+    let tight_mem = zipr_core::is_tight_memory_budget();
+    let batch_target = if tight_mem {
+        TIGHT_BATCH_TARGET_BYTES
+    } else {
+        BATCH_TARGET_BYTES
+    };
+    let mut w = BufWriter::with_capacity(if tight_mem { 256 * 1024 } else { 2 * 1024 * 1024 }, file);
     let mut offset: u64 = 0;
     let mut central: Vec<CentralRecord> = Vec::with_capacity(sources.len());
     let mut small_batch: Vec<&ZipPackSource> = Vec::new();
     let mut small_batch_bytes: usize = 0;
 
+    enum WriterMsg {
+        Batch(Vec<PreparedZipEntry>),
+        Single(PreparedZipEntry),
+    }
+
+    let pool_cap = if tight_mem { 64 } else { 256 };
+    let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(pool_cap);
+
+    let flush_pending_via_writer = |batch: &mut Vec<&ZipPackSource>,
+                                    tx: &flume::Sender<WriterMsg>|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let prepared = prepare_small_batch(batch, level, password, &pool_rx)?;
+        batch.clear();
+        tx.send(WriterMsg::Batch(prepared))
+            .map_err(|_| ZiprError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "zip writer thread stopped")))
+    };
+
+    let write_entry_and_recycle = |w: &mut BufWriter<File>,
+                                   offset: &mut u64,
+                                   central: &mut Vec<CentralRecord>,
+                                   mut entry: PreparedZipEntry,
+                                   pool_tx: &flume::Sender<Vec<u8>>|
+     -> Result<()> {
+        let mut recycled = std::mem::take(&mut entry.packed_bytes);
+        if entry.name_bytes.len() > u16::MAX as usize {
+            return Err(ZiprError::Codec {
+                codec: "ZIP".into(),
+                message: "entry path exceeds 64 KiB ZIP limit".into(),
+            });
+        }
+        let packed_len = recycled.len() as u64;
+        let need_zip64_local = entry.raw_size >= u32::MAX as u64 || packed_len >= u32::MAX as u64;
+        let aes_len: u16 = if entry.aes_method.is_some() { 11 } else { 0 };
+        let version_needed: u16 = if entry.aes_method.is_some() {
+            51
+        } else if need_zip64_local {
+            45
+        } else {
+            20
+        };
+        let flags: u16 = if entry.aes_method.is_some() {
+            FLAG_UTF8 | FLAG_ENCRYPTED
+        } else {
+            FLAG_UTF8
+        };
+        let extra_len: u16 = (if need_zip64_local { 20 } else { 0 }) + aes_len;
+        let lfh_comp = if need_zip64_local { u32::MAX } else { packed_len as u32 };
+        let lfh_raw = if need_zip64_local { u32::MAX } else { entry.raw_size as u32 };
+
+        let local_offset = *offset;
+        let mut hdr = [0u8; 30];
+        hdr[0..4].copy_from_slice(&LOCAL_FILE_SIG.to_le_bytes());
+        hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+        hdr[8..10].copy_from_slice(&entry.method.to_le_bytes());
+        hdr[10..12].copy_from_slice(&entry.dos_time.to_le_bytes());
+        hdr[12..14].copy_from_slice(&entry.dos_date.to_le_bytes());
+        hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&lfh_comp.to_le_bytes());
+        hdr[22..26].copy_from_slice(&lfh_raw.to_le_bytes());
+        hdr[26..28].copy_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
+        hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
+        w.write_all(&hdr)?;
+        w.write_all(&entry.name_bytes)?;
+        if need_zip64_local {
+            let mut z64 = [0u8; 20];
+            z64[0..2].copy_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+            z64[4..12].copy_from_slice(&entry.raw_size.to_le_bytes());
+            z64[12..20].copy_from_slice(&packed_len.to_le_bytes());
+            w.write_all(&z64)?;
+        }
+        if let Some(actual_method) = entry.aes_method {
+            w.write_all(&encode_ae2_extra(actual_method))?;
+        }
+        if !recycled.is_empty() {
+            w.write_all(&recycled)?;
+            if recycled.capacity() <= 256 * 1024 {
+                recycled.clear();
+                let _ = pool_tx.try_send(recycled);
+            }
+        }
+        *offset += 30 + entry.name_bytes.len() as u64 + extra_len as u64 + packed_len;
+        central.push(CentralRecord {
+            name_bytes: entry.name_bytes,
+            method: entry.method,
+            aes_method: entry.aes_method,
+            crc32: entry.crc32,
+            raw_size: entry.raw_size,
+            packed_size: packed_len,
+            external_attr: entry.external_attr,
+            dos_time: entry.dos_time,
+            dos_date: entry.dos_date,
+            local_offset,
+        });
+        Ok(())
+    };
+
+    // Fast path when there are no large files: pipeline Rayon batch compression with a
+    // dedicated sequential writer thread (bounded to 1-2 batches in flight for low RAM).
+    let has_large_files = sources.iter().any(|s| !s.is_dir && s.size > SMALL_FILE_THRESHOLD);
+    if !has_large_files {
+        let mut writer_err: Option<ZiprError> = None;
+        let mut prod_err: Option<ZiprError> = None;
+        let (tx, rx) = flume::bounded::<WriterMsg>(2);
+        let pool_tx_w = pool_tx.clone();
+        std::thread::scope(|scope| {
+            let w_ref = &mut w;
+            let off_ref = &mut offset;
+            let cd_ref = &mut central;
+            let w_err_ref = &mut writer_err;
+            scope.spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if w_err_ref.is_some() {
+                        continue;
+                    }
+                    let res = match msg {
+                        WriterMsg::Batch(items) => {
+                            let mut r = Ok(());
+                            for item in items {
+                                if let Err(e) =
+                                    write_entry_and_recycle(w_ref, off_ref, cd_ref, item, &pool_tx_w)
+                                {
+                                    r = Err(e);
+                                    break;
+                                }
+                            }
+                            r
+                        }
+                        WriterMsg::Single(item) => {
+                            write_entry_and_recycle(w_ref, off_ref, cd_ref, item, &pool_tx_w)
+                        }
+                    };
+                    if let Err(e) = res {
+                        *w_err_ref = Some(e);
+                    }
+                }
+            });
+
+            let res: Result<()> = (|| {
+                for src in sources {
+                    if src.is_dir {
+                        flush_pending_via_writer(&mut small_batch, &tx)?;
+                        small_batch_bytes = 0;
+                        let mut path = zipr_core::normalize_vfs_path(&src.vfs_path);
+                        if !path.ends_with('/') {
+                            path.push('/');
+                        }
+                        let ext_attr =
+                            ((0o040000u32 | (src.permissions.unwrap_or(0o755) & 0o777)) << 16)
+                                | 0x10;
+                        let (dos_time, dos_date) = unix_to_dos_datetime(src.modified_unix);
+                        let entry = PreparedZipEntry {
+                            name_bytes: path.into_bytes(),
+                            method: METHOD_STORE,
+                            aes_method: None,
+                            crc32: 0,
+                            raw_size: 0,
+                            packed_bytes: Vec::new(),
+                            external_attr: ext_attr,
+                            dos_time,
+                            dos_date,
+                        };
+                        tx.send(WriterMsg::Single(entry)).map_err(|_| {
+                            ZiprError::Io(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "zip writer thread stopped",
+                            ))
+                        })?;
+                        continue;
+                    }
+                    let sz = usize::try_from(src.size).unwrap_or(usize::MAX);
+                    if !small_batch.is_empty()
+                        && small_batch_bytes.saturating_add(sz) > batch_target
+                    {
+                        flush_pending_via_writer(&mut small_batch, &tx)?;
+                        small_batch_bytes = 0;
+                    }
+                    small_batch.push(src);
+                    small_batch_bytes = small_batch_bytes.saturating_add(sz);
+                }
+                flush_pending_via_writer(&mut small_batch, &tx)?;
+                Ok(())
+            })();
+            drop(tx);
+            if let Err(e) = res {
+                prod_err = Some(e);
+            }
+        });
+        drop(pool_tx);
+        if let Some(e) = writer_err.or(prod_err) {
+            return Err(e);
+        }
+        return write_central_directory_and_eocd(&mut w, &central, offset);
+    }
+
     for src in sources {
         if src.is_dir {
-            flush_small_batch(
-                &mut w,
-                &mut offset,
-                &mut central,
-                &mut small_batch,
-                level,
-                password,
-            )?;
+            if !small_batch.is_empty() {
+                let prepared = prepare_small_batch(&small_batch, level, password, &pool_rx)?;
+                small_batch.clear();
+                for entry in prepared {
+                    write_entry_and_recycle(&mut w, &mut offset, &mut central, entry, &pool_tx)?;
+                }
+            }
             small_batch_bytes = 0;
             let mut path = zipr_core::normalize_vfs_path(&src.vfs_path);
             if !path.ends_with('/') {
@@ -1096,47 +1317,43 @@ pub fn write_zip_streaming_with_password(
         if src.size <= SMALL_FILE_THRESHOLD {
             let sz = usize::try_from(src.size).unwrap_or(usize::MAX);
             if !small_batch.is_empty()
-                && small_batch_bytes.saturating_add(sz) > BATCH_TARGET_BYTES
+                && small_batch_bytes.saturating_add(sz) > batch_target
             {
-                flush_small_batch(
-                    &mut w,
-                    &mut offset,
-                    &mut central,
-                    &mut small_batch,
-                    level,
-                    password,
-                )?;
+                let prepared = prepare_small_batch(&small_batch, level, password, &pool_rx)?;
+                small_batch.clear();
+                for entry in prepared {
+                    write_entry_and_recycle(&mut w, &mut offset, &mut central, entry, &pool_tx)?;
+                }
                 small_batch_bytes = 0;
             }
             small_batch.push(src);
             small_batch_bytes = small_batch_bytes.saturating_add(sz);
         } else {
-            flush_small_batch(
-                &mut w,
-                &mut offset,
-                &mut central,
-                &mut small_batch,
-                level,
-                password,
-            )?;
+            if !small_batch.is_empty() {
+                let prepared = prepare_small_batch(&small_batch, level, password, &pool_rx)?;
+                small_batch.clear();
+                for entry in prepared {
+                    write_entry_and_recycle(&mut w, &mut offset, &mut central, entry, &pool_tx)?;
+                }
+            }
             small_batch_bytes = 0;
             stream_large_file(src, &mut w, &mut offset, &mut central, level, password)?;
         }
     }
-    flush_small_batch(
-        &mut w,
-        &mut offset,
-        &mut central,
-        &mut small_batch,
-        level,
-        password,
-    )?;
+    if !small_batch.is_empty() {
+        let prepared = prepare_small_batch(&small_batch, level, password, &pool_rx)?;
+        small_batch.clear();
+        for entry in prepared {
+            write_entry_and_recycle(&mut w, &mut offset, &mut central, entry, &pool_tx)?;
+        }
+    }
     write_central_directory_and_eocd(&mut w, &central, offset)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parallel_large_deflate_roundtrips_via_standard_zip_reader() {

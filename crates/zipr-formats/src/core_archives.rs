@@ -6,22 +6,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use flate2::Decompress;
+use flate2::{Decompress, FlushDecompress, Status};
 use rayon::prelude::*;
 use sevenz_rust2::{Archive as SevenZArchive, BlockDecoder, Password as SevenZPassword};
 use tar::Archive as TarArchive;
 use zip::{CompressionMethod, ZipArchive};
 use zipr_codecs::{
     crc32_hash, decode_unix_compress_z, decompress_bytes, decompress_gzip, decompress_raw_deflate,
-    decompress_raw_deflate_into,
+    decompress_raw_deflate_into, parse_rfc1952_header,
 };
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, ExtractOptions,
-    ExtractSummary, FormatId, ProgressUpdate, Result, SolidBlockCache, VfsEntry, ZiprError,
-    has_duplicate_target_paths, is_clean_rel_vfs, normalize_vfs_path, open_target_for_policy,
-    open_target_for_policy_checked, prepare_extract_targets, read_to_end_capped, restore_dir_mtimes,
-    sanitize_extract_path, set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded,
-    AdvisingSliceReader, DropCacheBufWriter, should_drop_source_cache, strip_vfs_components, verify_existing_dir_not_symlink, write_archive_slice_to_file,
+    ExtractSummary, FormatId, OutputCacheFlusher, ProgressUpdate, Result, SolidBlockCache,
+    VfsEntry, ZiprError, has_duplicate_target_paths, is_clean_rel_vfs, is_tight_memory_budget,
+    normalize_vfs_path, open_target_for_policy, open_target_for_policy_checked,
+    prepare_extract_targets, read_to_end_capped, restore_dir_mtimes, sanitize_extract_path,
+    set_file_mtime_safe, set_file_permissions_safe, stream_copy_guarded, AdvisingSliceReader,
+    DropCacheBufWriter, should_drop_source_cache, strip_vfs_components,
+    verify_existing_dir_not_symlink, write_archive_slice_to_file,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -912,19 +914,20 @@ impl ArchiveContainer for ZipContainer {
                                     set_file_mtime_safe(&f, entry.modified_unix);
                                     scratch.len() as u64
                                 } else {
-                                    // Large entry: stream from Deflate straight to disk (no 2 GiB cap).
-                                    let decoder = flate2::read::DeflateDecoder::new(
-                                        AdvisingSliceReader::new(&self.source, data_start, raw),
-                                    );
-                                    let Some(written) = stream_to_target_with_guard(
-                                        decoder,
+                                    // Large entry: zero-copy inflate directly from mmap slice into
+                                    // reusable worker buffer with batched BombGuard atomics and no BufWriter copy.
+                                    let Some(written) = extract_large_deflate_direct(
+                                        &self.source,
+                                        data_start,
+                                        raw,
+                                        dec,
+                                        scratch,
                                         target_ref,
                                         &entry.path,
                                         entry.permissions,
                                         entry.modified_unix,
                                         meta.compressed_size as u64,
-                                        Some(meta.uncompressed_size as u64),
-                                        Some(meta.uncompressed_size as u64),
+                                        meta.uncompressed_size as u64,
                                         entry.crc32,
                                         options,
                                         &bomb_guard,
@@ -1062,16 +1065,21 @@ impl ArchiveContainer for ZipContainer {
                 Ok(())
             };
 
+        let init_scratch_cap = if is_tight_memory_budget() {
+            256 * 1024
+        } else {
+            1024 * 1024
+        };
         if has_dups {
             let mut dec = Decompress::new(false);
-            let mut scratch = Vec::<u8>::with_capacity(128 * 1024);
+            let mut scratch = Vec::<u8>::with_capacity(init_scratch_cap);
             let mut zip_cache = None;
             for item in &file_targets {
                 extract_one(&mut dec, &mut scratch, &mut zip_cache, item)?;
             }
         } else {
             file_targets.par_iter().try_for_each_init(
-                || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024), None),
+                || (Decompress::new(false), Vec::<u8>::with_capacity(init_scratch_cap), None),
                 |(dec, scratch, zip_cache), item| extract_one(dec, scratch, zip_cache, item),
             )?;
         }
@@ -1084,6 +1092,189 @@ impl ArchiveContainer for ZipContainer {
             skipped: skipped.load(Ordering::Relaxed),
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+/// Zero-copy raw-Deflate large-entry extractor reading directly from the mmap compressed slice
+/// into a reusable per-worker output buffer (`256 KiB` under tight cgroups, `2 MiB` otherwise),
+/// bypassing `AdvisingSliceReader` and `BufWriter` copies and batching `BombGuard` atomics.
+#[allow(clippy::too_many_arguments)]
+fn extract_large_deflate_direct(
+    source: &ArchiveSource,
+    data_start: usize,
+    raw: &[u8],
+    dec: &mut Decompress,
+    scratch: &mut Vec<u8>,
+    target_ref: &Path,
+    entry_name: &str,
+    permissions: Option<u32>,
+    modified_unix: Option<i64>,
+    packed_size: u64,
+    expected_size: u64,
+    expected_crc: Option<u32>,
+    options: &ExtractOptions,
+    guard: &BombGuard,
+) -> Result<Option<u64>> {
+    let req_mode = if options.preserve_permissions {
+        permissions
+    } else {
+        None
+    };
+    guard.check_ratio(entry_name, expected_size, packed_size)?;
+    let Some(mut opened) = open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
+    else {
+        return Ok(None);
+    };
+    let opened_path = opened.path;
+    let needs_fchmod = opened.needs_fchmod;
+    let created_new = opened.created_new;
+    let tight = is_tight_memory_budget();
+    let buf_len = if tight { 256 * 1024 } else { 2 * 1024 * 1024 };
+    if scratch.len() < buf_len {
+        scratch.resize(buf_len, 0);
+    }
+    let out_buf = &mut scratch[..buf_len];
+    let drop_input = should_drop_source_cache(source.len(), raw.len());
+    let advise_window = if tight {
+        4 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    let mut in_dropped = 0usize;
+    let mut flusher = OutputCacheFlusher::new();
+    let verify_crc = options.verify_checksums && expected_crc.is_some();
+    let mut hasher = if verify_crc {
+        Some(crc32fast::Hasher::new())
+    } else {
+        None
+    };
+    let limits = guard.limits();
+    let has_total_cap = limits.max_total_bytes.is_some();
+    const ATOMIC_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+    let res = (|| -> Result<u64> {
+        guard.record_file()?;
+        dec.reset(false);
+        let mut in_off = 0usize;
+        let mut total_written = 0u64;
+        let mut pending_bytes = 0u64;
+
+        loop {
+            if options.cancel_flag.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let prev_in = dec.total_in();
+            let prev_out = dec.total_out();
+            let flush = if in_off == raw.len() {
+                FlushDecompress::Finish
+            } else {
+                FlushDecompress::None
+            };
+            let status = dec
+                .decompress(&raw[in_off..], out_buf, flush)
+                .map_err(|e| ZiprError::Codec {
+                    codec: "Deflate(zlib-rs)".into(),
+                    message: e.to_string(),
+                })?;
+            let consumed = dec.total_in().saturating_sub(prev_in) as usize;
+            let produced = dec.total_out().saturating_sub(prev_out) as usize;
+            in_off = in_off.saturating_add(consumed);
+
+            if drop_input && in_off.saturating_sub(in_dropped) >= advise_window {
+                source.advise_dontneed(data_start + in_dropped, in_off - in_dropped);
+                in_dropped = in_off;
+            }
+
+            if produced > 0 {
+                let chunk = &out_buf[..produced];
+                let next_total = total_written.saturating_add(produced as u64);
+                if next_total > expected_size {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "entry '{entry_name}' decompressed size exceeds declared/configured limit ({expected_size} bytes)"
+                    )));
+                }
+                pending_bytes = pending_bytes.saturating_add(produced as u64);
+                if has_total_cap || pending_bytes >= ATOMIC_BATCH_BYTES {
+                    guard.record_bytes(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+                if limits.max_compression_ratio.is_some()
+                    && next_total >= limits.ratio_check_min_bytes
+                {
+                    guard.check_ratio(entry_name, next_total, packed_size)?;
+                }
+                if let Some(h) = hasher.as_mut() {
+                    h.update(chunk);
+                }
+                opened.file.write_all(chunk)?;
+                flusher.on_write(&opened.file, produced as u64);
+                total_written = next_total;
+            }
+
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(ZiprError::Codec {
+                            codec: "Deflate(zlib-rs)".into(),
+                            message: "truncated or corrupt Deflate stream (stalled)".into(),
+                        });
+                    }
+                }
+                Status::BufError => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(ZiprError::Codec {
+                            codec: "Deflate(zlib-rs)".into(),
+                            message: "truncated or corrupt Deflate stream (unexpected EOF)".into(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if pending_bytes > 0 {
+            guard.record_bytes(pending_bytes)?;
+        }
+        if drop_input && in_off > in_dropped {
+            source.advise_dontneed(data_start + in_dropped, in_off - in_dropped);
+        }
+        flusher.finish(&opened.file);
+
+        if total_written != expected_size {
+            return Err(ZiprError::CorruptHeader(format!(
+                "decompressed size mismatch for '{entry_name}': expected {expected_size}, got {total_written}"
+            )));
+        }
+        if verify_crc && let Some(exp_crc) = expected_crc {
+            let actual_crc = hasher.map(|h| h.finalize()).unwrap_or_else(|| crc32fast::hash(&[]));
+            if actual_crc != exp_crc {
+                return Err(ZiprError::ChecksumMismatch {
+                    entry: entry_name.to_string(),
+                    expected: format!("{exp_crc:08x}"),
+                    actual: format!("{actual_crc:08x}"),
+                });
+            }
+        }
+        Ok(total_written)
+    })();
+
+    match res {
+        Ok(written) => {
+            if needs_fchmod
+                && let Some(mode) = req_mode
+            {
+                set_file_permissions_safe(&opened.file, mode);
+            }
+            set_file_mtime_safe(&opened.file, modified_unix);
+            Ok(Some(written))
+        }
+        Err(e) => {
+            drop(opened.file);
+            if created_new {
+                let _ = fs::remove_file(&opened_path);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1215,12 +1406,62 @@ impl<R: Read> Read for PrefixedReader<R> {
     }
 }
 
+enum StreamChunk {
+    Data(Vec<u8>),
+    /// Sent after member 1's raw inflate completes when concatenated gzip member(s) follow.
+    VerifyMember1AndContinue(u32, u32),
+    Eof,
+}
+
+struct GzipCrcCheck {
+    hasher: crc32fast::Hasher,
+    expected_crc: u32,
+    expected_isize: u32,
+    total_len: u32,
+    verified: bool,
+}
+
 struct PipelinedStreamReader {
-    rx: flume::Receiver<Result<Vec<u8>>>,
+    rx: flume::Receiver<Result<StreamChunk>>,
+    pool_tx: Option<flume::Sender<Vec<u8>>>,
     cur: Vec<u8>,
     pos: usize,
     done: bool,
+    crc_check: Option<GzipCrcCheck>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipelinedStreamReader {
+    #[inline]
+    fn recycle_cur(&mut self) {
+        if let Some(ref ptx) = self.pool_tx
+            && self.cur.capacity() >= 64 * 1024
+            && self.cur.capacity() <= 512 * 1024
+        {
+            let mut buf = std::mem::take(&mut self.cur);
+            buf.clear();
+            let _ = ptx.try_send(buf);
+        }
+    }
+
+    #[inline]
+    fn verify_crc_check(&mut self) -> io::Result<()> {
+        if let Some(chk) = self.crc_check.take()
+            && !chk.verified
+        {
+            let actual = chk.hasher.finalize();
+            if actual != chk.expected_crc || chk.total_len != chk.expected_isize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "gzip CRC32/ISIZE mismatch (got crc={actual:08x}/len={}, expected crc={:08x}/len={})",
+                        chk.total_len, chk.expected_crc, chk.expected_isize
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Read for PipelinedStreamReader {
@@ -1230,16 +1471,32 @@ impl Read for PipelinedStreamReader {
                 let take = (self.cur.len() - self.pos).min(buf.len());
                 buf[..take].copy_from_slice(&self.cur[self.pos..self.pos + take]);
                 self.pos += take;
+                if self.pos == self.cur.len() {
+                    self.recycle_cur();
+                    self.pos = 0;
+                }
                 return Ok(take);
             }
             match self.rx.recv() {
-                Ok(Ok(chunk)) => {
-                    if chunk.is_empty() {
-                        self.done = true;
-                        break;
+                Ok(Ok(StreamChunk::Data(chunk))) => {
+                    if let Some(chk) = self.crc_check.as_mut() {
+                        chk.hasher.update(&chunk);
+                        chk.total_len = chk.total_len.wrapping_add(chunk.len() as u32);
                     }
                     self.cur = chunk;
                     self.pos = 0;
+                }
+                Ok(Ok(StreamChunk::VerifyMember1AndContinue(m1_crc, m1_isize))) => {
+                    if let Some(ref mut chk) = self.crc_check {
+                        chk.expected_crc = m1_crc;
+                        chk.expected_isize = m1_isize;
+                    }
+                    self.verify_crc_check()?;
+                }
+                Ok(Ok(StreamChunk::Eof)) => {
+                    self.done = true;
+                    self.verify_crc_check()?;
+                    break;
                 }
                 Ok(Err(e)) => {
                     self.done = true;
@@ -1258,6 +1515,7 @@ impl Read for PipelinedStreamReader {
 impl Drop for PipelinedStreamReader {
     fn drop(&mut self) {
         self.done = true;
+        self.pool_tx = None;
         let (dummy_tx, dummy_rx) = flume::bounded(0);
         drop(dummy_tx);
         let old_rx = std::mem::replace(&mut self.rx, dummy_rx);
@@ -1300,16 +1558,179 @@ fn open_owned_stream_reader(format: FormatId, source: ArchiveSource) -> Result<B
 
 /// Opens a stream reader, spawning a bounded background decode thread for large streams
 /// (>= 2 MiB compressed) so CPU decompression overlaps with tar parsing and disk writes.
-fn open_pipelined_stream_reader(format: FormatId, source: ArchiveSource) -> Result<Box<dyn Read>> {
+/// Reuses 256 KiB chunk buffers via a bounded return channel, and for clean single-member
+/// RFC 1952 `.gz` streams offloads CRC32 verification to the consumer thread (with seamless
+/// multi-member continuation via `MultiGzDecoder` when trailing gzip members exist).
+pub(crate) fn open_pipelined_stream_reader(
+    format: FormatId,
+    source: ArchiveSource,
+) -> Result<Box<dyn Read>> {
     if source.len() < 2 * 1024 * 1024 {
         let owned = open_owned_stream_reader(format, source)?;
         return Ok(Box::new(BufReader::with_capacity(256 * 1024, owned)));
     }
-    let (tx, rx) = flume::bounded::<Result<Vec<u8>>>(8);
+    const CHUNK_BYTES: usize = 256 * 1024;
+    const CHAN_CAP: usize = 12;
+    let advise_input = should_drop_source_cache(source.len(), source.len())
+        || is_tight_memory_budget();
+    let (tx, rx) = flume::bounded::<Result<StreamChunk>>(CHAN_CAP);
+    let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(CHAN_CAP + 4);
+    let pool_tx_consumer = pool_tx.clone();
+
+    // Check if this is a clean RFC 1952 gzip header.
+    let single_gz_info = if format == FormatId::Gzip {
+        let raw = source.as_bytes();
+        parse_rfc1952_header(raw).map(|deflate_start| {
+            let trailer = &raw[raw.len() - 8..];
+            let expected_crc =
+                u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+            let expected_isize =
+                u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+            (deflate_start, expected_crc, expected_isize)
+        })
+    } else {
+        None
+    };
+
+    let crc_check = single_gz_info.map(|(_, expected_crc, expected_isize)| GzipCrcCheck {
+        hasher: crc32fast::Hasher::new(),
+        expected_crc,
+        expected_isize,
+        total_len: 0,
+        verified: false,
+    });
+
     let join = std::thread::Builder::new()
         .name("zipr-stream-dec".into())
         .spawn(move || {
-            let mut reader = match open_stream_reader(format, source.as_bytes()) {
+            if let Some((deflate_start, _, _)) = single_gz_info {
+                let raw = source.as_bytes();
+                let compressed = &raw[deflate_start..raw.len() - 8];
+                let mut input_advice = advise_input.then(|| {
+                    InputAdviceTracker::new(source.clone(), deflate_start, true)
+                });
+                let mut dec = Decompress::new(false);
+                let mut in_off = 0usize;
+                let hit_end;
+                loop {
+                    let mut buf = pool_rx.try_recv().unwrap_or_default();
+                    if buf.len() < CHUNK_BYTES {
+                        buf.resize(CHUNK_BYTES, 0);
+                    }
+                    let prev_in = dec.total_in();
+                    let prev_out = dec.total_out();
+                    let flush = if in_off == compressed.len() {
+                        FlushDecompress::Finish
+                    } else {
+                        FlushDecompress::None
+                    };
+                    match dec.decompress(&compressed[in_off..], &mut buf[..CHUNK_BYTES], flush) {
+                        Ok(status) => {
+                            let consumed = dec.total_in().saturating_sub(prev_in) as usize;
+                            let produced = dec.total_out().saturating_sub(prev_out) as usize;
+                            in_off = in_off.saturating_add(consumed);
+                            if let Some(tracker) = input_advice.as_mut() {
+                                tracker.advance(in_off);
+                            }
+                            if produced > 0 {
+                                buf.truncate(produced);
+                                if tx.send(Ok(StreamChunk::Data(buf))).is_err() {
+                                    return;
+                                }
+                            } else {
+                                buf.clear();
+                                let _ = pool_tx.try_send(buf);
+                            }
+                            if matches!(status, Status::StreamEnd) {
+                                hit_end = true;
+                                break;
+                            }
+                            if consumed == 0 && produced == 0 {
+                                let _ = tx.send(Err(ZiprError::Codec {
+                                    codec: "Gzip".into(),
+                                    message: "truncated or corrupt gzip deflate stream".into(),
+                                }));
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(ZiprError::Codec {
+                                codec: "Gzip".into(),
+                                message: e.to_string(),
+                            }));
+                            return;
+                        }
+                    }
+                }
+                if hit_end && in_off < compressed.len() {
+                    // Concatenate-safe fallback for multi-member gzip streams:
+                    // member 1's actual 8-byte trailer sits at `deflate_start + in_off`,
+                    // not `raw.len() - 8` — so stream the entire archive via MultiGzDecoder
+                    // if we didn't consume up to the final trailer. Wait: we already emitted
+                    // member 1's bytes! Check member 1's actual trailer here and continue
+                    // decoding member 2+ with MultiGzDecoder cleanly.
+                    let member1_trailer_off = deflate_start + in_off;
+                    if member1_trailer_off + 8 <= raw.len() {
+                        let m1_tr = &raw[member1_trailer_off..member1_trailer_off + 8];
+                        let m1_crc =
+                            u32::from_le_bytes([m1_tr[0], m1_tr[1], m1_tr[2], m1_tr[3]]);
+                        let m1_isize =
+                            u32::from_le_bytes([m1_tr[4], m1_tr[5], m1_tr[6], m1_tr[7]]);
+                        let _ = tx.send(Ok(StreamChunk::VerifyMember1AndContinue(m1_crc, m1_isize)));
+                        let tail = &raw[member1_trailer_off + 8..];
+                        if !tail.is_empty() {
+                            let tail_input: Box<dyn Read + '_> = if advise_input {
+                                let tail_reader = SourceTrackingReader::new(
+                                    source.clone(),
+                                    member1_trailer_off + 8,
+                                    tail,
+                                    true,
+                                );
+                                Box::new(tail_reader)
+                            } else {
+                                Box::new(Cursor::new(tail))
+                            };
+                            let mut rest = flate2::read::MultiGzDecoder::new(tail_input);
+                            loop {
+                                let mut buf = pool_rx.try_recv().unwrap_or_default();
+                                if buf.len() < CHUNK_BYTES {
+                                    buf.resize(CHUNK_BYTES, 0);
+                                }
+                                match rest.read(&mut buf[..CHUNK_BYTES]) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.truncate(n);
+                                        if tx.send(Ok(StreamChunk::Data(buf))).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Err(ZiprError::Io(e)));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx.send(Ok(StreamChunk::Eof));
+                        return;
+                    }
+                }
+                let _ = tx.send(Ok(StreamChunk::Eof));
+                return;
+            }
+
+            let opened = if advise_input {
+                let input = SourceTrackingReader::new(
+                    source.clone(),
+                    0,
+                    source.as_bytes(),
+                    true,
+                );
+                open_stream_reader_from_reader(format, Box::new(input))
+            } else {
+                open_stream_reader(format, source.as_bytes())
+            };
+            let mut reader = match opened {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -1317,15 +1738,18 @@ fn open_pipelined_stream_reader(format: FormatId, source: ArchiveSource) -> Resu
                 }
             };
             loop {
-                let mut buf = vec![0u8; 256 * 1024];
-                match reader.read(&mut buf) {
+                let mut buf = pool_rx.try_recv().unwrap_or_default();
+                if buf.len() < CHUNK_BYTES {
+                    buf.resize(CHUNK_BYTES, 0);
+                }
+                match reader.read(&mut buf[..CHUNK_BYTES]) {
                     Ok(0) => {
-                        let _ = tx.send(Ok(Vec::new()));
+                        let _ = tx.send(Ok(StreamChunk::Eof));
                         break;
                     }
                     Ok(n) => {
                         buf.truncate(n);
-                        if tx.send(Ok(buf)).is_err() {
+                        if tx.send(Ok(StreamChunk::Data(buf))).is_err() {
                             break;
                         }
                     }
@@ -1339,33 +1763,106 @@ fn open_pipelined_stream_reader(format: FormatId, source: ArchiveSource) -> Resu
         .map_err(ZiprError::Io)?;
     Ok(Box::new(PipelinedStreamReader {
         rx,
+        pool_tx: Some(pool_tx_consumer),
         cur: Vec::new(),
         pos: 0,
         done: false,
+        crc_check,
         join: Some(join),
     }))
 }
 
+struct InputAdviceTracker {
+    source: ArchiveSource,
+    base_offset: usize,
+    dropped_end: usize,
+    consumed_end: usize,
+    enabled: bool,
+}
+
+impl InputAdviceTracker {
+    const WINDOW: usize = 4 * 1024 * 1024;
+
+    fn new(source: ArchiveSource, base_offset: usize, enabled: bool) -> Self {
+        Self {
+            source,
+            base_offset,
+            dropped_end: 0,
+            consumed_end: 0,
+            enabled,
+        }
+    }
+
+    fn advance(&mut self, consumed: usize) {
+        self.consumed_end = self.consumed_end.max(consumed);
+        if self.enabled && consumed.saturating_sub(self.dropped_end) >= Self::WINDOW {
+            self.source
+                .advise_dontneed(self.base_offset + self.dropped_end, consumed - self.dropped_end);
+            self.dropped_end = consumed;
+        }
+    }
+}
+
+impl Drop for InputAdviceTracker {
+    fn drop(&mut self) {
+        if self.enabled && self.consumed_end > self.dropped_end {
+            self.source.advise_dontneed(
+                self.base_offset + self.dropped_end,
+                self.consumed_end - self.dropped_end,
+            );
+        }
+    }
+}
+
+struct SourceTrackingReader<'a> {
+    input: Cursor<&'a [u8]>,
+    tracker: InputAdviceTracker,
+}
+
+impl<'a> SourceTrackingReader<'a> {
+    fn new(source: ArchiveSource, base_offset: usize, raw: &'a [u8], enabled: bool) -> Self {
+        Self {
+            input: Cursor::new(raw),
+            tracker: InputAdviceTracker::new(source, base_offset, enabled),
+        }
+    }
+}
+
+impl Read for SourceTrackingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.tracker.advance(self.input.position() as usize);
+        Ok(n)
+    }
+}
+
 fn open_stream_reader<'a>(format: FormatId, raw: &'a [u8]) -> Result<Box<dyn Read + 'a>> {
+    open_stream_reader_from_reader(format, Box::new(Cursor::new(raw)))
+}
+
+fn open_stream_reader_from_reader<'a>(
+    format: FormatId,
+    input: Box<dyn Read + 'a>,
+) -> Result<Box<dyn Read + 'a>> {
     match format {
-        FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(Cursor::new(raw)))),
-        FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(Cursor::new(raw), true))),
+        FormatId::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(input))),
+        FormatId::Xz => Ok(Box::new(lzma_rust2::XzReader::new(input, true))),
         FormatId::Lzma => Ok(Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(Cursor::new(raw), 128 * 1024 * 1024, None)
+            lzma_rust2::LzmaReader::new_mem_limit(input, 128 * 1024 * 1024, None)
                 .map_err(|e| ZiprError::Codec {
                     codec: "LZMA".into(),
                     message: e.to_string(),
                 })?,
         )),
-        FormatId::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(Cursor::new(raw)))),
+        FormatId::Bzip2 => Ok(Box::new(bzip2::read::BzDecoder::new(input))),
         FormatId::Zstd => Ok(Box::new(
-            zstd::stream::read::Decoder::new(Cursor::new(raw)).map_err(|e| ZiprError::Codec {
+            zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
                 codec: "Zstd".into(),
                 message: e.to_string(),
             })?,
         )),
-        FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(Cursor::new(raw), 64 * 1024))),
-        FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(Cursor::new(raw)))),
+        FormatId::Brotli => Ok(Box::new(brotli::Decompressor::new(input, 64 * 1024))),
+        FormatId::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(input))),
         FormatId::Split => Err(ZiprError::UnsupportedFormat(
             "split volume (.001) requires a filesystem path for multi-volume assembly; use open_path instead of open_source".into(),
         )),
@@ -1873,20 +2370,25 @@ impl ArchiveContainer for SevenZContainer {
             .as_deref()
             .map(SevenZPassword::from)
             .unwrap_or_else(SevenZPassword::empty);
-        let block_threads: u32 = if block_jobs.len() <= 1 {
-            std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4)
-        } else {
-            1
-        };
+        let total_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let block_threads: u32 = (total_threads / block_jobs.len().max(1)).max(1) as u32;
 
         let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
         let was_cancelled = AtomicBool::new(false);
 
         block_jobs
             .into_par_iter()
-            .try_for_each(|(block_idx, mut target_by_name)| -> Result<()> {
+            .try_for_each_init(
+                || {
+                    Vec::<u8>::with_capacity(if is_tight_memory_budget() {
+                        256 * 1024
+                    } else {
+                        512 * 1024
+                    })
+                },
+                |scratch, (block_idx, mut target_by_name)| -> Result<()> {
                 if options.cancel_flag.load(Ordering::Relaxed) {
                     was_cancelled.store(true, Ordering::Relaxed);
                     return Err(ZiprError::Cancelled);
@@ -1931,7 +2433,7 @@ impl ArchiveContainer for SevenZContainer {
                             return Err(std::io::Error::other(msg).into());
                         }
                     };
-                    let Some(opened) = opened else {
+                    let Some(mut opened) = opened else {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(true);
                     };
@@ -1949,22 +2451,70 @@ impl ArchiveContainer for SevenZContainer {
                         }
                         return Err(std::io::Error::other(msg).into());
                     }
-                    let mut writer = BufWriter::with_capacity(256 * 1024, opened.file);
+                    let buf_cap = if is_tight_memory_budget() {
+                        256 * 1024
+                    } else {
+                        512 * 1024
+                    };
+                    if scratch.len() < buf_cap {
+                        scratch.resize(buf_cap, 0);
+                    }
+                    let buf = &mut scratch[..buf_cap];
+                    let mut flusher = OutputCacheFlusher::new();
                     let verify_crc = options.verify_checksums && ae.has_crc;
+                    let mut hasher = if verify_crc {
+                        Some(crc32fast::Hasher::new())
+                    } else {
+                        None
+                    };
+                    let limits = bomb_guard.limits();
+                    let has_total_cap = limits.max_total_bytes.is_some();
+                    const ATOMIC_BATCH_BYTES: u64 = 4 * 1024 * 1024;
                     let res = (|| -> Result<u64> {
-                        let (written, crc) = stream_copy_guarded(
-                            reader,
-                            &mut writer,
-                            &vfs_entry.path,
-                            archive_packed_bytes,
-                            Some(vfs_entry.size),
-                            verify_crc,
-                            &options.cancel_flag,
-                            &bomb_guard,
-                        )?;
+                        let mut total_written = 0u64;
+                        let mut pending_bytes = 0u64;
+                        loop {
+                            if options.cancel_flag.load(Ordering::Relaxed) {
+                                return Err(ZiprError::Cancelled);
+                            }
+                            let n = match reader.read(buf) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) => return Err(e.into()),
+                            };
+                            let chunk = &buf[..n];
+                            let next_total = total_written.saturating_add(n as u64);
+                            if next_total > vfs_entry.size {
+                                return Err(ZiprError::CorruptHeader(format!(
+                                    "entry '{}' decompressed size exceeds declared/configured limit ({} bytes)",
+                                    vfs_entry.path, vfs_entry.size
+                                )));
+                            }
+                            pending_bytes = pending_bytes.saturating_add(n as u64);
+                            if has_total_cap || pending_bytes >= ATOMIC_BATCH_BYTES {
+                                bomb_guard.record_bytes(pending_bytes)?;
+                                pending_bytes = 0;
+                            }
+                            if limits.max_compression_ratio.is_some()
+                                && next_total >= limits.ratio_check_min_bytes
+                            {
+                                bomb_guard.check_ratio(&vfs_entry.path, next_total, archive_packed_bytes)?;
+                            }
+                            if let Some(h) = hasher.as_mut() {
+                                h.update(chunk);
+                            }
+                            opened.file.write_all(chunk)?;
+                            flusher.on_write(&opened.file, n as u64);
+                            total_written = next_total;
+                        }
+                        if pending_bytes > 0 {
+                            bomb_guard.record_bytes(pending_bytes)?;
+                        }
+                        flusher.finish(&opened.file);
                         if verify_crc {
                             let expected_crc = ae.crc as u32;
-                            let actual_crc = crc.unwrap_or_else(|| crc32fast::hash(&[]));
+                            let actual_crc = hasher.map(|h| h.finalize()).unwrap_or_else(|| crc32fast::hash(&[]));
                             if actual_crc != expected_crc {
                                 return Err(ZiprError::ChecksumMismatch {
                                     entry: vfs_entry.path.clone(),
@@ -1973,24 +2523,20 @@ impl ArchiveContainer for SevenZContainer {
                                 });
                             }
                         }
-                        writer.flush()?;
-                        Ok(written)
+                        Ok(total_written)
                     })();
                     let len = match res {
                         Ok(written) => {
-                            let f = writer
-                                .into_inner()
-                                .map_err(|e| std::io::Error::other(e.to_string()))?;
                             if needs_fchmod
                                 && let Some(mode) = req_mode
                             {
-                                set_file_permissions_safe(&f, mode);
+                                set_file_permissions_safe(&opened.file, mode);
                             }
-                            set_file_mtime_safe(&f, vfs_entry.modified_unix);
+                            set_file_mtime_safe(&opened.file, vfs_entry.modified_unix);
                             written
                         }
                         Err(e) => {
-                            drop(writer);
+                            drop(opened.file);
                             if created_new {
                                 let _ = fs::remove_file(&opened_path);
                             }
@@ -2542,7 +3088,11 @@ impl ArchiveContainer for TarContainer {
                     bomb_guard.record_file()?;
                     bomb_guard.record_bytes(slice.len() as u64)?;
                     write_archive_slice_to_file(&self.source, span.offset, slice, &mut opened.file)?;
-                    if should_drop_source_cache(self.source.len(), slice.len()) {
+                    if should_drop_source_cache(self.source.len(), slice.len())
+                        && (is_tight_memory_budget()
+                            || slice.len() < 64 * 1024
+                            || self.source.source_file().is_none())
+                    {
                         self.source.advise_dontneed(span.offset, slice.len());
                     }
                     Ok(())
@@ -3993,5 +4543,89 @@ mod streaming_write_tests {
             payload.len() as u64
         );
         assert_eq!(comp_out, payload);
+    }
+
+    #[test]
+    fn pipelined_gzip_single_member_crc_offload_and_multimember_continuation() {
+        // Build a deterministic incompressible payload > 2 MiB so compressed size >= 2 MiB
+        // and open_pipelined_stream_reader activates the RFC 1952 raw-inflate fast path.
+        let mut s = 0xCAFE_BABE_DEAD_BEEFu64;
+        let mut make_bytes = |n: usize| -> Vec<u8> {
+            let mut v = vec![0u8; n];
+            for b in &mut v {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (s >> 33) as u8;
+            }
+            v
+        };
+        let p1 = make_bytes(2 * 1024 * 1024 + 12345);
+        let p2 = make_bytes(128 * 1024 + 77);
+
+        let gz1 = zipr_codecs::compress_gzip(&p1, 1).unwrap();
+        assert!(gz1.len() >= 2 * 1024 * 1024, "compressed fixture must trigger pipelined path");
+
+        // 1) Valid single-member gzip decodes identically.
+        let mut r = open_pipelined_stream_reader(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("single.gz", gz1.clone()),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, p1);
+
+        // 2) Bitflip in single-member CRC32 trailer MUST fail loudly.
+        let mut bad = gz1.clone();
+        let last = bad.len() - 6;
+        bad[last] ^= 0xFF;
+        let mut r_bad = open_pipelined_stream_reader(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("corrupt.gz", bad),
+        )
+        .unwrap();
+        let mut out_bad = Vec::new();
+        assert!(r_bad.read_to_end(&mut out_bad).is_err());
+
+        // 3) Concatenated multi-member gzip decodes member 1 + member 2 seamlessly.
+        let gz2 = zipr_codecs::compress_gzip(&p2, 1).unwrap();
+        let mut multi = gz1;
+        multi.extend_from_slice(&gz2);
+        let mut r_multi = open_pipelined_stream_reader(
+            FormatId::Gzip,
+            ArchiveSource::from_bytes("multi.gz", multi),
+        )
+        .unwrap();
+        let mut out_multi = Vec::new();
+        r_multi.read_to_end(&mut out_multi).unwrap();
+        assert_eq!(out_multi.len(), p1.len() + p2.len());
+        assert_eq!(&out_multi[..p1.len()], &p1[..]);
+        assert_eq!(&out_multi[p1.len()..], &p2[..]);
+    }
+
+    #[test]
+    fn pipelined_gzip_mapped_input_advising_preserves_decoded_bytes() {
+        let mut state = 0x91E1_0DA5_C79E_7B1Du64;
+        let mut payload = vec![0u8; 8 * 1024 * 1024];
+        for byte in &mut payload {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 33) as u8;
+        }
+        let compressed = zipr_codecs::compress_gzip(&payload, 1).unwrap();
+        assert!(compressed.len() >= 2 * 1024 * 1024);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), &compressed).unwrap();
+        let source = ArchiveSource::open_file(file.path()).unwrap();
+        let mut tracked = SourceTrackingReader::new(source.clone(), 0, source.as_bytes(), true);
+        let mut copied = io::sink();
+        io::copy(&mut tracked, &mut copied).unwrap();
+        drop(tracked);
+
+        let mut reader = open_pipelined_stream_reader(FormatId::Gzip, source).unwrap();
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
     }
 }
