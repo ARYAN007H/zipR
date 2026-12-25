@@ -13,10 +13,16 @@ button:hover,button[aria-pressed=true]{background:var(--ink);color:var(--cloth)}
 #hero{height:300vh}.stick{position:sticky;top:0;height:100vh;height:100svh;overflow:hidden;background:var(--ink);color:var(--cloth)}
 canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y;cursor:grab}
 .under{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:24px}
-.under b{font-size:clamp(88px,min(28vw,38svh),380px);line-height:.85;font-stretch:75%;color:var(--brass);letter-spacing:-.04em}
-.under p{font-size:clamp(20px,3vw,30px);max-width:30ch;margin:16px auto 14px}
-.under .sub-stat{font-size:clamp(17px,2.2vw,23px);max-width:44ch;margin:0 auto 28px;opacity:.96;line-height:1.45}
+.under b{font-size:clamp(84px,min(26vw,34svh),360px);line-height:.85;font-stretch:75%;color:var(--brass);letter-spacing:-.04em}
+.under p{font-size:clamp(20px,3vw,30px);max-width:30ch;margin:14px auto 12px}
+.under .sub-stat{font-size:clamp(17px,2.2vw,23px);max-width:44ch;margin:0 auto 22px;opacity:.96;line-height:1.45}
 .under .hl{display:inline-block;padding:3px 11px;margin-left:5px;border-radius:7px;background:var(--brass);color:var(--ink);font-weight:800}
+.inst{display:flex;align-items:center;justify-content:space-between;gap:10px;width:min(680px,92vw);margin:0 auto 8px;padding:7px 7px 7px 14px;background:#0a0f2b;border:1.5px solid #e8b55a73;border-radius:12px;box-shadow:0 14px 32px -18px #000}
+.inst code{font:13px/1.4 'Martian Mono',monospace;color:var(--brass);overflow-x:auto;white-space:nowrap;text-align:left;padding:4px 0;scrollbar-width:none}
+.inst code::-webkit-scrollbar{display:none}
+.inst button{flex:none;padding:8px 14px;border-radius:8px;border:1px solid #e8b55a80;background:#26398c80;color:var(--cloth);font:600 13px 'Bricolage Grotesque',sans-serif}
+.inst button:hover,.inst button:focus-visible{background:var(--brass);color:var(--ink);border-color:var(--brass);transform:none}
+.under .inst-note{font:12px/1.4 'Martian Mono',monospace;color:#f1f3ffb3;max-width:none;margin:0 auto 20px}
 .go{display:inline-block;background:var(--pull);color:var(--ink);padding:14px 28px;border-radius:99px;font-weight:700;text-decoration:none}
 #cue{position:absolute;bottom:24px;left:24px;border-color:var(--cloth);color:var(--cloth);background:var(--ink)}
 section.s{padding:14vh 6vw}
@@ -100,7 +106,7 @@ dialog{border-width:1px;box-shadow:0 30px 70px -20px #10163a}dialog[open]{animat
 </style></head><body>
 <div id="rail" aria-hidden="true"><i></i></div><button id="kb">Jump (Ctrl K)</button>
 <dialog id="pal"><input id="q" placeholder="Where to?" aria-label="Search sections"><div id="res"></div></dialog><header id="hero"><div class="stick">
-<div class="under"><div><b>5.6×</b><p>faster than 7-Zip extracting a 1 GiB .zip (3× on 400-file .zip).</p><p class="sub-stat">Solid archive tail seek (.zipr index vs .7z): <span class="hl">927× faster</span></p><a class="go" href="#get">Download zipR 0.2.0</a></div></div>
+<div class="under"><div><b>5.6×</b><p>faster than 7-Zip extracting a 1 GiB .zip (3× on 400-file .zip).</p><p class="sub-stat">Solid archive tail seek (.zipr index vs .7z): <span class="hl">927× faster</span></p><div class="inst"><code id="icmd">curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh</code><button type="button" id="icopy">Copy</button></div><p class="inst-note">Linux x86_64 &amp; macOS arm64 · SHA-256 verified · installs CLI + GUI</p><a class="go" href="#get">Download zipR 0.2.0</a></div></div>
 <canvas id="c" role="img" aria-label="zipR, a parallel archive engine. A zipper opens as you scroll."></canvas>
 <button id="cue">Unzip</button></div></header>
 <main>
@@ -183,6 +189,7 @@ s.style.transform=on?`translate(${cx-s.offsetLeft-s.offsetWidth/2}px,${cy-s.offs
 $('#zb').onclick=e=>{const on=pile.classList.toggle('zip');layoutPile();e.target.textContent=on?'Extract them':'Compress them'};
 addEventListener('resize',()=>{if(pile.classList.contains('zip'))layoutPile()});
 
+const icmd=$('#icmd').textContent,icopy=$('#icopy');icopy.onclick=()=>{const ok=()=>{icopy.textContent='Copied';setTimeout(()=>icopy.textContent='Copy',1300)},fb=()=>{try{const t=document.createElement('textarea');t.value=icmd;t.style.position='fixed';t.style.opacity='0';document.body.append(t);t.select();const s=document.execCommand('copy');t.remove();s?ok():(icopy.textContent='Select')}catch{icopy.textContent='Select'}};navigator.clipboard&&isSecureContext?navigator.clipboard.writeText(icmd).then(ok,fb):fb()};
 for(const[a,d]of[['zipr x archive.zip','Extract here'],['zipr x archive.rar -o ./out','Extract to a folder'],['zipr a ./folder backup.zip','Pack; format follows the extension'],['zipr l archive.7z','List what’s inside'],['zipr t archive.zip','Verify without writing to disk'],['zipr p backup.zipr path/to/file.txt','Preview one file'],['zipr b','Benchmark codecs on your machine']]){
 const e=document.createElement('button');e.className='cmd';e.innerHTML=`<code>${a}</code><span>${d}</span>`;e.onclick=()=>{const ok=()=>{e.lastChild.textContent='Copied';setTimeout(()=>e.lastChild.textContent=d,1200)},fb=()=>{try{const t=document.createElement('textarea');t.value=a;t.style.position='fixed';t.style.opacity='0';document.body.append(t);t.select();const s=document.execCommand('copy');t.remove();s?ok():(e.lastChild.textContent='Select to copy')}catch{e.lastChild.textContent='Select to copy'}};navigator.clipboard&&isSecureContext?navigator.clipboard.writeText(a).then(ok,fb):fb()};$('#cmds').append(e)}
 for(const[n,f]of[['Linux x86_64','x86_64-unknown-linux-gnu'],['macOS Apple silicon','aarch64-apple-darwin'],['Windows x86_64','x86_64-pc-windows-msvc']])$('#dls').insertAdjacentHTML('beforeend',`<a class="dl" href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/zipr-${f}.zip"><span>${n}</span><span aria-hidden="true">↓</span></a>`);
