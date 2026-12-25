@@ -560,6 +560,16 @@ fn decode_adc(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         }
     }
 
+    if out.len() != expected_len {
+        return Err(ZiprError::Codec {
+            codec: "DMG/ADC".into(),
+            message: format!(
+                "ADC output length mismatch: expected {expected_len} bytes, got {}",
+                out.len()
+            ),
+        });
+    }
+
     Ok(out)
 }
 
@@ -1265,5 +1275,39 @@ mod tests {
 
         // Corrupt koly trailer must fail cleanly.
         assert!(DmgContainer::open(ArchiveSource::from_bytes("bad.dmg", vec![0u8; 512])).is_err());
+    }
+
+    #[test]
+    fn dmg_rejects_short_adc_chunk_output() {
+        assert!(decode_adc(&[], 0).unwrap().is_empty());
+        assert_eq!(
+            decode_adc(&[0x83, b'A', b'B', b'C', b'D'], 4).unwrap(),
+            b"ABCD"
+        );
+        assert!(matches!(
+            decode_adc(&[], 512),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "DMG/ADC"
+        ));
+        assert!(matches!(
+            decode_adc(&[0x83, b'A', b'B', b'C', b'D'], 512),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "DMG/ADC"
+        ));
+
+        // End-to-end: short ADC chunk inside a DMG must fail verify_all and read_entry_bytes.
+        let short_adc = [0x83u8, b'A', b'B', b'C', b'D'];
+        let chunks = [
+            (CHUNK_ADC, 1, 0, short_adc.len() as u64),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let dmg = build_synthetic_dmg("ADC_Short", &short_adc, &chunks);
+        let c = DmgContainer::open(ArchiveSource::from_bytes("short_adc.dmg", dmg)).unwrap();
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "DMG/ADC"
+        ));
+        assert!(matches!(
+            c.read_entry_bytes(0, None, None),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "DMG/ADC"
+        ));
     }
 }

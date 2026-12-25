@@ -21,6 +21,7 @@ const LVM2_INITIAL_CRC: u32 = 0xF597_A6CF;
 const LVM2_SECTOR_SIZE: u64 = 512;
 const LVM2_MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const LVM2_MAX_VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_LVM_STRIPES: usize = 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -554,12 +555,29 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                     supported = false;
                     break;
                 }
-                let stripe_count = seg.get("stripe_count").and_then(LvmValue::as_int).unwrap_or(1);
+                let stripe_count_u64 = seg.get("stripe_count").and_then(LvmValue::as_int).unwrap_or(1);
+                if stripe_count_u64 == 0 {
+                    supported = false;
+                    break;
+                }
+                let stripe_count = usize::try_from(stripe_count_u64).map_err(|_| {
+                    ZiprError::CorruptHeader(format!(
+                        "LVM2 stripe_count {stripe_count_u64} overflow"
+                    ))
+                })?;
+                if stripe_count > MAX_LVM_STRIPES {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "LVM2 stripe_count {stripe_count} exceeds limit ({MAX_LVM_STRIPES})"
+                    )));
+                }
+                let expected_stripes_len = stripe_count.checked_mul(2).ok_or_else(|| {
+                    ZiprError::CorruptHeader("LVM2 stripe_count overflow".into())
+                })?;
                 let Some(stripes) = seg.get("stripes").and_then(LvmValue::as_array) else {
                     supported = false;
                     break;
                 };
-                if stripe_count == 0 || stripes.len() != (stripe_count as usize) * 2 {
+                if stripes.len() != expected_stripes_len {
                     supported = false;
                     break;
                 }
@@ -600,8 +618,8 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                         supported = false;
                         break;
                     }
-                    let mut stripe_bases = Vec::with_capacity(stripe_count as usize);
-                    for si in 0..stripe_count as usize {
+                    let mut stripe_bases = Vec::with_capacity(stripe_count);
+                    for si in 0..stripe_count {
                         let pv_name = stripes[si * 2].as_str().unwrap_or("");
                         let start_pe = stripes[si * 2 + 1].as_int().unwrap_or(0);
                         let Some(&pv_base) = pv_starts.get(pv_name) else {
@@ -621,8 +639,8 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                     let mut remaining = seg_bytes;
                     let mut chunk_idx = 0u64;
                     while remaining > 0 {
-                        let si = (chunk_idx % stripe_count) as usize;
-                        let row = chunk_idx / stripe_count;
+                        let si = (chunk_idx % stripe_count_u64) as usize;
+                        let row = chunk_idx / stripe_count_u64;
                         let take = remaining.min(stripe_bytes);
                         let byte_offset = stripe_bases[si]
                             .checked_add(row.checked_mul(stripe_bytes).ok_or_else(|| {
@@ -1077,5 +1095,110 @@ mod tests {
             LvmContainer::open(ArchiveSource::from_bytes("bad.lvm", bad)),
             Err(ZiprError::CorruptHeader(_))
         ));
+    }
+
+    #[test]
+    fn lvm2_rejects_stripe_count_overflow_and_excessive_stripes() {
+        fn build_lvm_with_metadata(meta_text: &[u8]) -> Vec<u8> {
+            let mut img = vec![0u8; 32 * 1024];
+            let mda_off = 4096usize;
+            let mda_size = 8192usize;
+            let pe_start_bytes = 16 * 1024usize;
+            assert!(meta_text.len() <= mda_size - 512);
+
+            let mut mda = [0u8; 512];
+            mda[4..20].copy_from_slice(LVM2_FMTT_MAGIC);
+            mda[20..24].copy_from_slice(&1u32.to_le_bytes());
+            mda[24..32].copy_from_slice(&(mda_off as u64).to_le_bytes());
+            mda[32..40].copy_from_slice(&(mda_size as u64).to_le_bytes());
+            mda[40..48].copy_from_slice(&512u64.to_le_bytes());
+            mda[48..56].copy_from_slice(&(meta_text.len() as u64).to_le_bytes());
+            mda[56..60].copy_from_slice(&lvm2_crc32(meta_text).to_le_bytes());
+            let mda_crc = lvm2_crc32(&mda[4..512]);
+            mda[0..4].copy_from_slice(&mda_crc.to_le_bytes());
+            img[mda_off..mda_off + 512].copy_from_slice(&mda);
+            img[mda_off + 512..mda_off + 512 + meta_text.len()].copy_from_slice(meta_text);
+
+            let mut sec = [0u8; 512];
+            sec[0..8].copy_from_slice(LVM2_LABEL_SIG);
+            sec[8..16].copy_from_slice(&1u64.to_le_bytes());
+            sec[20..24].copy_from_slice(&32u32.to_le_bytes());
+            sec[24..32].copy_from_slice(LVM2_TYPE_ID);
+            sec[32..64].copy_from_slice(b"12345678901234567890123456789012");
+            sec[64..72].copy_from_slice(&(img.len() as u64).to_le_bytes());
+            sec[72..80].copy_from_slice(&(pe_start_bytes as u64).to_le_bytes());
+            sec[80..88].copy_from_slice(&((img.len() - pe_start_bytes) as u64).to_le_bytes());
+            sec[104..112].copy_from_slice(&(mda_off as u64).to_le_bytes());
+            sec[112..120].copy_from_slice(&(mda_size as u64).to_le_bytes());
+            let crc = lvm2_crc32(&sec[20..512]);
+            sec[16..20].copy_from_slice(&crc.to_le_bytes());
+            img[512..1024].copy_from_slice(&sec);
+            img
+        }
+
+        // 0x8000_0000_0000_0000 * 2 wraps to 0 on 64-bit if unchecked.
+        let overflow_meta = b"vg0 {\n\
+  extent_size = 8\n\
+  physical_volumes { pv0 { pe_start = 32 } }\n\
+  logical_volumes {\n\
+    bad {\n\
+      segment1 {\n\
+        start_extent = 0\n\
+        extent_count = 1\n\
+        type = \"striped\"\n\
+        stripe_count = 9223372036854775808\n\
+        stripes = []\n\
+      }\n\
+    }\n\
+  }\n\
+}\n";
+        let overflow_img = build_lvm_with_metadata(overflow_meta);
+        assert!(matches!(
+            LvmContainer::open(ArchiveSource::from_bytes("overflow.lvm", overflow_img)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // Exceeding MAX_LVM_STRIPES must fail cleanly without large allocation.
+        let too_many_meta = b"vg0 {\n\
+  extent_size = 8\n\
+  physical_volumes { pv0 { pe_start = 32 } }\n\
+  logical_volumes {\n\
+    bad {\n\
+      segment1 {\n\
+        start_extent = 0\n\
+        extent_count = 1\n\
+        type = \"striped\"\n\
+        stripe_count = 1025\n\
+        stripes = []\n\
+      }\n\
+    }\n\
+  }\n\
+}\n";
+        let too_many_img = build_lvm_with_metadata(too_many_meta);
+        assert!(matches!(
+            LvmContainer::open(ArchiveSource::from_bytes("too_many.lvm", too_many_img)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // Mismatched stripes array length for valid stripe_count skips the LV cleanly.
+        let mismatch_meta = b"vg0 {\n\
+  extent_size = 8\n\
+  physical_volumes { pv0 { pe_start = 32 } }\n\
+  logical_volumes {\n\
+    bad {\n\
+      segment1 {\n\
+        start_extent = 0\n\
+        extent_count = 1\n\
+        type = \"striped\"\n\
+        stripe_count = 2\n\
+        stripes = [ \"pv0\", 0 ]\n\
+      }\n\
+    }\n\
+  }\n\
+}\n";
+        let mismatch_img = build_lvm_with_metadata(mismatch_meta);
+        let c = LvmContainer::open(ArchiveSource::from_bytes("mismatch.lvm", mismatch_img))
+            .unwrap();
+        assert_eq!(c.entries().len(), 1);
     }
 }
