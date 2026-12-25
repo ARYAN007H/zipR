@@ -200,8 +200,12 @@ pub fn compress_raw_deflate(input: &[u8], level: u32) -> Result<Vec<u8>> {
 
 /// Reusable Zstd compressor context wrapper so multi-core chunk encoding avoids
 /// allocating a new `ZSTD_CCtx` or re-zeroing destination buffers per chunk.
+/// Optionally holds a second prepared context loaded with a trained dictionary,
+/// so dictionary preparation happens once per worker rather than per chunk.
 pub struct ZstdBulkCompressor {
     inner: Option<zstd::bulk::Compressor<'static>>,
+    dict_inner: Option<zstd::bulk::Compressor<'static>>,
+    dictionary: Option<Vec<u8>>,
     level: u32,
     scratch: Vec<u8>,
 }
@@ -211,9 +215,35 @@ impl ZstdBulkCompressor {
         let lvl = (level as i32).clamp(1, 22);
         Self {
             inner: zstd::bulk::Compressor::new(lvl).ok(),
+            dict_inner: None,
+            dictionary: None,
             level,
             scratch: Vec::new(),
         }
+    }
+
+    /// Builds a reusable compressor with a prepared dictionary context (and an
+    /// ordinary context for non-dictionary chunks so both can share one worker).
+    pub fn with_dictionary(level: u32, dictionary: &[u8]) -> Result<Self> {
+        let lvl = (level as i32).clamp(1, 22);
+        let dict_comp = zstd::bulk::Compressor::with_dictionary(lvl, dictionary).map_err(|e| {
+            ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: format!("invalid Zstd dictionary: {e}"),
+            }
+        })?;
+        Ok(Self {
+            inner: zstd::bulk::Compressor::new(lvl).ok(),
+            dict_inner: Some(dict_comp),
+            dictionary: Some(dictionary.to_vec()),
+            level,
+            scratch: Vec::new(),
+        })
+    }
+
+    #[inline]
+    pub fn has_dictionary(&self) -> bool {
+        self.dict_inner.is_some()
     }
 }
 
@@ -221,6 +251,8 @@ impl ZstdBulkCompressor {
 /// allocating a new `ZSTD_DCtx` or re-zeroing destination buffers per chunk.
 pub struct ZstdBulkDecompressor {
     inner: Option<zstd::bulk::Decompressor<'static>>,
+    dict_inner: Option<zstd::bulk::Decompressor<'static>>,
+    dictionary: Option<Vec<u8>>,
 }
 
 impl Default for ZstdBulkDecompressor {
@@ -233,20 +265,80 @@ impl ZstdBulkDecompressor {
     pub fn new() -> Self {
         Self {
             inner: zstd::bulk::Decompressor::new().ok(),
+            dict_inner: None,
+            dictionary: None,
         }
+    }
+
+    /// Builds a reusable decompressor with a prepared dictionary context. The
+    /// dictionary is loaded once per worker/container operation, keeping chunk
+    /// decode O(1) even for small-file dictionary archives.
+    pub fn with_dictionary(dictionary: &[u8]) -> Result<Self> {
+        let dict_dec =
+            zstd::bulk::Decompressor::with_dictionary(dictionary).map_err(|e| {
+                ZiprError::Codec {
+                    codec: "Zstd".into(),
+                    message: format!("invalid Zstd dictionary: {e}"),
+                }
+            })?;
+        Ok(Self {
+            inner: zstd::bulk::Decompressor::new().ok(),
+            dict_inner: Some(dict_dec),
+            dictionary: Some(dictionary.to_vec()),
+        })
     }
 }
 
 /// Reusable Zstd compression backed by caller-owned `ZstdBulkCompressor`.
+/// Compresses without a dictionary; use [`compress_zstd_into_with_dict`] for
+/// chunks flagged as dictionary-compressed.
 #[inline]
 pub fn compress_zstd_into(
     comp: &mut ZstdBulkCompressor,
     input: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    compress_zstd_into_with_dict(comp, input, out, false)
+}
+
+/// Reusable Zstd compression with an optional prepared dictionary context.
+#[inline]
+pub fn compress_zstd_into_with_dict(
+    comp: &mut ZstdBulkCompressor,
+    input: &[u8],
+    out: &mut Vec<u8>,
+    use_dict: bool,
+) -> Result<()> {
     let bound = input.len().saturating_add(input.len() >> 7).saturating_add(512);
     if comp.scratch.len() < bound {
         comp.scratch.resize(bound, 0);
+    }
+    if use_dict {
+        if let Some(c) = comp.dict_inner.as_mut()
+            && let Ok(written) = c.compress_to_buffer(input, &mut comp.scratch[..bound])
+        {
+            out.clear();
+            out.extend_from_slice(&comp.scratch[..written]);
+            return Ok(());
+        }
+        let lvl = (comp.level as i32).clamp(1, 22);
+        let dictionary = comp.dictionary.as_deref().ok_or_else(|| ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: "missing Zstd dictionary on compressor".into(),
+        })?;
+        let mut enc = zstd::stream::write::Encoder::with_dictionary(Vec::new(), lvl, dictionary)
+            .map_err(|e| ZiprError::Codec {
+                codec: "Zstd".into(),
+                message: e.to_string(),
+            })?;
+        enc.write_all(input)?;
+        let encoded = enc.finish().map_err(|e| ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: e.to_string(),
+        })?;
+        out.clear();
+        out.extend_from_slice(&encoded);
+        return Ok(());
     }
     if let Some(c) = comp.inner.as_mut()
         && let Ok(written) = c.compress_to_buffer(input, &mut comp.scratch[..bound])
@@ -407,9 +499,29 @@ pub fn decompress_zstd_into(
     expected_size: Option<usize>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    decompress_zstd_into_with_dict(dec, input, expected_size, false, out)
+}
+
+/// Reusable Zstd decompression with optional Zstd dictionary support. When
+/// `use_dict` is true the prepared dictionary context initialized once on `dec`
+/// is used for both the fast bulk path and the bounded streaming fallback.
+#[inline]
+pub fn decompress_zstd_into_with_dict(
+    dec: &mut ZstdBulkDecompressor,
+    input: &[u8],
+    expected_size: Option<usize>,
+    use_dict: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if expected_size == Some(0) {
         out.clear();
         return Ok(());
+    }
+    if use_dict && dec.dictionary.is_none() {
+        return Err(ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: "chunk requires a Zstd dictionary but archive has none".into(),
+        });
     }
     const MAX_FAST_ZSTD_BUF: usize = 2 * 1024 * 1024;
     let effective_expected = expected_size.or_else(|| {
@@ -422,23 +534,29 @@ pub fn decompress_zstd_into(
     let prealloc = bounded_prealloc(input.len(), effective_expected);
     if let Some(cap) = effective_expected
         && cap <= MAX_FAST_ZSTD_BUF
-        && let Some(d) = dec.inner.as_mut()
     {
-        let mut try_cap = cap.min(prealloc.max(out.capacity().min(MAX_FAST_ZSTD_BUF)));
-        loop {
-            if out.len() < try_cap {
-                out.resize(try_cap, 0);
-            }
-            match d.decompress_to_buffer(input, &mut out[..try_cap]) {
-                Ok(written) => {
-                    out.truncate(written);
-                    return Ok(());
+        let active = if use_dict {
+            dec.dict_inner.as_mut()
+        } else {
+            dec.inner.as_mut()
+        };
+        if let Some(d) = active {
+            let mut try_cap = cap.min(prealloc.max(out.capacity().min(MAX_FAST_ZSTD_BUF)));
+            loop {
+                if out.len() < try_cap {
+                    out.resize(try_cap, 0);
                 }
-                Err(e) if try_cap < cap && e.to_string().contains("too small") => {
-                    try_cap = (try_cap.saturating_mul(4)).min(cap);
-                    continue;
+                match d.decompress_to_buffer(input, &mut out[..try_cap]) {
+                    Ok(written) => {
+                        out.truncate(written);
+                        return Ok(());
+                    }
+                    Err(e) if try_cap < cap && e.to_string().contains("too small") => {
+                        try_cap = (try_cap.saturating_mul(4)).min(cap);
+                        continue;
+                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
     }
@@ -446,7 +564,16 @@ pub fn decompress_zstd_into(
     let limit = expected_size
         .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
         .unwrap_or(MAX_DECOMPRESS_LIMIT);
-    let decoder = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
+    let decoder = if use_dict {
+        let dictionary = dec.dictionary.as_deref().ok_or_else(|| ZiprError::Codec {
+            codec: "Zstd".into(),
+            message: "chunk requires a Zstd dictionary but archive has none".into(),
+        })?;
+        zstd::stream::read::Decoder::with_dictionary(std::io::BufReader::new(input), dictionary)
+    } else {
+        zstd::stream::read::Decoder::new(input)
+    }
+    .map_err(|e| ZiprError::Codec {
         codec: "Zstd".into(),
         message: e.to_string(),
     })?;

@@ -8103,7 +8103,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "flume",
@@ -8121,7 +8121,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8138,7 +8138,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-codecs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -8166,7 +8166,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -8182,7 +8182,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "flume",
@@ -8193,11 +8193,12 @@ dependencies = [
  "zeroize",
  "zipr-codecs",
  "zipr-core",
+ "zstd",
 ]
 
 [[package]]
 name = "zipr-formats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "brotli",
@@ -8222,7 +8223,7 @@ dependencies = [
 
 [[package]]
 name = "zipr-rar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "flume",

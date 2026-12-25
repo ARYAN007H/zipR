@@ -2,7 +2,20 @@
 
 All notable changes to **zipR** by **ARYAN007H**.
 
-## `0.1.0` (Latest `main` — Waves 1–20)
+## `0.2.0` (Waves 21–26 — Dec 2026)
+
+### New Features, Formats & Compression Ratio
+- **Wave 26 (`.zipr` Zstd Dictionary Training & `.7z` Smart Solid Groups)**: Added bounded Zstd dictionary training (`FLAG_ZSTD_DICT = 0x04`, net-win gate requiring `dict.len() + 4 KiB` and >=3% savings, encrypted inside v2 `ZDIR`, plus `--no-dict` CLI opt-out; `-52.3%` size on repetitive small JSON corpora). Rewrote `.7z` packing into smart solid blocks (`COPY` for incompressible data, `BCJ_X86 + LZMA2` for x86/x64 ELF/PE executables, `LZMA2` for general content) with lazy file descriptors and preserved AES-256 + header encryption.
+- **Wave 25 (Roofline Performance Push)**: Added zero-copy Deflate paths, multi-threaded `.7z` encoding, pipelined `.zip`/`.tar.gz` extraction with CRC offload, and O(1) `.zipr` fast-tail preview.
+- **Waves 22b–24b (Clean-Room Codecs & Streaming Disk/FS/Installer Parsers)**: Added clean-room **LZX**, **XPRESS**, **LZMS**, and **LZFSE/LZVN** codecs plus streaming parsers for **SquashFS v4**, **EXT2/3/4**, **XAR (`.pkg`)**, **VHDX**, **VMDK**, **DMG**, **CHM**, **WIM**, **CramFS**, **UDF**, **Android LP/AVB**, **UEFI FV**, **LVM2**, **HFS+**, **APFS**, and **NSIS**.
+- **Wave 23a & 24b (Clean-Room RAR4 Decompression)**: Implemented full **RAR4 `m1..m5`** LZ/PPMd/filter decompression, solid chains, streaming `extract_to`/`verify_all`, and **RAR4 AES-128** decryption.
+- **Waves 21–22a (Encryption, Mutation & Streaming `--stdout`)**: Added **WinZip AE-2 (AES-256)** and **7z AES-256** encryption, streaming **QCOW2/VDI/VHD**, zero-recompress atomic ZIP/TAR mutation (`delete`/`rename`/`update`), streaming `--stdout` (`write_entry_to`), RAR5 multi-volume verification, low-RAM `.zipr` packing, CLI/GUI parity, and zero-warning hardening.
+
+### Updated CI Benchmarks & Pages
+- Refreshed verified CI receipt to Run [`#51638651097`](https://github.com/ARYAN007H/zipR/actions/runs/51638651097) (`1ce6c30`, `AMD EPYC 7763`, 4 vCPU, Waves 1–25): solid tail seek at **`2.9 ms` (`759.93×`)**, nested `.zip` unwrap at **`0.800s` (`21.36×`)**, `.zipr` dedup pack at **`0.052s` (`12.48×`)**, `1.00 GiB .tar` at **`5,993.1 MiB/s` (`0.171s`, `2.34×`)**, and `1.00 GiB .zip` at **`1,446.7 MiB/s` (`0.708s`, `5.94×`)**.
+- Redesigned GitHub Pages site (`docs/`) as *The Archive Fold* with dual Pine Dark / Gallery White-Orange themes, split into `index.html`, `styles.css`, and `app.js`.
+
+## `0.1.0` (Waves 1–20)
 
 ### Recent Highlights (Waves 15–20)
 - **Wave 20 (Low-RAM Output Cache & Streaming Input Advise)**: Added pipelined Linux `OutputCacheFlusher` (`sync_file_range` + `POSIX_FADV_DONTNEED`, auto-tuning aggressively inside tight cgroup v2 memory limits) + `DropCacheBufWriter` + `AdvisingSliceReader` for streaming compressed `.zip` entries + cached `page_size`, keeping both input `mmap` and dirty output cache bounded under strict `MemoryMax=128M, MemorySwapMax=0` limits with zero overhead on normal 1 GiB workloads. Added CLI `after_help` alias guide and swapped-argument hint on `zipr a`.

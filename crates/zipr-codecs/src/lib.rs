@@ -7,10 +7,11 @@ pub mod lzx;
 
 pub use codecs::{
     CodecBenchRow, ZstdBulkCompressor, ZstdBulkDecompressor, compress_bytes, compress_gzip, compress_lz4_block_into,
-    compress_raw_deflate, compress_raw_deflate_into, compress_zstd_into, compress_zstd_with,
+    compress_raw_deflate, compress_raw_deflate_into, compress_zstd_into, compress_zstd_into_with_dict, compress_zstd_with,
     decompress_bytes, decompress_bzip2, decompress_gzip, decompress_lz4_into, decompress_lzma,
     decompress_raw_deflate, decompress_raw_deflate_into, decompress_raw_lzma2, decompress_xz,
-    decompress_zlib, decompress_zlib_bounded, decompress_zstd_into, decompress_zstd_single_frame,
+    decompress_zlib, decompress_zlib_bounded, decompress_zstd_into, decompress_zstd_into_with_dict,
+    decompress_zstd_single_frame,
     decompress_zstd_with, parse_rfc1952_header, run_live_benchmark,
 };
 pub use lzfse::{decode_lzvn, decompress_lzfse};

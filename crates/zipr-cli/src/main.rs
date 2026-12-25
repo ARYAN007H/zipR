@@ -166,6 +166,7 @@ fn build_pack_format(
     password: Option<String>,
     level: Option<u32>,
     no_dedup: bool,
+    no_dict: bool,
     encrypt_header: bool,
 ) -> Result<PackFormat> {
     if password.is_some()
@@ -208,6 +209,7 @@ fn build_pack_format(
             codec: chosen_codec,
             level: level.unwrap_or(3),
             deduplicate: !no_dedup,
+            use_zstd_dict: !no_dict,
             password,
             ..Default::default()
         }),
@@ -323,6 +325,8 @@ enum Commands {
         volume_size: Option<String>,
         #[arg(long)]
         no_dedup: bool,
+        #[arg(long, help = "Disable Zstd dictionary training for small .zipr files")]
+        no_dict: bool,
         #[arg(long, help = "Warn and continue when directories or metadata cannot be read")]
         ignore_errors: bool,
     },
@@ -894,6 +898,7 @@ fn main() -> Result<()> {
             exclude,
             volume_size,
             no_dedup,
+            no_dict,
             ignore_errors,
         } => {
             if !source.exists() && dest.exists() {
@@ -917,6 +922,7 @@ fn main() -> Result<()> {
                 password,
                 level,
                 no_dedup,
+                no_dict,
                 !no_encrypt_header,
             )?;
             let summary = pack_directory_with_options(
@@ -1346,7 +1352,7 @@ mod tests {
         ] {
             for pw in [Some("secret".to_string()), Some(String::new())] {
                 assert!(
-                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, Some(3), false, true)
+                    build_pack_format(format, ZiprCodecChoice::Zstd, pw, Some(3), false, false, true)
                         .is_err(),
                     "must reject password for {:?}",
                     format.label()
@@ -1360,6 +1366,7 @@ mod tests {
                     ZiprCodecChoice::Zstd,
                     Some(String::new()),
                     Some(5),
+                    false,
                     false,
                     true
                 )
@@ -1378,6 +1385,7 @@ mod tests {
             Some("secret".into()),
             Some(3),
             false,
+            false,
             true,
         )
         .unwrap();
@@ -1391,6 +1399,7 @@ mod tests {
             ZiprCodecChoice::Zstd,
             Some("secret".into()),
             Some(6),
+            false,
             false,
             true,
         )
@@ -1408,6 +1417,7 @@ mod tests {
             ZiprCodecChoice::Zstd,
             Some("secret".into()),
             Some(9),
+            false,
             false,
             true,
         )
@@ -1438,7 +1448,7 @@ mod tests {
             OutFormat::Lz4,
         ] {
             assert!(
-                build_pack_format(format, ZiprCodecChoice::Lz4, None, Some(5), true, true).is_ok(),
+                build_pack_format(format, ZiprCodecChoice::Lz4, None, Some(5), true, false, true).is_ok(),
                 "must accept no password for {:?}",
                 format.label()
             );

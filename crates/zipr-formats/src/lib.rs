@@ -31,8 +31,8 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 use zipr_codecs::{crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, BombLimits, ConflictPolicy, ExtractOptions, ExtractSummary,
-    FormatId, FormatSupport, OutputCacheFlusher, ProgressUpdate, Result, ZiprError,
+    ArchiveContainer, ArchiveSource, BombLimits, CodecId, ConflictPolicy, ExtractOptions,
+    ExtractSummary, FormatId, FormatSupport, OutputCacheFlusher, ProgressUpdate, Result, ZiprError,
     is_clean_rel_vfs, is_tight_memory_budget, normalize_vfs_path, open_or_replace_safe_file,
     open_target_for_policy_checked, read_to_end_capped, sanitize_extract_path,
     set_file_mtime_safe, set_file_permissions_safe, unique_rename_path,
@@ -2456,6 +2456,214 @@ pub struct PackSummary {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SevenZGroupKind {
+    Copy,
+    X86Exec,
+    General,
+}
+
+/// Bounded lazy file reader used by solid `.7z` blocks: opens on first read and
+/// drops the handle at EOF so archives with thousands of entries never hold
+/// thousands of open file descriptors.
+struct SevenZLazyFileReader {
+    path: PathBuf,
+    reader: Option<BufReader<fs::File>>,
+    done: bool,
+}
+
+impl SevenZLazyFileReader {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            reader: None,
+            done: false,
+        }
+    }
+}
+
+impl Read for SevenZLazyFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.reader.is_none() {
+            self.reader = Some(BufReader::with_capacity(
+                256 * 1024,
+                fs::File::open(&self.path)?,
+            ));
+        }
+        let n = self.reader.as_mut().unwrap().read(buf)?;
+        if n == 0 {
+            self.done = true;
+            self.reader = None;
+        }
+        Ok(n)
+    }
+}
+
+/// LZMA2 dictionary size scaling by level and input size: level 5/6 targets
+/// 16 MiB on real inputs, smaller levels/inputs scale down like 7-Zip does.
+fn sevenz_lzma2_dict_size(level: u32, input_bytes: u64) -> u32 {
+    let base: u64 = match level.clamp(0, 9) {
+        0 => 256 * 1024,
+        1 => 512 * 1024,
+        2 => 1024 * 1024,
+        3 => 2 * 1024 * 1024,
+        4 => 8 * 1024 * 1024,
+        5 | 6 => 16 * 1024 * 1024,
+        7 => 24 * 1024 * 1024,
+        8 | 9 => 32 * 1024 * 1024,
+        _ => 16 * 1024 * 1024,
+    };
+    let bounded_input = input_bytes.min(32 * 1024 * 1024);
+    let scaled = if bounded_input == 0 {
+        64 * 1024
+    } else {
+        bounded_input.next_power_of_two().clamp(64 * 1024, 32 * 1024 * 1024)
+    };
+    base.min(scaled) as u32
+}
+
+/// Builds ordered `.7z` encoder chains for a block. The vector is decode order:
+/// the first method is outermost on stored bytes (AES), then compressor, then
+/// any filter like BCJ applied first to plaintext.
+fn sevenz_block_methods(
+    kind: SevenZGroupKind,
+    opts: &SevenZPackOptions,
+    group_raw_bytes: u64,
+    tight: bool,
+    aio: Option<&str>,
+) -> Vec<sevenz_rust2::EncoderConfiguration> {
+    let mut methods = Vec::with_capacity(4);
+    if let Some(pw) = aio {
+        let aes = sevenz_rust2::encoder_options::AesEncoderOptions::new(
+            sevenz_rust2::Password::from(pw),
+        );
+        methods.push(aes.into());
+    }
+    match kind {
+        SevenZGroupKind::Copy => {
+            methods.push(sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::COPY,
+            ));
+        }
+        SevenZGroupKind::X86Exec => {
+            let dict = if tight {
+                4 * 1024 * 1024
+            } else {
+                sevenz_lzma2_dict_size(opts.level, group_raw_bytes)
+            };
+            let mut cfg = if tight {
+                let mut c =
+                    sevenz_rust2::encoder_options::Lzma2Options::from_level(opts.level.clamp(0, 4));
+                c.set_dictionary_size(dict);
+                c
+            } else {
+                let threads = rayon::current_num_threads().clamp(1, 8) as u32;
+                let chunk_size = (u64::from(dict) * 2).max(32 * 1024 * 1024);
+                let mut c = sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
+                    opts.level.clamp(0, 9),
+                    threads,
+                    chunk_size,
+                );
+                c.set_dictionary_size(dict);
+                c
+            };
+            cfg.set_dictionary_size(dict);
+            methods.push(cfg.into());
+            methods.push(sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::BCJ_X86_FILTER,
+            ));
+        }
+        SevenZGroupKind::General => {
+            let dict = if tight {
+                4 * 1024 * 1024
+            } else {
+                sevenz_lzma2_dict_size(opts.level, group_raw_bytes)
+            };
+            let mut cfg = if tight {
+                let mut c =
+                    sevenz_rust2::encoder_options::Lzma2Options::from_level(opts.level.clamp(0, 4));
+                c.set_dictionary_size(dict);
+                c
+            } else {
+                let threads = rayon::current_num_threads().clamp(1, 8) as u32;
+                let chunk_size = (u64::from(dict) * 2).max(32 * 1024 * 1024);
+                let mut c = sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
+                    opts.level.clamp(0, 9),
+                    threads,
+                    chunk_size,
+                );
+                c.set_dictionary_size(dict);
+                c
+            };
+            cfg.set_dictionary_size(dict);
+            methods.push(cfg.into());
+        }
+    }
+    methods
+}
+
+/// Samples at most 32 KiB to classify a `.7z` input as incompressible (COPY),
+/// x86/x64 executable (BCJ + LZMA2), or general LZMA2.
+fn sevenz_classify_file(path: &Path, size: u64) -> SevenZGroupKind {
+    const SAMPLE_CAP: usize = 32 * 1024;
+    if size == 0 || size <= 16 {
+        return SevenZGroupKind::General;
+    }
+    let mut sample = vec![0u8; (size as usize).min(SAMPLE_CAP)];
+    let read = fs::File::open(path)
+        .and_then(|mut f| f.read(&mut sample))
+        .unwrap_or(0);
+    sample.truncate(read);
+
+    let lower_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext_exec = lower_name.ends_with(".exe")
+        || lower_name.ends_with(".dll")
+        || lower_name.ends_with(".sys")
+        || lower_name.ends_with(".ocx")
+        || lower_name.ends_with(".so")
+        || lower_name.contains(".so.")
+        || lower_name.ends_with(".elf");
+    if ext_exec {
+        return SevenZGroupKind::X86Exec;
+    }
+    if sample.len() >= 20 && &sample[0..4] == b"\x7fELF" && sample[5] == 1 {
+        let machine = u16::from_le_bytes([sample[18], sample[19]]);
+        if machine == 3 || machine == 62 {
+            return SevenZGroupKind::X86Exec;
+        }
+    }
+    if sample.len() >= 64 && &sample[0..2] == b"MZ" {
+        let pe_off = u32::from_le_bytes(sample[0x3c..0x40].try_into().expect("4")) as usize;
+        if pe_off
+            .checked_add(6)
+            .is_some_and(|end| end <= sample.len())
+            && &sample[pe_off..pe_off + 4] == b"PE\0\0"
+        {
+            let machine = u16::from_le_bytes([sample[pe_off + 4], sample[pe_off + 5]]);
+            if machine == 0x14c || machine == 0x8664 {
+                return SevenZGroupKind::X86Exec;
+            }
+        }
+    }
+
+    if sample.len() >= 64 {
+        if let Ok(compressed) = zipr_codecs::compress_bytes(CodecId::Zstd, &sample, 1) {
+            // Under 2% reduction on a 32 KiB sample is effectively incompressible.
+            if compressed.len().saturating_mul(100) >= sample.len().saturating_mul(98) {
+                return SevenZGroupKind::Copy;
+            }
+        }
+    }
+
+    SevenZGroupKind::General
+}
+
 pub fn pack_directory(src: &Path, dest: &Path, format: PackFormat) -> Result<PackSummary> {
     pack_directory_with_options(src, dest, format, &PackOptions::default())
 }
@@ -2774,23 +2982,6 @@ pub fn pack_directory_with_options(
                 PackFormat::SevenZWithOptions(o) => o.clone(),
                 _ => SevenZPackOptions::default(),
             };
-            let mut sz = sevenz_rust2::ArchiveWriter::create(dest).map_err(|e| ZiprError::Codec {
-                codec: "7z".into(),
-                message: e.to_string(),
-            })?;
-            let tight = zipr_core::is_tight_memory_budget();
-            let lzma2_cfg = if tight {
-                // Keep LZMA2 dictionary and encoder state strictly bounded inside <= 128 MiB cgroups.
-                sevenz_rust2::encoder_options::Lzma2Options::from_level(opts.level.clamp(0, 4))
-            } else {
-                let threads = rayon::current_num_threads().clamp(1, 8) as u32;
-                let chunk_size: u64 = 16 * 1024 * 1024;
-                sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
-                    opts.level.clamp(0, 9),
-                    threads,
-                    chunk_size,
-                )
-            };
             if let Some(ref pw) = opts.password {
                 if pw.is_empty() {
                     return Err(ZiprError::Codec {
@@ -2798,40 +2989,30 @@ pub fn pack_directory_with_options(
                         message: "password cannot be empty for 7z AES-256 encryption".into(),
                     });
                 }
-                let aes_cfg = sevenz_rust2::encoder_options::AesEncoderOptions::new(
-                    sevenz_rust2::Password::from(pw.as_str()),
-                );
-                sz.set_content_methods(vec![aes_cfg.into(), lzma2_cfg.into()]);
-                sz.set_encrypt_header(opts.encrypt_header);
-            } else {
-                sz.set_content_methods(vec![lzma2_cfg.into()]);
             }
-            // Group files by (extension, size) so solid LZMA2 exploits cross-file redundancy
-            // like `7z a -t7z` does, while keeping directories first.
-            let mut order: Vec<usize> = (0..walk_items.len()).collect();
-            order.sort_by(|&a, &b| {
-                let ia = &walk_items[a];
-                let ib = &walk_items[b];
-                ib.is_dir
-                    .cmp(&ia.is_dir)
-                    .then_with(|| {
-                        let ext_a = ia
-                            .vfs_path
-                            .rsplit_once('.')
-                            .map(|(_, e)| e.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let ext_b = ib
-                            .vfs_path
-                            .rsplit_once('.')
-                            .map(|(_, e)| e.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        ext_a.cmp(&ext_b)
-                    })
-                    .then_with(|| ia.size.cmp(&ib.size))
-            });
-            for idx in order {
-                let item = &walk_items[idx];
-                if item.is_dir {
+            let mut sz = sevenz_rust2::ArchiveWriter::create(dest).map_err(|e| ZiprError::Codec {
+                codec: "7z".into(),
+                message: e.to_string(),
+            })?;
+            let tight = zipr_core::is_tight_memory_budget();
+            let aio = opts.password.as_deref();
+            // Ensure `finish()` sees AES in the active method chain when header
+            // encryption is enabled, even if the archive has no non-empty files.
+            sz.set_content_methods(sevenz_block_methods(
+                SevenZGroupKind::General,
+                &opts,
+                raw_bytes,
+                tight,
+                aio,
+            ));
+            if opts.password.is_some() {
+                sz.set_encrypt_header(opts.encrypt_header);
+            }
+
+            // Directories and empty files carry no data stream; emit them first
+            // as streamless entries.
+            for item in &walk_items {
+                if item.is_dir || item.size == 0 {
                     let ae = sevenz_rust2::ArchiveEntry::from_path(
                         &item.path,
                         item.vfs_path.clone(),
@@ -2841,22 +3022,86 @@ pub fn pack_directory_with_options(
                             codec: "7z".into(),
                             message: e.to_string(),
                         })?;
-                } else {
-                    let f = fs::File::open(&item.path)?;
+                }
+            }
+
+            // Smart solid grouping: incompressible blobs go to COPY, x86/x64
+            // executables get BCJ_X86 + LZMA2, everything else LZMA2. Each
+            // group becomes one solid block with its own method chain.
+            let kinds = [
+                SevenZGroupKind::Copy,
+                SevenZGroupKind::X86Exec,
+                SevenZGroupKind::General,
+            ];
+            let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (idx, item) in walk_items.iter().enumerate() {
+                if item.is_dir || item.size == 0 {
+                    continue;
+                }
+                let kind = sevenz_classify_file(&item.path, item.size);
+                let bucket = match kind {
+                    SevenZGroupKind::Copy => 0,
+                    SevenZGroupKind::X86Exec => 1,
+                    SevenZGroupKind::General => 2,
+                };
+                buckets[bucket].push(idx);
+            }
+            for (bucket_idx, mut indices) in buckets.into_iter().enumerate() {
+                if indices.is_empty() {
+                    continue;
+                }
+                let kind = kinds[bucket_idx];
+                indices.sort_by(|&a, &b| {
+                    let ia = &walk_items[a];
+                    let ib = &walk_items[b];
+                    let ext_a = ia
+                        .vfs_path
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ext_b = ib
+                        .vfs_path
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let name_a = ia.vfs_path.rsplit('/').next().unwrap_or(&ia.vfs_path);
+                    let name_b = ib.vfs_path.rsplit('/').next().unwrap_or(&ib.vfs_path);
+                    ext_a
+                        .cmp(&ext_b)
+                        .then_with(|| name_a.cmp(name_b))
+                        .then_with(|| ia.size.cmp(&ib.size))
+                        .then_with(|| ia.vfs_path.cmp(&ib.vfs_path))
+                });
+                let group_raw: u64 = indices
+                    .iter()
+                    .map(|&i| walk_items[i].size)
+                    .fold(0u64, u64::saturating_add);
+                sz.set_content_methods(sevenz_block_methods(
+                    kind,
+                    &opts,
+                    group_raw,
+                    tight,
+                    aio,
+                ));
+                let mut entries = Vec::with_capacity(indices.len());
+                let mut readers = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    let item = &walk_items[idx];
                     let mut ae = sevenz_rust2::ArchiveEntry::from_path(
                         &item.path,
                         item.vfs_path.clone(),
                     );
                     ae.size = item.size;
-                    sz.push_archive_entry(
-                        ae,
-                        Some(BufReader::with_capacity(256 * 1024, f)),
-                    )
+                    entries.push(ae);
+                    readers.push(sevenz_rust2::SourceReader::new(
+                        SevenZLazyFileReader::new(item.path.clone()),
+                    ));
+                }
+                sz.push_archive_entries(entries, readers)
                     .map_err(|e| ZiprError::Codec {
                         codec: "7z".into(),
                         message: e.to_string(),
                     })?;
-                }
             }
             sz.finish().map_err(|e| ZiprError::Codec {
                 codec: "7z".into(),
@@ -3103,6 +3348,14 @@ mod tests {
         ] {
             let out = tmp.path().join(format!("test.{ext}"));
             pack_directory(&src_dir, &out, fmt).unwrap();
+            if ext == "7z" && std::path::Path::new("/usr/bin/7z").is_file() {
+                let status = std::process::Command::new("/usr/bin/7z")
+                    .args(["t", "-y"])
+                    .arg(&out)
+                    .status()
+                    .expect("run /usr/bin/7z interoperability check");
+                assert!(status.success(), "/usr/bin/7z rejected generated archive");
+            }
             let opened = reg.open_path(&out, None).unwrap();
             assert!(!opened.entries().is_empty());
             let first_file = opened.entries().iter().find(|e| !e.is_dir).unwrap().id;

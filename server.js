@@ -35,7 +35,7 @@ async function getStatusPayload() {
 
   return {
     name: 'zipR',
-    version: '0.1.0',
+    version: '0.2.0',
     status: 'ok',
     repository: 'https://github.com/ARYAN007H/zipR',
     runtime: 'native-rust-gpui',
@@ -51,7 +51,7 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, name: 'zipR', version: '0.1.0' }));
+    res.end(JSON.stringify({ ok: true, name: 'zipR', version: '0.2.0' }));
     return;
   }
 

@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use zipr_codecs::{
     ZIPR_V2_ARGON2_M_COST_KIB, ZIPR_V2_ARGON2_P_COST, ZIPR_V2_ARGON2_T_COST, ZiprV2Subkeys,
     ZstdBulkCompressor, ZstdBulkDecompressor, blake3_hash, compress_bytes, compress_lz4_block_into, compress_zstd_into,
-    decrypt_xchacha20, decrypt_xchacha20_aad, decompress_bytes, decompress_lz4_into, decompress_zstd_into,
-    derive_key_argon2id, derive_key_argon2id_params, derive_zipr_v2_subkeys,
-    encrypt_xchacha20_aad, fill_csprng,
+    compress_zstd_into_with_dict, decrypt_xchacha20, decrypt_xchacha20_aad, decompress_bytes, decompress_lz4_into,
+    decompress_zstd_into_with_dict, derive_key_argon2id, derive_key_argon2id_params,
+    derive_zipr_v2_subkeys, encrypt_xchacha20_aad, fill_csprng,
 };
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
@@ -37,6 +37,23 @@ pub const FOOTER_SIZE: usize = 64;
 
 const FLAG_ENCRYPTED: u8 = 0x01;
 const FLAG_BINARY_DIR: u8 = 0x02;
+const FLAG_ZSTD_DICT: u8 = 0x04;
+/// Maximum Zstd dictionary size the writer will store inside a `.zipr` archive.
+const MAX_ZSTD_DICT_BYTES: usize = 128 * 1024;
+/// Maximum dictionary size accepted when decoding untrusted archives (bounded memory).
+const MAX_ZSTD_DICT_DECODE_BYTES: usize = 256 * 1024;
+/// Smallest trained dictionary and smallest sample pool capable of producing one.
+const ZSTD_DICT_MIN_BYTES: usize = 16 * 1024;
+const ZSTD_DICT_MAX_TRAINED_BYTES: usize = 64 * 1024;
+/// Chunks above this raw size always use the plain codec path (no dictionary overhead).
+const ZSTD_DICT_MAX_CHUNK_RAW: usize = 64 * 1024;
+/// Per-sample cap and bounded training pool caps.
+const ZSTD_DICT_SAMPLE_MAX_BYTES: usize = 16 * 1024;
+const ZSTD_DICT_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
+const ZSTD_DICT_POOL_TIGHT_BYTES: usize = 1024 * 1024;
+const ZSTD_DICT_MAX_SAMPLES: usize = 4096;
+/// Net-win gate: dictionary must save at least 4 KiB after paying for itself and 3% of baseline.
+const ZSTD_DICT_MIN_NET_SAVE_BYTES: u64 = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ZiprPackOptions {
@@ -44,6 +61,8 @@ pub struct ZiprPackOptions {
     pub level: u32,
     pub chunk_size: usize,
     pub deduplicate: bool,
+    /// Train and apply a bounded Zstd dictionary for small `.zipr` files (default true).
+    pub use_zstd_dict: bool,
     pub password: Option<String>,
     /// Argon2id memory cost in KiB for v2 archives (default 64 MiB, above the OWASP 19 MiB floor).
     pub kdf_m_cost_kib: u32,
@@ -60,6 +79,7 @@ impl Default for ZiprPackOptions {
             level: 3,
             chunk_size: 1024 * 1024, // 1 MiB parallel chunks
             deduplicate: true,
+            use_zstd_dict: true,
             password: None,
             kdf_m_cost_kib: ZIPR_V2_ARGON2_M_COST_KIB,
             kdf_t_cost: ZIPR_V2_ARGON2_T_COST,
@@ -77,6 +97,8 @@ struct ZiprChunkDesc {
     codec: CodecId,
     encrypted: bool,
     nonce: [u8; 24],
+    #[serde(default)]
+    uses_dict: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +117,8 @@ struct ZiprEntryMeta {
 struct ZiprDirectory {
     chunks: Vec<ZiprChunkDesc>,
     entries: Vec<ZiprEntryMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zstd_dict: Option<Vec<u8>>,
 }
 
 pub struct ZiprInputFile {
@@ -146,6 +170,207 @@ fn codec_from_u8(b: u8) -> CodecId {
     }
 }
 
+/// Builds a reusable Zstd compressor with a prepared dictionary context when one
+/// is supplied. The dictionary is validated during training/open, so fallback to a
+/// plain context only happens if an invalid dictionary somehow reaches encoding.
+fn make_zstd_compressor(level: u32, dictionary: Option<&[u8]>) -> ZstdBulkCompressor {
+    match dictionary {
+        Some(dict) => {
+            ZstdBulkCompressor::with_dictionary(level, dict).unwrap_or_else(|_| ZstdBulkCompressor::new(level))
+        }
+        None => ZstdBulkCompressor::new(level),
+    }
+}
+
+/// Compresses one small-file chunk with Zstd, comparing plain and dictionary-assisted
+/// output when eligible. Large chunks (above 64 KiB) always use the plain path so
+/// seek latency and CPU overhead stay unchanged for already-compressible big data.
+/// Returns `(chosen_codec, uses_dict, Some(compressed))` when compression wins, or
+/// `(Store, false, None)` when storing raw bytes is smaller.
+fn compress_zstd_chunk_best(
+    comp: &mut ZstdBulkCompressor,
+    input: &[u8],
+    allow_dict: bool,
+    plain_scratch: &mut Vec<u8>,
+    dict_scratch: &mut Vec<u8>,
+) -> Result<(CodecId, bool, Option<Vec<u8>>)> {
+    compress_zstd_into(comp, input, plain_scratch)?;
+    let mut best_plain = true;
+    let mut best_len = plain_scratch.len();
+    if allow_dict
+        && input.len() <= ZSTD_DICT_MAX_CHUNK_RAW
+        && input.len() > 0
+        && comp.has_dictionary()
+    {
+        compress_zstd_into_with_dict(comp, input, dict_scratch, true)?;
+        if dict_scratch.len() < best_len {
+            best_len = dict_scratch.len();
+            best_plain = false;
+        }
+    }
+    if best_len < input.len() {
+        let src = if best_plain { plain_scratch } else { dict_scratch };
+        Ok((CodecId::Zstd, !best_plain, Some(src.clone())))
+    } else {
+        Ok((CodecId::Store, false, None))
+    }
+}
+
+/// Deterministic similarity sort key for small-file dictionary samples:
+/// extension, basename, then size so similar content is adjacent during training.
+fn sample_sort_key(path: &str, size: u64) -> (String, String, u64, String) {
+    let p = Path::new(path);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let base = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    (ext, base, size, path.to_ascii_lowercase())
+}
+
+/// Trains a bounded Zstd dictionary from already-collected sample slices and applies
+/// the net-win gate: gross savings must pay for the stored dictionary bytes plus at
+/// least 4 KiB, and must be >=3% of baseline compressed bytes.
+fn select_zstd_dictionary(samples: &[&[u8]], level: u32) -> Option<Vec<u8>> {
+    if samples.len() < 8 {
+        return None;
+    }
+    let sample_bytes: usize = samples.iter().map(|s| s.len()).sum();
+    let max_by_ratio = sample_bytes / 10;
+    if max_by_ratio < ZSTD_DICT_MIN_BYTES {
+        return None;
+    }
+    let max_dict = max_by_ratio
+        .min(ZSTD_DICT_MAX_TRAINED_BYTES)
+        .min(MAX_ZSTD_DICT_BYTES);
+    let dict = zstd::dict::from_samples(&samples, max_dict).ok()?;
+    if dict.is_empty() || dict.len() > MAX_ZSTD_DICT_BYTES {
+        return None;
+    }
+
+    let mut plain_comp = ZstdBulkCompressor::new(level);
+    let mut dict_comp = ZstdBulkCompressor::with_dictionary(level, &dict).ok()?;
+    let mut plain_buf = Vec::new();
+    let mut dict_buf = Vec::new();
+    let mut plain_total = 0u64;
+    let mut dict_total = 0u64;
+    for &sample in samples {
+        if sample.is_empty() {
+            continue;
+        }
+        compress_zstd_into(&mut plain_comp, sample, &mut plain_buf).ok()?;
+        compress_zstd_into_with_dict(&mut dict_comp, sample, &mut dict_buf, true).ok()?;
+        plain_total = plain_total.saturating_add(plain_buf.len() as u64);
+        dict_total = dict_total.saturating_add(dict_buf.len() as u64);
+    }
+    if plain_total == 0 || dict_total >= plain_total {
+        return None;
+    }
+    let saved = plain_total - dict_total;
+    if saved < (dict.len() as u64).saturating_add(ZSTD_DICT_MIN_NET_SAVE_BYTES) {
+        return None;
+    }
+    if saved.saturating_mul(100) < plain_total.saturating_mul(3) {
+        return None;
+    }
+    Some(dict)
+}
+
+/// Bounded pre-pass for the in-memory writer: collects sorted, <=16 KiB samples
+/// from files that are eligible for dictionary compression (<=64 KiB raw).
+fn train_zstd_dict_from_inputs(
+    inputs: &[ZiprInputFile],
+    level: u32,
+    tight: bool,
+) -> Option<Vec<u8>> {
+    let pool_cap = if tight {
+        ZSTD_DICT_POOL_TIGHT_BYTES
+    } else {
+        ZSTD_DICT_POOL_MAX_BYTES
+    };
+    let mut cands: Vec<(usize, (String, String, u64, String), usize)> = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, inp)| {
+            !inp.is_dir && !inp.data.is_empty() && inp.data.len() <= ZSTD_DICT_MAX_CHUNK_RAW
+        })
+        .map(|(i, inp)| {
+            let take = inp.data.len().min(ZSTD_DICT_SAMPLE_MAX_BYTES);
+            (i, sample_sort_key(&inp.vfs_path, inp.data.len() as u64), take)
+        })
+        .collect();
+    cands.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut samples: Vec<&[u8]> = Vec::new();
+    let mut pool_bytes = 0usize;
+    for (idx, _, take) in cands {
+        if samples.len() >= ZSTD_DICT_MAX_SAMPLES || pool_bytes + take > pool_cap {
+            break;
+        }
+        samples.push(&inputs[idx].data[..take]);
+        pool_bytes += take;
+    }
+    select_zstd_dictionary(&samples, level)
+}
+
+/// Bounded streaming writer pre-pass: reads up to 16 KiB from each sorted small-file
+/// candidate under a hard sample-pool cap before the archive header is written.
+fn train_zstd_dict_from_sources(
+    sources: &[ZiprPackSource],
+    level: u32,
+    tight: bool,
+) -> Option<Vec<u8>> {
+    let pool_cap = if tight {
+        ZSTD_DICT_POOL_TIGHT_BYTES
+    } else {
+        ZSTD_DICT_POOL_MAX_BYTES
+    };
+    struct SrcCand {
+        source_idx: usize,
+        key: (String, String, u64, String),
+        take_len: usize,
+    }
+    let mut cands: Vec<SrcCand> = Vec::new();
+    for (source_idx, src) in sources.iter().enumerate() {
+        if src.is_dir {
+            continue;
+        }
+        let size = src
+            .size_hint
+            .or_else(|| fs::metadata(&src.source_path).ok().map(|m| m.len()));
+        let Some(size) = size else { continue };
+        if size == 0 || size > ZSTD_DICT_MAX_CHUNK_RAW as u64 {
+            continue;
+        }
+        cands.push(SrcCand {
+            source_idx,
+            key: sample_sort_key(&src.vfs_path, size),
+            take_len: (size as usize).min(ZSTD_DICT_SAMPLE_MAX_BYTES),
+        });
+    }
+    cands.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut owned_samples: Vec<Vec<u8>> = Vec::new();
+    let mut pool_bytes = 0usize;
+    for cand in cands {
+        if owned_samples.len() >= ZSTD_DICT_MAX_SAMPLES || pool_bytes + cand.take_len > pool_cap {
+            break;
+        }
+        let Ok(file) = fs::File::open(&sources[cand.source_idx].source_path) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(cand.take_len);
+        if file.take(cand.take_len as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
+            continue;
+        }
+        pool_bytes += buf.len();
+        owned_samples.push(buf);
+    }
+    let sample_refs: Vec<&[u8]> = owned_samples.iter().map(Vec::as_slice).collect();
+    select_zstd_dictionary(&sample_refs, level)
+}
+
 fn encode_binary_dir(dir: &ZiprDirectory) -> Result<Vec<u8>> {
     let chunk_cnt = u32::try_from(dir.chunks.len())
         .map_err(|_| ZiprError::CorruptHeader("zipR chunk count exceeds u32::MAX".into()))?;
@@ -162,9 +387,21 @@ fn encode_binary_dir(dir: &ZiprDirectory) -> Result<Vec<u8>> {
         buf.extend_from_slice(&c.offset.to_le_bytes());
         buf.extend_from_slice(&c.packed_len.to_le_bytes());
         buf.extend_from_slice(&c.raw_len.to_le_bytes());
-        buf.push(codec_to_u8(c.codec));
+        buf.push(codec_to_u8(c.codec) | if c.uses_dict { 0x80 } else { 0 });
         buf.push(u8::from(c.encrypted));
         buf.extend_from_slice(&c.nonce);
+    }
+
+    if let Some(dict) = dir.zstd_dict.as_deref() {
+        if dict.is_empty() || dict.len() > MAX_ZSTD_DICT_BYTES {
+            return Err(ZiprError::CorruptHeader(
+                "zipR Zstd dictionary length out of bounds".into(),
+            ));
+        }
+        let dict_len = u32::try_from(dict.len())
+            .map_err(|_| ZiprError::CorruptHeader("zipR Zstd dictionary too large".into()))?;
+        buf.extend_from_slice(&dict_len.to_le_bytes());
+        buf.extend_from_slice(dict);
     }
 
     for e in &dir.entries {
@@ -202,6 +439,10 @@ fn encode_binary_dir(dir: &ZiprDirectory) -> Result<Vec<u8>> {
 }
 
 fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
+    decode_binary_dir_with_dict(raw, false)
+}
+
+fn decode_binary_dir_with_dict(raw: &[u8], has_dict: bool) -> Result<ZiprDirectory> {
     struct CursorSlice<'a>(&'a [u8]);
     impl<'a> CursorSlice<'a> {
         #[inline]
@@ -255,7 +496,9 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
         let offset = cur.u64()?;
         let packed_len = cur.u32()?;
         let raw_len = cur.u32()?;
-        let codec = codec_from_u8(cur.u8()?);
+        let raw_codec = cur.u8()?;
+        let uses_dict = raw_codec & 0x80 != 0;
+        let codec = codec_from_u8(raw_codec & 0x7f);
         let encrypted = cur.u8()? != 0;
         let mut nonce = [0u8; 24];
         nonce.copy_from_slice(cur.take(24)?);
@@ -267,8 +510,26 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
             codec,
             encrypted,
             nonce,
+            uses_dict,
         });
     }
+
+    let zstd_dict = if has_dict {
+        let dict_len = cur.u32()? as usize;
+        if dict_len == 0 || dict_len > MAX_ZSTD_DICT_DECODE_BYTES {
+            return Err(ZiprError::CorruptHeader(
+                "zipR Zstd dictionary length out of bounds".into(),
+            ));
+        }
+        if dict_len > cur.0.len() {
+            return Err(ZiprError::CorruptHeader(
+                "truncated zipR Zstd dictionary".into(),
+            ));
+        }
+        Some(cur.take(dict_len)?.to_vec())
+    } else {
+        None
+    };
 
     let mut entries = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
@@ -316,14 +577,33 @@ fn decode_binary_dir(raw: &[u8]) -> Result<ZiprDirectory> {
         ));
     }
 
-    Ok(ZiprDirectory { chunks, entries })
+    Ok(ZiprDirectory {
+        chunks,
+        entries,
+        zstd_dict,
+    })
 }
 
 fn validate_directory(dir: &ZiprDirectory, data_end: u64) -> Result<()> {
+    if let Some(dict) = dir.zstd_dict.as_deref() {
+        if dict.is_empty() || dict.len() > MAX_ZSTD_DICT_DECODE_BYTES {
+            return Err(ZiprError::CorruptHeader(
+                "zipR Zstd dictionary length out of bounds".into(),
+            ));
+        }
+        ZstdBulkDecompressor::with_dictionary(dict).map_err(|_| {
+            ZiprError::CorruptHeader("zipR archive contains a malformed Zstd dictionary".into())
+        })?;
+    }
     for (idx, c) in dir.chunks.iter().enumerate() {
         if c.codec == CodecId::Unknown {
             return Err(ZiprError::CorruptHeader(format!(
                 "zipR chunk #{idx} uses unknown codec"
+            )));
+        }
+        if c.uses_dict && (c.codec != CodecId::Zstd || dir.zstd_dict.is_none()) {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{idx} references a missing Zstd dictionary"
             )));
         }
         if c.offset < HEADER_SIZE as u64 {
@@ -437,7 +717,11 @@ fn build_v2_chunk_aad(
 
 /// Builds the 64-byte fixed header. The v2 header also carries the Argon2id parameters and the
 /// directory nonce, and is itself the AAD of the encrypted directory.
-fn build_zipr_header(crypto: Option<&ZiprV2Crypto>, opts: &ZiprPackOptions) -> [u8; HEADER_SIZE] {
+fn build_zipr_header(
+    crypto: Option<&ZiprV2Crypto>,
+    opts: &ZiprPackOptions,
+    has_zstd_dict: bool,
+) -> [u8; HEADER_SIZE] {
     let mut header = [0u8; HEADER_SIZE];
     match crypto {
         Some(c) => {
@@ -453,6 +737,9 @@ fn build_zipr_header(crypto: Option<&ZiprV2Crypto>, opts: &ZiprPackOptions) -> [
             header[0..6].copy_from_slice(ZIPR_HEADER_MAGIC);
             header[6] = FLAG_BINARY_DIR;
         }
+    }
+    if has_zstd_dict {
+        header[6] |= FLAG_ZSTD_DICT;
     }
     header
 }
@@ -487,6 +774,11 @@ pub fn encode_zipr_bytes_with_stats(
     let digest = match crypto.as_ref() {
         Some(c) => ZiprDigest::Keyed(&c.subkeys.dedup_key),
         None => ZiprDigest::Plain,
+    };
+    let zstd_dict = if opts.codec == CodecId::Zstd && opts.use_zstd_dict {
+        train_zstd_dict_from_inputs(inputs, opts.level, is_tight_memory_budget())
+    } else {
+        None
     };
 
     // Parallel BLAKE3 hashing of all files & chunks across Rayon threads;
@@ -558,31 +850,34 @@ pub fn encode_zipr_bytes_with_stats(
         .map_init(
             || {
                 (
-                    ZstdBulkCompressor::new(opts.level),
+                    make_zstd_compressor(opts.level, zstd_dict.as_deref()),
                     Vec::<u8>::with_capacity(opts.chunk_size.min(256 * 1024)),
+                    Vec::<u8>::with_capacity(opts.chunk_size.min(64 * 1024)),
                 )
             },
-            |(zstd_comp, comp_scratch), (idx, (slice, hash))| -> Result<(ZiprChunkDesc, Vec<u8>)> {
-                let (chosen_codec, payload) = if opts.codec == CodecId::Zstd {
-                    compress_zstd_into(zstd_comp, slice, comp_scratch)?;
-                    if comp_scratch.len() < slice.len() {
-                        (CodecId::Zstd, comp_scratch.clone())
-                    } else {
-                        (CodecId::Store, slice.to_vec())
-                    }
+            |(zstd_comp, comp_scratch, dict_scratch), (idx, (slice, hash))| -> Result<(ZiprChunkDesc, Vec<u8>)> {
+                let (chosen_codec, uses_dict, payload) = if opts.codec == CodecId::Zstd {
+                    let (codec, uses_dict, maybe) = compress_zstd_chunk_best(
+                        zstd_comp,
+                        slice,
+                        zstd_dict.is_some(),
+                        comp_scratch,
+                        dict_scratch,
+                    )?;
+                    (codec, uses_dict, maybe.unwrap_or_else(|| slice.to_vec()))
                 } else if opts.codec == CodecId::Lz4 {
                     compress_lz4_block_into(slice, comp_scratch)?;
                     if comp_scratch.len() < slice.len() {
-                        (CodecId::Lz4, comp_scratch.clone())
+                        (CodecId::Lz4, false, comp_scratch.clone())
                     } else {
-                        (CodecId::Store, slice.to_vec())
+                        (CodecId::Store, false, slice.to_vec())
                     }
                 } else {
                     let compressed = compress_bytes(opts.codec, slice, opts.level)?;
                     if compressed.len() < slice.len() {
-                        (opts.codec, compressed)
+                        (opts.codec, false, compressed)
                     } else {
-                        (CodecId::Store, slice.to_vec())
+                        (CodecId::Store, false, slice.to_vec())
                     }
                 };
 
@@ -614,6 +909,7 @@ pub fn encode_zipr_bytes_with_stats(
                         codec: chosen_codec,
                         encrypted,
                         nonce,
+                        uses_dict,
                     },
                     final_bytes,
                 ))
@@ -626,7 +922,7 @@ pub fn encode_zipr_bytes_with_stats(
     let mut out = Vec::with_capacity(HEADER_SIZE + total_payload_len + 8192);
 
     // 64-byte fixed header (the v2 header doubles as the directory AEAD AAD)
-    let header = build_zipr_header(crypto.as_ref(), opts);
+    let header = build_zipr_header(crypto.as_ref(), opts, zstd_dict.is_some());
     out.extend_from_slice(&header);
 
     let mut chunk_descs = Vec::with_capacity(packed_chunks.len());
@@ -663,9 +959,11 @@ pub fn encode_zipr_bytes_with_stats(
     let dir = ZiprDirectory {
         chunks: chunk_descs,
         entries,
+        zstd_dict,
     };
     let dir_bin = encode_binary_dir(&dir)?;
-    let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, 3)?;
+    let zdir_level = if dir_bin.len() <= 2 * 1024 * 1024 { 9 } else { 3 };
+    let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, zdir_level)?;
 
     // v2 encrypts the directory and hides the entry count from the plaintext footer.
     let (dir_bytes, footer_magic, footer_entry_count) = match crypto.as_ref() {
@@ -814,6 +1112,7 @@ fn flush_chunk_batch(
                 codec: chosen_codec,
                 encrypted,
                 nonce,
+                uses_dict: false,
             };
             writer.write_all(final_slice)?;
             *pos += final_slice.len() as u64;
@@ -852,6 +1151,11 @@ pub fn write_zipr_archive_streaming(
         Some(c) => ZiprDigest::Keyed(&c.subkeys.dedup_key),
         None => ZiprDigest::Plain,
     };
+    let zstd_dict = if opts.codec == CodecId::Zstd && opts.use_zstd_dict {
+        train_zstd_dict_from_sources(sources, opts.level, tight_mem)
+    } else {
+        None
+    };
 
     let file = open_or_replace_safe_file(dest)?
         .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
@@ -860,7 +1164,7 @@ pub fn write_zipr_archive_streaming(
         file,
     ));
 
-    let header = build_zipr_header(crypto.as_ref(), opts);
+    let header = build_zipr_header(crypto.as_ref(), opts, zstd_dict.is_some());
     writer.write_all(&header)?;
     let mut pos: u64 = HEADER_SIZE as u64;
 
@@ -898,21 +1202,23 @@ pub fn write_zipr_archive_streaming(
         digest: ZiprDigest<'_>,
         chunk_size: usize,
         empty_hash: [u8; 32],
+        zstd_dict: Option<&[u8]>,
     ) -> Result<(u64, usize)> {
         if small_batch.is_empty() {
             return Ok((0, 0));
         }
-        let results: Vec<Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId)>)>> = small_batch
+        let results: Vec<Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId, bool)>)>> = small_batch
             .par_iter()
             .map_init(
                 || {
                     (
-                        ZstdBulkCompressor::new(opts.level),
+                        make_zstd_compressor(opts.level, zstd_dict),
+                        Vec::<u8>::with_capacity(chunk_size.min(64 * 1024)),
                         Vec::<u8>::with_capacity(chunk_size.min(64 * 1024)),
                         Vec::<u8>::with_capacity(chunk_size.min(64 * 1024)),
                     )
                 },
-                |(zstd_comp, read_buf, comp_scratch), item| -> Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId)>)> {
+                |(zstd_comp, read_buf, comp_scratch, dict_scratch), item| -> Result<(u64, [u8; 32], Option<(Vec<u8>, CodecId, bool)>)> {
                     read_buf.clear();
                     let mut f = fs::File::open(&sources[item.source_idx].source_path)?;
                     if item.file_len > 0 {
@@ -948,29 +1254,31 @@ pub fn write_zipr_archive_streaming(
                         // File grew past chunk_size after metadata; return sentinel payload None + size > chunk_size
                         return Ok((size, hash, None));
                     }
-                    let (chosen_codec, payload) = if opts.codec == CodecId::Zstd {
-                        compress_zstd_into(zstd_comp, read_buf, comp_scratch)?;
-                        if comp_scratch.len() < read_buf.len() {
-                            (CodecId::Zstd, comp_scratch.to_vec())
-                        } else {
-                            (CodecId::Store, read_buf.to_vec())
-                        }
+                    let (chosen_codec, uses_dict, payload) = if opts.codec == CodecId::Zstd {
+                        let (codec, uses_dict, maybe) = compress_zstd_chunk_best(
+                            zstd_comp,
+                            read_buf,
+                            zstd_dict.is_some(),
+                            comp_scratch,
+                            dict_scratch,
+                        )?;
+                        (codec, uses_dict, maybe.unwrap_or_else(|| read_buf.clone()))
                     } else if opts.codec == CodecId::Lz4 {
                         compress_lz4_block_into(read_buf, comp_scratch)?;
                         if comp_scratch.len() < read_buf.len() {
-                            (CodecId::Lz4, comp_scratch.to_vec())
+                            (CodecId::Lz4, false, comp_scratch.to_vec())
                         } else {
-                            (CodecId::Store, read_buf.clone())
+                            (CodecId::Store, false, read_buf.clone())
                         }
                     } else {
                         let compressed = compress_bytes(opts.codec, read_buf, opts.level)?;
                         if compressed.len() < read_buf.len() {
-                            (opts.codec, compressed)
+                            (opts.codec, false, compressed)
                         } else {
-                            (CodecId::Store, read_buf.clone())
+                            (CodecId::Store, false, read_buf.clone())
                         }
                     };
-                    Ok((size, hash, Some((payload, chosen_codec))))
+                    Ok((size, hash, Some((payload, chosen_codec, uses_dict))))
                 },
             )
             .collect();
@@ -984,7 +1292,7 @@ pub fn write_zipr_archive_streaming(
                 entries[item.entry_idx].file_blake3 = empty_hash;
                 continue;
             }
-            if let Some((payload, chosen_codec)) = maybe_chunk {
+            if let Some((payload, chosen_codec, uses_dict)) = maybe_chunk {
                 added_raw += size;
                 added_chunks += 1;
                 let existing = if opts.deduplicate {
@@ -1023,6 +1331,7 @@ pub fn write_zipr_archive_streaming(
                         codec: chosen_codec,
                         encrypted,
                         nonce,
+                        uses_dict,
                     };
                     writer.write_all(&final_bytes)?;
                     *pos += final_bytes.len() as u64;
@@ -1141,6 +1450,7 @@ pub fn write_zipr_archive_streaming(
                     digest,
                     chunk_size,
                     empty_hash,
+                    zstd_dict.as_deref(),
                 )?;
                 raw_bytes += r;
                 total_chunks += c;
@@ -1163,6 +1473,7 @@ pub fn write_zipr_archive_streaming(
             digest,
             chunk_size,
             empty_hash,
+            zstd_dict.as_deref(),
         )?;
         raw_bytes += r;
         total_chunks += c;
@@ -1248,6 +1559,7 @@ pub fn write_zipr_archive_streaming(
         digest,
         chunk_size,
         empty_hash,
+        zstd_dict.as_deref(),
     )?;
     raw_bytes += r;
     total_chunks += c;
@@ -1269,9 +1581,11 @@ pub fn write_zipr_archive_streaming(
     let dir = ZiprDirectory {
         chunks: chunk_descs,
         entries,
+        zstd_dict,
     };
     let dir_bin = encode_binary_dir(&dir)?;
-    let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, 3)?;
+    let zdir_level = if dir_bin.len() <= 2 * 1024 * 1024 { 9 } else { 3 };
+    let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, zdir_level)?;
 
     // v2 encrypts the directory and hides the entry count from the plaintext footer.
     let (dir_bytes, footer_magic, footer_entry_count) = match crypto.as_ref() {
@@ -1421,7 +1735,6 @@ impl ZiprContainer {
             enc_dir
         };
 
-        let mut zstd_dec = ZstdBulkDecompressor::new();
         let raw_dir = decompress_bytes(CodecId::Zstd, packed_dir, None)?;
         if raw_dir.len() < 12 || &raw_dir[0..4] != b"ZDIR" {
             return Err(ZiprError::CorruptHeader("bad ZDIR magic".into()));
@@ -1437,7 +1750,38 @@ impl ZiprContainer {
 
         const CHUNK_REC_SIZE: usize = 74;
         let chunks_base = 12usize;
-        let entries_start = chunks_base + chunk_count * CHUNK_REC_SIZE;
+        let chunks_end = chunks_base
+            .checked_add(chunk_count * CHUNK_REC_SIZE)
+            .filter(|&e| e <= raw_dir.len())
+            .ok_or_else(|| ZiprError::CorruptHeader("zipR chunk table truncated".into()))?;
+        let mut entries_start = chunks_end;
+        let zstd_dict: Option<&[u8]> = if flags & FLAG_ZSTD_DICT != 0 {
+            let dict_start = chunks_end
+                .checked_add(4)
+                .filter(|&e| e <= raw_dir.len())
+                .ok_or_else(|| ZiprError::CorruptHeader("zipR Zstd dictionary header truncated".into()))?;
+            let dict_len =
+                u32::from_le_bytes(raw_dir[chunks_end..dict_start].try_into().expect("4")) as usize;
+            if dict_len == 0 || dict_len > MAX_ZSTD_DICT_DECODE_BYTES {
+                return Err(ZiprError::CorruptHeader(
+                    "zipR Zstd dictionary length out of bounds".into(),
+                ));
+            }
+            let dict_end = dict_start
+                .checked_add(dict_len)
+                .filter(|&e| e <= raw_dir.len())
+                .ok_or_else(|| ZiprError::CorruptHeader("truncated zipR Zstd dictionary".into()))?;
+            entries_start = dict_end;
+            Some(&raw_dir[dict_start..dict_end])
+        } else {
+            None
+        };
+        let mut zstd_dec = match zstd_dict {
+            Some(dict) => ZstdBulkDecompressor::with_dictionary(dict).map_err(|_| {
+                ZiprError::CorruptHeader("zipR archive contains a malformed Zstd dictionary".into())
+            })?,
+            None => ZstdBulkDecompressor::new(),
+        };
         let target_bytes = target_path.as_bytes();
 
         struct MatchedEntry<'a> {
@@ -1577,7 +1921,19 @@ impl ZiprContainer {
             let offset = u64::from_le_bytes(rec[32..40].try_into().expect("8"));
             let packed_len = u32::from_le_bytes(rec[40..44].try_into().expect("4"));
             let raw_len = u32::from_le_bytes(rec[44..48].try_into().expect("4"));
-            let codec = codec_from_u8(rec[48]);
+            let raw_codec = rec[48];
+            let uses_dict = raw_codec & 0x80 != 0;
+            let codec = codec_from_u8(raw_codec & 0x7f);
+            if codec == CodecId::Unknown {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} uses unknown codec"
+                )));
+            }
+            if uses_dict && (codec != CodecId::Zstd || zstd_dict.is_none()) {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} references a missing Zstd dictionary"
+                )));
+            }
             let encrypted = rec[49] != 0;
             let mut nonce = [0u8; 24];
             nonce.copy_from_slice(&rec[50..74]);
@@ -1603,6 +1959,7 @@ impl ZiprContainer {
                 codec,
                 encrypted,
                 nonce,
+                uses_dict,
             })
         };
 
@@ -1675,10 +2032,11 @@ impl ZiprContainer {
                     decrypt_xchacha20(k, &desc.nonce, raw_slice)?
                 };
                 match desc.codec {
-                    CodecId::Zstd => decompress_zstd_into(
+                    CodecId::Zstd => decompress_zstd_into_with_dict(
                         &mut zstd_dec,
                         &decrypted,
                         Some(desc.raw_len as usize),
+                        desc.uses_dict,
                         &mut scratch,
                     )?,
                     CodecId::Lz4 => {
@@ -1694,10 +2052,11 @@ impl ZiprContainer {
                 }
             } else {
                 match desc.codec {
-                    CodecId::Zstd => decompress_zstd_into(
+                    CodecId::Zstd => decompress_zstd_into_with_dict(
                         &mut zstd_dec,
                         raw_slice,
                         Some(desc.raw_len as usize),
+                        desc.uses_dict,
                         &mut scratch,
                     )?,
                     CodecId::Lz4 => {
@@ -1847,7 +2206,11 @@ impl ZiprContainer {
         };
 
         let dir: ZiprDirectory = if flags & FLAG_BINARY_DIR != 0 {
-            decode_binary_dir(&raw_dir)?
+            if flags & FLAG_ZSTD_DICT != 0 {
+                decode_binary_dir_with_dict(&raw_dir, true)?
+            } else {
+                decode_binary_dir(&raw_dir)?
+            }
         } else {
             serde_json::from_slice(&raw_dir).map_err(|e| {
                 ZiprError::CorruptHeader(format!("invalid zipR central directory JSON: {e}"))
@@ -1936,6 +2299,17 @@ impl ZiprContainer {
         }
     }
 
+    /// Builds a worker-local Zstd decompressor with the archive dictionary context
+    /// prepared once if present. The dictionary was validated when the archive opened.
+    #[inline]
+    fn new_zstd_decompressor(&self) -> ZstdBulkDecompressor {
+        match self.dir.zstd_dict.as_deref() {
+            Some(dict) => ZstdBulkDecompressor::with_dictionary(dict)
+                .unwrap_or_else(|_| ZstdBulkDecompressor::new()),
+            None => ZstdBulkDecompressor::new(),
+        }
+    }
+
     fn decode_chunk_into(
         &self,
         chunk_idx: u32,
@@ -1980,7 +2354,13 @@ impl ZiprContainer {
             };
             match desc.codec {
                 CodecId::Zstd => {
-                    decompress_zstd_into(zstd_dec, &decrypted, Some(desc.raw_len as usize), out)?;
+                    decompress_zstd_into_with_dict(
+                        zstd_dec,
+                        &decrypted,
+                        Some(desc.raw_len as usize),
+                        desc.uses_dict,
+                        out,
+                    )?;
                 }
                 CodecId::Lz4 => {
                     decompress_lz4_into(&decrypted, Some(desc.raw_len as usize), out)?;
@@ -1994,7 +2374,13 @@ impl ZiprContainer {
                 }
             }
         } else if desc.codec == CodecId::Zstd {
-            decompress_zstd_into(zstd_dec, raw_slice, Some(desc.raw_len as usize), out)?;
+            decompress_zstd_into_with_dict(
+                zstd_dec,
+                raw_slice,
+                Some(desc.raw_len as usize),
+                desc.uses_dict,
+                out,
+            )?;
         } else if desc.codec == CodecId::Lz4 {
             decompress_lz4_into(raw_slice, Some(desc.raw_len as usize), out)?;
         } else if desc.codec == CodecId::Store {
@@ -2032,7 +2418,7 @@ impl ZiprContainer {
         v1_key: Option<&[u8; 32]>,
         verify: bool,
     ) -> Result<Vec<u8>> {
-        let mut zstd_dec = ZstdBulkDecompressor::new();
+        let mut zstd_dec = self.new_zstd_decompressor();
         self.decode_chunk_with(chunk_idx, v1_key, verify, &mut zstd_dec)
     }
 
@@ -2081,7 +2467,7 @@ impl ArchiveContainer for ZiprContainer {
 
         // 1) Verify every unique chunk once in parallel (authenticates AEAD tag + chunk BLAKE3).
         (0..self.dir.chunks.len()).into_par_iter().try_for_each_init(
-            ZstdBulkDecompressor::new,
+            || self.new_zstd_decompressor(),
             |zstd_dec, cidx| -> Result<()> {
                 let _ = self.decode_chunk_with(cidx as u32, v1_key.as_ref(), true, zstd_dec)?;
                 Ok(())
@@ -2092,7 +2478,7 @@ impl ArchiveContainer for ZiprContainer {
         let verified_files = AtomicU64::new(0);
         let verified_bytes = AtomicU64::new(0);
         self.dir.entries.par_iter().try_for_each_init(
-            ZstdBulkDecompressor::new,
+            || self.new_zstd_decompressor(),
             |zstd_dec, meta| -> Result<()> {
                 if meta.is_dir {
                     return Ok(());
@@ -2250,7 +2636,7 @@ impl ArchiveContainer for ZiprContainer {
             .map(|e| e.packed_size)
             .unwrap_or(0);
         let large_archive = should_drop_source_cache(self.source.len(), meta.size as usize);
-        let mut zstd_dec = ZstdBulkDecompressor::new();
+        let mut zstd_dec = self.new_zstd_decompressor();
         let mut scratch = Vec::new();
         let mut file_hasher = self.file_hasher();
         let mut written = 0u64;
@@ -2382,7 +2768,7 @@ impl ArchiveContainer for ZiprContainer {
             let decoded_pairs: Vec<Result<(u32, Vec<u8>)>> = shared_ids
                 .par_iter()
                 .map_init(
-                    ZstdBulkDecompressor::new,
+                    || self.new_zstd_decompressor(),
                     |zstd_dec, &cidx| {
                         let raw_cap = self.dir.chunks[cidx as usize].raw_len as usize;
                         let mut buf = Vec::with_capacity(raw_cap.min(256 * 1024));
@@ -2561,7 +2947,7 @@ impl ArchiveContainer for ZiprContainer {
                             let decoded: Vec<Result<Option<Vec<u8>>>> = batch
                                 .par_iter()
                                 .map_init(
-                                    ZstdBulkDecompressor::new,
+                                    || self.new_zstd_decompressor(),
                                     |local_zstd, &cidx| -> Result<Option<Vec<u8>>> {
                                         let desc = self.dir.chunks.get(cidx as usize).ok_or_else(|| {
                                             ZiprError::CorruptHeader(format!(
@@ -2757,7 +3143,7 @@ impl ArchiveContainer for ZiprContainer {
         };
 
         if has_duplicate_target_paths(&file_targets) {
-            let mut zstd_dec = ZstdBulkDecompressor::new();
+            let mut zstd_dec = self.new_zstd_decompressor();
             let mut dec_scratch = Vec::with_capacity(256 * 1024);
             for (entry, target_ref) in &file_targets {
                 write_one(&mut zstd_dec, &mut dec_scratch, entry, target_ref)?;
@@ -2766,7 +3152,7 @@ impl ArchiveContainer for ZiprContainer {
             file_targets
                 .par_iter()
                 .map_init(
-                    || (ZstdBulkDecompressor::new(), Vec::with_capacity(256 * 1024)),
+                    || (self.new_zstd_decompressor(), Vec::with_capacity(256 * 1024)),
                     |(zstd_dec, dec_scratch), (entry, target_ref)| {
                         write_one(zstd_dec, dec_scratch, entry, target_ref)
                     },

@@ -476,66 +476,66 @@
     {
       workload: 'Mainstream .zip Extraction (Deflate Bundle)',
       size: '400 Deflate files (293.1 MiB raw)',
-      time: '0.057s',
-      verify: '400 files + CRC32 checksums verified'
+      time: '0.083s',
+      verify: '400 files + CRC32 checksums verified (4.42× vs 7z)'
     },
     {
       workload: 'Mainstream .zip Creation (Parallel Deflate)',
       size: '3,000 source files (155.3 MiB raw)',
-      time: '0.076s',
-      verify: 'Passed 7z t integrity check (1.96 MiB)'
+      time: '0.118s',
+      verify: 'Passed 7z t integrity check (14.98× vs 7z)'
     },
     {
       workload: 'Clean-Room RAR5 Archive Extraction',
       size: '300 files (210.2 MiB raw, Compressed RAR5 (-ma5 -m3))',
-      time: '0.048s',
-      verify: '300 files + CRC32/BLAKE2sp verified'
+      time: '0.056s',
+      verify: '300 files + CRC32/BLAKE2sp verified (4.17× vs unrar)'
     },
     {
       workload: 'Mainstream .tar.gz Extraction (zlib-rs + Mmap)',
       size: '1,500 files (258.7 MiB raw POSIX tarball)',
-      time: '0.068s',
-      verify: '1,500 files extracted directly in-memory'
+      time: '0.109s',
+      verify: '1,500 files extracted in-memory (3.09× vs tar+gzip)'
     },
     {
       workload: 'Nested Archive Recursive Unwrap',
       size: '5,000 nested ZIPs -> 10,000 files (351.6 MiB raw)',
-      time: '1.456s',
-      verify: '10,000 files matched byte-for-byte'
+      time: '0.800s',
+      verify: '10,000 files matched byte-for-byte (21.36× vs 7z)'
     },
     {
       workload: 'Single-File Random Preview (Tail Index vs Solid)',
       size: 'Open + decode pkg_15/mod_14/file_1999.rs from 2,000-file archive',
-      time: '0.003s',
-      verify: 'O(1) binary tail directory + single chunk decode'
+      time: '0.004s',
+      verify: 'O(1) binary tail directory (21.80× vs 7z)'
     },
     {
       workload: '.zipr vs .7z Packing (50% Dedup Corpus)',
       size: '2,000 files (85.7 MiB raw, BLAKE3 dedup + Zstd)',
-      time: '0.110s',
-      verify: '.zipr=209.6 KiB vs .7z=30.8 KiB'
+      time: '0.052s',
+      verify: '.zipr=209.7 KiB vs .7z=31.4 KiB (12.48× vs 7z)'
     },
     {
       workload: '.zipr vs .7z Full Extraction',
       size: '2,000 files (85.7 MiB raw, BLAKE3 verified)',
-      time: '0.140s',
-      verify: '2,000 files + 256-bit BLAKE3 verified'
+      time: '0.093s',
+      verify: '2,000 files + 256-bit BLAKE3 verified (2.86× vs 7z)'
     },
     {
       workload: 'Zero-Copy Mmap .tar Extraction',
       size: '3,000 files (155.3 MiB raw POSIX TAR)',
-      time: '0.127s',
-      verify: '3,000 files extracted directly from mmap'
+      time: '0.076s',
+      verify: '3,000 files extracted from mmap (3.74× vs 7z)'
     }
   ];
 
   const CI_CODEC_SPEEDS = [
-    { codec: 'LZ4',     compLabel: '3626.1 MB/s', compPct: 63.9, decompLabel: '2146.1 MB/s',  decompPct: 10.3, packed: '64.6 KB (0.4%)' },
-    { codec: 'Zstd',    compLabel: '5676.0 MB/s', compPct: 100,  decompLabel: '1855.5 MB/s',  decompPct: 8.9,  packed: '1.6 KB (0.0%)' },
-    { codec: 'Deflate', compLabel: '5622.3 MB/s', compPct: 99.1, decompLabel: '20741.2 MB/s', decompPct: 100,  packed: '111.3 KB (0.7%)' },
-    { codec: 'Brotli',  compLabel: '555.2 MB/s',  compPct: 9.8,  decompLabel: '2269.4 MB/s',  decompPct: 10.9, packed: '94 B (0.0%)' },
-    { codec: 'BZip2',   compLabel: '11.4 MB/s',   compPct: 2.2,  decompLabel: '398.0 MB/s',   decompPct: 2.6,  packed: '8.1 KB (0.0%)' },
-    { codec: 'LZMA2',   compLabel: '153.9 MB/s',  compPct: 2.7,  decompLabel: '397.6 MB/s',   decompPct: 2.6,  packed: '2.6 KB (0.0%)' }
+    { codec: 'LZ4',     compLabel: '2200.3 MB/s', compPct: 53.8, decompLabel: '1409.6 MB/s', decompPct: 63.8, packed: '64.6 KB (0.4%)' },
+    { codec: 'Zstd',    compLabel: '4087.1 MB/s', compPct: 100,  decompLabel: '1924.1 MB/s', decompPct: 87.1, packed: '1.6 KB (0.0%)' },
+    { codec: 'Deflate', compLabel: '2964.9 MB/s', compPct: 72.5, decompLabel: '2210.3 MB/s', decompPct: 100,  packed: '111.3 KB (0.7%)' },
+    { codec: 'Brotli',  compLabel: '362.6 MB/s',  compPct: 8.9,  decompLabel: '1425.4 MB/s', decompPct: 64.5, packed: '94 B (0.0%)' },
+    { codec: 'BZip2',   compLabel: '6.1 MB/s',    compPct: 2.2,  decompLabel: '169.3 MB/s',  decompPct: 7.7,  packed: '8.1 KB (0.0%)' },
+    { codec: 'LZMA2',   compLabel: '86.7 MB/s',   compPct: 2.2,  decompLabel: '282.8 MB/s',  decompPct: 12.8, packed: '2.6 KB (0.0%)' }
   ];
 
   const CI_SAFETY_TESTS = [
@@ -983,7 +983,7 @@
 
       if (relRes.status === 'fulfilled' && relRes.value.ok) {
         const rel = await relRes.value.json();
-        const tag = rel.tag_name || 'v0.1.0';
+        const tag = rel.tag_name || 'v0.2.0';
         document.getElementById('headerTag').textContent = tag;
         document.getElementById('heroVersionBadge').textContent = tag;
         document.getElementById('statRelease').textContent = tag;
