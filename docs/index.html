@@ -28,10 +28,25 @@ section.s{padding:14vh 6vw}
 .z .box{background:var(--pull);color:var(--ink)}
 #win{font-size:clamp(56px,12vw,170px);font-weight:800;font-stretch:75%;line-height:1;margin-top:32px;color:var(--denim)}
 #formats{background:var(--denim);color:var(--cloth);overflow-x:clip}
-#pile{display:flex;flex-wrap:wrap;gap:8px;position:relative;margin-top:32px}
-#pile span{border:2px solid var(--brass);border-radius:6px;padding:6px 14px;transition:transform .7s cubic-bezier(.7,-.3,.2,1.3),background .4s}
-#pile span.id{border-style:dashed;opacity:.7}
-#pile.zip span{background:var(--brass);color:var(--ink);opacity:1}
+#pile{position:relative;margin-top:28px;border-top:1px solid #f1f3ff24}
+.fg{display:grid;grid-template-columns:210px minmax(0,1fr);gap:12px 28px;align-items:baseline;padding:18px 0;border-bottom:1px solid #f1f3ff24;transition:border-color .4s}
+.fg-h{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font:12px/1.3 'Martian Mono',monospace;text-transform:uppercase;letter-spacing:.04em;color:#f1f3ffba;transition:opacity .4s}
+.fg-h b{color:var(--brass);font-weight:400}
+.fc{display:flex;flex-wrap:wrap;gap:8px}
+#pile .chip{font-size:15px;line-height:1.25;border:1px solid #f1f3ff44;background:#10163a40;color:var(--cloth);border-radius:7px;padding:6px 13px;transition:transform .75s cubic-bezier(.65,0,.15,1),background .3s,color .3s,border-color .3s}
+#pile .chip:hover{border-color:var(--brass);background:#10163a80;transform:translateY(-2px)}
+#pile .chip.rw{background:var(--brass);color:var(--ink);border-color:var(--brass);font-weight:700;padding:7px 14px}
+#pile .chip.rw:hover{background:#f3c674;border-color:#f3c674}
+#pile.zip{border-color:transparent}
+#pile.zip .fg{border-color:transparent}
+#pile.zip .fg-h{opacity:0}
+#pile.zip .chip{background:var(--brass);color:var(--ink);border-color:var(--brass);opacity:1}
+.fbar{display:flex;flex-wrap:wrap;align-items:center;gap:14px 22px;margin-top:4px}
+.fleg{display:flex;flex-wrap:wrap;gap:16px;font:12px 'Martian Mono',monospace;color:#f1f3ffba}
+.fleg i{display:inline-flex;align-items:center;gap:7px;font-style:normal}
+.fleg i::before{content:'';width:10px;height:10px;border-radius:3px;border:1px solid #f1f3ff66;background:#10163a55}
+.fleg i.rw::before{background:var(--brass);border-color:var(--brass)}
+@media(max-width:720px){.fg{grid-template-columns:1fr;gap:10px;padding:16px 0}}
 #zb{border-color:var(--cloth)}
 #cli{background:var(--ink);color:var(--cloth)}
 .cmd{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:16px;width:100%;text-align:left;border:0;border-bottom:2px solid #384078;border-radius:0;padding:22px 8px}
@@ -84,12 +99,12 @@ button{border-width:1px;transition:background .35s,color .35s,transform .35s cub
 
 #press{background:#e2e6f8}#ram{border-bottom-width:8px;border-radius:0 0 10px 10px}#blk{background:linear-gradient(160deg,#2e429c,#1b2763);box-shadow:inset 0 1px #fff3,0 22px 30px -20px #10163a}
 .bit{width:10px;height:3px;background:var(--brass)}
-#pile span{border-width:1px;transition:transform .9s cubic-bezier(.65,0,.15,1),background .4s}
+#pile .chip{transition:transform .85s cubic-bezier(.65,0,.15,1),background .35s,border-color .35s}
 dialog{border-width:1px;box-shadow:0 30px 70px -20px #10163a}dialog[open]{animation:pop .4s cubic-bezier(.22,1,.36,1)}@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.97)}}
 .trap code{color:var(--ink);position:relative;justify-self:start}.trap code::after{content:'';position:absolute;left:0;top:50%;width:100%;height:2px;background:var(--pull);transform:scaleX(0);transform-origin:left;transition:transform .5s cubic-bezier(.22,1,.36,1)}
 .trap.caught code::after{transform:scaleX(1)}.trap.caught,.trap:hover{background:#e9654a22}
 @media(max-width:640px){#kb{font-size:0}#kb::after{content:'Jump';font-size:14px}}
-@media(max-width:640px){#tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}#tabs button{flex:none}}#pile span.id{opacity:.85}
+@media(max-width:640px){#tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}#tabs button{flex:none}}
 .track::before{content:'';position:absolute;right:0;top:12px;bottom:0;width:6px;background:repeating-linear-gradient(var(--ink) 0 6px,transparent 6px 12px)}#win{min-height:1em}#note{min-height:3.2em;margin:16px 0}.bidi{display:inline-block;font-size:11px;padding:1px 6px;margin:0 3px;border-radius:4px;background:var(--pull);color:var(--ink);font-weight:700;vertical-align:middle}.dl-meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:12px 24px;font-weight:600}
 </style></head><body>
 <div id="rail" aria-hidden="true"><i></i></div><button id="kb">Jump (Ctrl K)</button>
@@ -105,8 +120,8 @@ dialog{border-width:1px;box-shadow:0 30px 70px -20px #10163a}dialog[open]{animat
 <div class="lane"><div><span id="bl">7-Zip 26.00</span><span id="ts"></span></div><div class="track"><span class="box" id="bs">vs</span></div></div>
 <p id="win" aria-live="polite"></p><p id="note" class="lead"></p><button id="again">Replay</button></section>
 <section class="s" id="formats"><h2>59 formats,<br>one tool</h2>
-<p class="lead">zipR reads and writes 10 of them. The 49 with dashed outlines are extract only.</p>
-<button id="zb">Compress them</button><div id="pile"></div></section>
+<p class="lead">All 59 extract — zero identify-only stubs. The 10 in brass also create archives (for comparison, 7-Zip creates 7).</p>
+<div class="fbar"><button id="zb">Compress them</button><div class="fleg"><i class="rw">Read + Write · 10</i><i>Extract · 49</i></div></div><div id="pile"></div></section>
 <section class="s" id="safe"><h2>Hostile files,<br>caught</h2><p class="lead">Hover a booby-trapped entry to see which zipR guard is there for it.</p><div id="bad"></div><p class="lead" style="margin-top:28px">The native .zipr format encrypts with XChaCha20-Poly1305 and Argon2id keys; .zip and .7z support AES-256.</p></section>
 <section class="s" id="inside"><h2>Seven crates<br>inside</h2><p class="lead">Hover over a crate to open it.</p><div id="crates"></div></section>
 <section class="s" id="cli"><h2>Short commands</h2><p class="lead">Select a line to copy it.</p><div id="cmds"></div></section>
@@ -168,8 +183,41 @@ $('#again').onclick=race;
 B.forEach((b,i)=>{const e=document.createElement('button');e.textContent=b[0];e.setAttribute('aria-pressed',i==0);e.onclick=()=>{cur=i;[...$('#tabs').children].forEach((n,j)=>n.setAttribute('aria-pressed',i==j));e.scrollIntoView({inline:'nearest',block:'nearest'});race()};$('#tabs').append(e)});
 new IntersectionObserver(([e])=>{if(e.isIntersecting&&!seen){seen=true;race()}},{threshold:.5}).observe($('#bs'));
 
-const pile=$('#pile');for(const f of ["Zipr", "7z", "Zip", "Tar", "Xz", "Lzma", "Gzip", "Bzip2", "Zstd", "Brotli", "Lz4", "CompressZ", "Base64", "Split", "Rar4", "Rar5", "Wim", "Cab", "Chm", "MsiCom", "Nsis", "Ar", "Deb", "Rpm", "Cpio", "Arj", "Lzh", "Xar", "Dmg", "Mslz", "Ihex", "Swf", "Flv", "Sparse", "Elf", "Pe", "MachO", "Mub", "Iso", "Udf", "Gpt", "Mbr", "Apm", "Fat", "Ntfs", "Ext", "Hfs", "Apfs", "SquashFs", "CramFs", "Vhd", "Vhdx", "Vdi", "Vmdk", "Qcow2", "Uefi", "Avb", "Lvm", "Lp"]){const s=document.createElement('span');s.textContent=f;s.className=['Zipr','7z','Zip','Tar','Xz','Gzip','Bzip2','Zstd','Brotli','Lz4'].includes(f)?'':'id';pile.append(s)}
-function layoutPile(){const on=pile.classList.contains('zip');[...pile.children].forEach((s,i)=>{s.style.transitionDelay=on?i*8+'ms':'0ms';s.style.transform=on?`translate(${pile.clientWidth/2-s.offsetLeft-s.offsetWidth/2}px,${pile.clientHeight/2-s.offsetTop-s.offsetHeight/2}px) rotate(${(i%7-3)*3}deg)`:''})}$('#zb').onclick=e=>{const on=pile.classList.toggle('zip');layoutPile();e.target.textContent=on?'Extract them':'Compress them'};addEventListener('resize',()=>{if(pile.classList.contains('zip'))layoutPile()});
+const pile=$('#pile');
+const GROUPS=[
+['Read & Write',1,[
+['zipR','zipr'],['7z','7z'],['ZIP','zip, zipx, jar, apk, ipa, whl, docx, xlsx, epub'],['TAR','tar'],
+['GZIP','gz, tgz, svgz'],['Zstd','zst, tzst'],['XZ','xz, txz'],['BZip2','bz2, tbz2, tbz'],
+['Brotli','br'],['LZ4','lz4']]],
+['Archives & Streams',0,[
+['RAR5','rar'],['RAR4','rar'],['Split .001','001'],
+['LZMA','lzma, tlz'],['Unix .Z','z, taz'],['Base64 / PEM','b64, pem']]],
+['Installers & Packages',0,[
+['WIM','wim, swm, esd'],['CAB','cab'],['CHM','chm, chi, chq'],['MSI / OLE','msi, msp, mst, doc, xls, ppt'],
+['NSIS','exe'],['AR','a, ar, lib'],['DEB','deb, udeb'],['RPM','rpm'],['CPIO','cpio'],
+['ARJ','arj'],['LHA / LZH','lzh, lha'],['XAR / pkg','xar, pkg'],['SZDD','dl_, ex_, sy_']]],
+['Disks & Filesystems',0,[
+['ISO-9660','iso'],['UDF','udf, iso'],['DMG','dmg'],['NTFS','ntfs, img'],['FAT12/16/32','fat, img, ima'],
+['EXT2/3/4','ext2, ext3, ext4, img'],['HFS+','hfs, hfsx'],['APFS','apfs'],['SquashFS','sqfs, squashfs, snap'],
+['CramFS','cramfs'],['VHD','vhd'],['VHDX','vhdx'],['VDI','vdi'],['VMDK','vmdk'],['QCOW2','qcow, qcow2'],
+['GPT','gpt, img, raw'],['MBR','mbr, img'],['APM','apm'],['LVM2','lvm'],['Android Sparse','simg, img'],
+['Android LP','super, lp'],['AVB','avb, img'],['UEFI FV','fd, rom, cap']]],
+['Binaries & Media',0,[
+['ELF','elf, so, o'],['PE / COFF','exe, dll, sys, efi'],['Mach-O','dylib, macho'],
+['Universal fat','fat'],['Intel HEX','hex, ihex'],['SWF','swf'],['FLV','flv']]]
+];
+const chips=[];
+for(const[label,isRw,items]of GROUPS){
+const row=document.createElement('div');row.className='fg';
+const h=document.createElement('div');h.className='fg-h';h.innerHTML=`<span>${label}</span><b>${items.length}</b>`;
+const cbox=document.createElement('div');cbox.className='fc';
+for(const[name,ext]of items){const s=document.createElement('span');s.textContent=name;s.className=isRw?'chip rw':'chip';s.title='.'+ext.replaceAll(', ',', .');cbox.append(s);chips.push(s)}
+row.append(h,cbox);pile.append(row)}
+function layoutPile(){const on=pile.classList.contains('zip'),cx=pile.clientWidth/2,cy=pile.clientHeight/2;
+chips.forEach((s,i)=>{s.style.transitionDelay=on?i*6+'ms':'0ms';
+s.style.transform=on?`translate(${cx-s.offsetLeft-s.offsetWidth/2}px,${cy-s.offsetTop-s.offsetHeight/2}px) rotate(${(i%7-3)*2.6}deg)`:''})}
+$('#zb').onclick=e=>{const on=pile.classList.toggle('zip');layoutPile();e.target.textContent=on?'Extract them':'Compress them'};
+addEventListener('resize',()=>{if(pile.classList.contains('zip'))layoutPile()});
 
 for(const[a,d]of[['zipr x archive.zip','Extract here'],['zipr x archive.rar -o ./out','Extract to a folder'],['zipr a ./folder backup.zip','Pack; format follows the extension'],['zipr l archive.7z','List what’s inside'],['zipr t archive.zip','Verify without writing to disk'],['zipr p backup.zipr path/to/file.txt','Preview one file'],['zipr b','Benchmark codecs on your machine']]){
 const e=document.createElement('button');e.className='cmd';e.innerHTML=`<code>${a}</code><span>${d}</span>`;e.onclick=()=>{const ok=()=>{e.lastChild.textContent='Copied';setTimeout(()=>e.lastChild.textContent=d,1200)},fb=()=>{try{const t=document.createElement('textarea');t.value=a;t.style.position='fixed';t.style.opacity='0';document.body.append(t);t.select();const s=document.execCommand('copy');t.remove();s?ok():(e.lastChild.textContent='Select to copy')}catch{e.lastChild.textContent='Select to copy'}};navigator.clipboard&&isSecureContext?navigator.clipboard.writeText(a).then(ok,fb):fb()};$('#cmds').append(e)}
