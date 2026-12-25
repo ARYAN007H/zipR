@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -236,6 +236,84 @@ fn validate_new_vfs_path(raw: &str) -> Result<String> {
         return Err(ZiprError::PathTraversal(PathBuf::from(raw)));
     }
     Ok(norm)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameTargetKind {
+    File,
+    ImplicitDir,
+    ExplicitDir,
+}
+
+#[derive(Default)]
+struct RenameCollisionTracker {
+    entries: HashMap<String, RenameTargetKind>,
+}
+
+impl RenameCollisionTracker {
+    fn insert(&mut self, raw_path: &str, is_dir: bool) -> Result<()> {
+        let path = normalize_vfs_path(raw_path);
+        if path.is_empty() {
+            return Ok(());
+        }
+
+        // Every strict ancestor prefix must be a directory (implicit or explicit), never a file.
+        let mut prefix = path.as_str();
+        while let Some(slash) = prefix.rfind('/') {
+            prefix = &prefix[..slash];
+            match self.entries.get(prefix).copied() {
+                Some(RenameTargetKind::File) => {
+                    return Err(ZiprError::Codec {
+                        codec: "mutate".into(),
+                        message: format!(
+                            "rename collision: '{path}' conflicts with file '{prefix}'"
+                        ),
+                    });
+                }
+                Some(RenameTargetKind::ImplicitDir | RenameTargetKind::ExplicitDir) => {
+                    // Ancestor already marked as a directory; all higher ancestors are too.
+                    break;
+                }
+                None => {
+                    self.entries
+                        .insert(prefix.to_string(), RenameTargetKind::ImplicitDir);
+                }
+            }
+        }
+
+        match (is_dir, self.entries.get(path.as_str()).copied()) {
+            (true, Some(RenameTargetKind::File)) => Err(ZiprError::Codec {
+                codec: "mutate".into(),
+                message: format!(
+                    "rename collision: directory '{path}' conflicts with file '{path}'"
+                ),
+            }),
+            (true, Some(RenameTargetKind::ExplicitDir)) => Err(ZiprError::Codec {
+                codec: "mutate".into(),
+                message: format!("rename collision: duplicate target directory '{path}'"),
+            }),
+            (true, Some(RenameTargetKind::ImplicitDir) | None) => {
+                self.entries.insert(path, RenameTargetKind::ExplicitDir);
+                Ok(())
+            }
+            (false, Some(RenameTargetKind::File)) => Err(ZiprError::Codec {
+                codec: "mutate".into(),
+                message: format!("rename collision: duplicate target entry '{path}'"),
+            }),
+            (false, Some(RenameTargetKind::ImplicitDir | RenameTargetKind::ExplicitDir)) => {
+                Err(ZiprError::Codec {
+                    codec: "mutate".into(),
+                    message: format!(
+                        "rename collision: file '{path}' conflicts with directory '{path}'"
+                    ),
+                })
+            }
+            (false, None) => {
+                self.entries.insert(path, RenameTargetKind::File);
+                Ok(())
+            }
+        }
+    }
 }
 
 fn ensure_safe_rewrite_encryption(
@@ -632,7 +710,6 @@ fn mutate_zip_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
     let mut removed = 0usize;
     let mut renamed = 0usize;
     let mut kept = 0usize;
-    let mut seen_targets: HashSet<String> = HashSet::new();
 
     match op {
         ZipRawOp::Delete(patterns) => {
@@ -651,6 +728,7 @@ fn mutate_zip_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
             }
         }
         ZipRawOp::Rename(pairs) => {
+            let mut seen_targets = RenameCollisionTracker::default();
             for e in &parsed.entries {
                 let mut target_vfs = e.vfs_path.clone();
                 let mut changed = false;
@@ -673,12 +751,7 @@ fn mutate_zip_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
                     target_vfs = validate_new_vfs_path(&target_vfs)?;
                     let _ = sanitize_extract_path(Path::new("."), &target_vfs)?;
                 }
-                if !e.is_dir && !seen_targets.insert(target_vfs.clone()) {
-                    return Err(ZiprError::Codec {
-                        codec: "mutate".into(),
-                        message: format!("rename collision: duplicate target entry '{target_vfs}'"),
-                    });
-                }
+                seen_targets.insert(&target_vfs, e.is_dir)?;
                 let mut out_flags = e.flags & !ZIP_FLAG_DATA_DESCRIPTOR;
                 let out_name = if changed {
                     renamed += 1;
@@ -1153,7 +1226,6 @@ fn mutate_tar_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
     let mut removed = 0usize;
     let mut renamed = 0usize;
     let mut kept = 0usize;
-    let mut seen_targets: HashSet<String> = HashSet::new();
 
     match op {
         ZipRawOp::Delete(patterns) => {
@@ -1172,6 +1244,7 @@ fn mutate_tar_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
             }
         }
         ZipRawOp::Rename(pairs) => {
+            let mut seen_targets = RenameCollisionTracker::default();
             for e in &entries {
                 let mut target_vfs = e.vfs_path.clone();
                 let mut changed = false;
@@ -1194,12 +1267,7 @@ fn mutate_tar_raw(archive_path: &Path, op: ZipRawOp<'_>, start: Instant) -> Resu
                     target_vfs = validate_new_vfs_path(&target_vfs)?;
                     let _ = sanitize_extract_path(Path::new("."), &target_vfs)?;
                 }
-                if !e.is_dir && !seen_targets.insert(target_vfs.clone()) {
-                    return Err(ZiprError::Codec {
-                        codec: "mutate".into(),
-                        message: format!("rename collision: duplicate target entry '{target_vfs}'"),
-                    });
-                }
+                seen_targets.insert(&target_vfs, e.is_dir)?;
                 if changed {
                     renamed += 1;
                 }
@@ -1399,7 +1467,7 @@ pub fn rename_archive_entries(
     ensure_no_symlinks(container.entries())?;
     ensure_safe_rewrite_encryption(&pack_format, container.entries(), opts.password.as_deref())?;
 
-    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_paths = RenameCollisionTracker::default();
     let mut plan: Vec<(&VfsEntry, String)> = Vec::with_capacity(container.entries().len());
     let mut renamed = 0usize;
     let mut kept = 0usize;
@@ -1423,12 +1491,7 @@ pub fn rename_archive_entries(
             }
         }
         let target_vfs = validate_new_vfs_path(&target_vfs)?;
-        if !entry.is_dir && !seen_paths.insert(target_vfs.clone()) {
-            return Err(ZiprError::Codec {
-                codec: "mutate".into(),
-                message: format!("rename collision: duplicate target entry '{target_vfs}'"),
-            });
-        }
+        seen_paths.insert(&target_vfs, entry.is_dir)?;
         if changed {
             renamed += 1;
         }
@@ -1946,5 +2009,287 @@ mod tests {
             b"long-pax-target-content"
         );
         assert!(c.entries().iter().all(|e| e.path != "drop.txt"));
+    }
+
+    fn write_tar_entries(writer: &mut dyn Write, entries: &[(&str, bool, &[u8])]) {
+        let mut builder = tar::Builder::new(writer);
+        for &(name, is_dir, body) in entries {
+            let mut hdr = tar::Header::new_gnu();
+            if is_dir {
+                hdr.set_entry_type(tar::EntryType::Directory);
+                hdr.set_size(0);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, io::empty()).unwrap();
+            } else {
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, body).unwrap();
+            }
+        }
+        builder.finish().unwrap();
+    }
+
+    fn write_test_tar(path: &Path, entries: &[(&str, bool, &[u8])]) {
+        let mut file = fs::File::create(path).unwrap();
+        write_tar_entries(&mut file, entries);
+    }
+
+    fn write_test_tar_gz(path: &Path, entries: &[(&str, bool, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        write_tar_entries(&mut enc, entries);
+        enc.finish().unwrap();
+    }
+
+    fn write_test_zip_files(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for &(name, body) in entries {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(body).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn rename_collision_tracker_handles_dirs_prefixes_and_normalization() {
+        // Explicit dir vs file (both orders, trailing slash normalized)
+        let mut t = RenameCollisionTracker::default();
+        t.insert("dir/", true).unwrap();
+        let err = t.insert("dir", false).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        let mut t = RenameCollisionTracker::default();
+        t.insert("dir", false).unwrap();
+        let err = t.insert("dir/", true).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        // Duplicate explicit dir
+        let mut t = RenameCollisionTracker::default();
+        t.insert("dir/", true).unwrap();
+        let err = t.insert("dir", true).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        // Implicit dir promoted to explicit dir (file listed before its parent dir)
+        let mut t = RenameCollisionTracker::default();
+        t.insert("dir/inside.txt", false).unwrap();
+        t.insert("dir/", true).unwrap();
+
+        // Deep implicit dir vs file (both orders)
+        let mut t = RenameCollisionTracker::default();
+        t.insert("a/b/c/d.txt", false).unwrap();
+        let err = t.insert("a/b", false).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        let mut t = RenameCollisionTracker::default();
+        t.insert("a/b", false).unwrap();
+        let err = t.insert("a/b/c/d.txt", false).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        // Duplicate file and empty untouched path
+        let mut t = RenameCollisionTracker::default();
+        t.insert("", true).unwrap();
+        t.insert("x.txt", false).unwrap();
+        let err = t.insert("x.txt", false).unwrap_err();
+        assert!(err.to_string().contains("collision"), "{err}");
+
+        // Valid subtree rename and case-sensitive distinct names
+        let mut t = RenameCollisionTracker::default();
+        t.insert("new/", true).unwrap();
+        t.insert("new/a.txt", false).unwrap();
+        t.insert("new/sub/", true).unwrap();
+        t.insert("new/sub/b.txt", false).unwrap();
+        t.insert("Dir/", true).unwrap();
+        t.insert("dir", false).unwrap();
+    }
+
+    #[test]
+    fn rename_collision_checks_zip_tar_and_generic_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        fs::create_dir_all(src.join("old/sub")).unwrap();
+        fs::create_dir_all(src.join("other_dir")).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::write(src.join("dir/inside.txt"), b"inside").unwrap();
+        fs::write(src.join("old/sub/nested.txt"), b"nested").unwrap();
+        fs::write(src.join("other_dir/keep.txt"), b"keep").unwrap();
+
+        let reg = ZiprRegistry;
+
+        // 1. Explicit-dir archives across ZIP (raw), TAR (raw), and TAR.GZ (generic).
+        for (ext, format) in [
+            ("zip", PackFormat::Zip(6)),
+            ("tar", PackFormat::Tar),
+            ("tar.gz", PackFormat::TarGz(6)),
+        ] {
+            let arc_path = tmp.path().join(format!("explicit.{ext}"));
+            pack_directory_with_options(&src, &arc_path, format, &PackOptions::default()).unwrap();
+
+            let c = reg.open_path(&arc_path, None).unwrap();
+            assert!(
+                c.entries().iter().any(|e| e.is_dir && e.path == "dir"),
+                "{ext}: expected explicit dir entry"
+            );
+            let before_bytes = fs::read(&arc_path).unwrap();
+
+            for (old_s, new_s) in [
+                ("a.txt", "dir"),
+                ("a.txt", "dir/"),
+                ("dir", "a.txt"),
+                ("dir/inside.txt", "a.txt/child.txt"),
+                ("other_dir", "dir"),
+            ] {
+                let err = rename_archive_entries(
+                    &arc_path,
+                    &[(old_s.into(), new_s.into())],
+                    &MutateOptions::default(),
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("collision"),
+                    "{ext}: {old_s} -> {new_s}: {err}"
+                );
+            }
+
+            // Failed validation must leave destination archive byte-for-byte untouched.
+            assert_eq!(fs::read(&arc_path).unwrap(), before_bytes, "{ext}");
+
+            // Normal subtree rename must succeed and remain cleanly extractable.
+            let ren = rename_archive_entries(
+                &arc_path,
+                &[("old".into(), "new".into())],
+                &MutateOptions::default(),
+            )
+            .unwrap();
+            assert!(ren.renamed_entries >= 2, "{ext}");
+
+            let out_dir = tmp.path().join(format!("out_{ext}"));
+            let c_after = reg.open_path(&arc_path, None).unwrap();
+            c_after
+                .extract_to(&ExtractOptions::new(&out_dir), None)
+                .unwrap();
+            assert_eq!(
+                fs::read(out_dir.join("new/sub/nested.txt")).unwrap(),
+                b"nested",
+                "{ext}"
+            );
+            assert!(!out_dir.join("old").exists(), "{ext}");
+        }
+
+        // 2. Implicit-only directory archives (no explicit dir headers) across ZIP, TAR, TAR.GZ.
+        let implicit_zip_a = tmp.path().join("implicit_a.zip");
+        write_test_zip_files(
+            &implicit_zip_a,
+            &[("a.txt", &b"alpha"[..]), ("dir/inside.txt", &b"inside"[..])],
+        );
+        let implicit_zip_b = tmp.path().join("implicit_b.zip");
+        write_test_zip_files(
+            &implicit_zip_b,
+            &[("dir/inside.txt", &b"inside"[..]), ("a.txt", &b"alpha"[..])],
+        );
+        let implicit_tar_a = tmp.path().join("implicit_a.tar");
+        write_test_tar(
+            &implicit_tar_a,
+            &[
+                ("a.txt", false, &b"alpha"[..]),
+                ("dir/inside.txt", false, &b"inside"[..]),
+            ],
+        );
+        let implicit_tar_b = tmp.path().join("implicit_b.tar");
+        write_test_tar(
+            &implicit_tar_b,
+            &[
+                ("dir/inside.txt", false, &b"inside"[..]),
+                ("a.txt", false, &b"alpha"[..]),
+            ],
+        );
+        let implicit_tgz_a = tmp.path().join("implicit_a.tar.gz");
+        write_test_tar_gz(
+            &implicit_tgz_a,
+            &[
+                ("a.txt", false, &b"alpha"[..]),
+                ("dir/inside.txt", false, &b"inside"[..]),
+            ],
+        );
+        let implicit_tgz_b = tmp.path().join("implicit_b.tar.gz");
+        write_test_tar_gz(
+            &implicit_tgz_b,
+            &[
+                ("dir/inside.txt", false, &b"inside"[..]),
+                ("a.txt", false, &b"alpha"[..]),
+            ],
+        );
+
+        for arc_path in [
+            implicit_zip_a,
+            implicit_zip_b,
+            implicit_tar_a,
+            implicit_tar_b,
+            implicit_tgz_a,
+            implicit_tgz_b,
+        ] {
+            let c = reg.open_path(&arc_path, None).unwrap();
+            assert!(
+                c.entries().iter().all(|e| !e.is_dir),
+                "{}: expected implicit-only dirs",
+                arc_path.display()
+            );
+            let before_bytes = fs::read(&arc_path).unwrap();
+
+            for (old_s, new_s) in [
+                ("a.txt", "dir"),
+                ("dir/inside.txt", "a.txt/child.txt"),
+            ] {
+                let err = rename_archive_entries(
+                    &arc_path,
+                    &[(old_s.into(), new_s.into())],
+                    &MutateOptions::default(),
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("collision"),
+                    "{}: {old_s} -> {new_s}: {err}",
+                    arc_path.display()
+                );
+            }
+            assert_eq!(fs::read(&arc_path).unwrap(), before_bytes);
+        }
+
+        // 3. File listed before its own explicit parent dir must succeed on subtree rename.
+        let ordered_tar = tmp.path().join("ordered.tar");
+        write_test_tar(
+            &ordered_tar,
+            &[
+                ("old/a.txt", false, &b"alpha"[..]),
+                ("old/", true, &b""[..]),
+                ("other.txt", false, &b"other"[..]),
+            ],
+        );
+        let ordered_tgz = tmp.path().join("ordered.tar.gz");
+        write_test_tar_gz(
+            &ordered_tgz,
+            &[
+                ("old/a.txt", false, &b"alpha"[..]),
+                ("old/", true, &b""[..]),
+                ("other.txt", false, &b"other"[..]),
+            ],
+        );
+        for arc_path in [ordered_tar, ordered_tgz] {
+            let ren = rename_archive_entries(
+                &arc_path,
+                &[("old".into(), "new".into())],
+                &MutateOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(ren.renamed_entries, 2);
+            let c = reg.open_path(&arc_path, None).unwrap();
+            let entry = c.entries().iter().find(|e| e.path == "new/a.txt").unwrap();
+            assert_eq!(c.read_entry_bytes(entry.id, None, None).unwrap(), b"alpha");
+        }
     }
 }
