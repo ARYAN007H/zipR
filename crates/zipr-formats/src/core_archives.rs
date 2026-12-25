@@ -327,9 +327,49 @@ impl ArchiveContainer for ZipContainer {
         FormatId::Zip
     }
 
-    /// Parallel zero-disk ZIP integrity check with per-worker decompressor and archive handle.
+    /// Parallel zero-disk ZIP integrity check enforcing `BombLimits::default()` and
+    /// releasing processed mmap pages on large archives.
     fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        self.verify_all_with_limits(password, &BombLimits::default())
+    }
+
+    /// Parallel zero-disk ZIP integrity check with per-worker decompressor, archive handle,
+    /// `BombGuard` enforcement, and `advise_dontneed` mmap page release on large archives.
+    fn verify_all_with_limits(
+        &self,
+        password: Option<&str>,
+        limits: &BombLimits,
+    ) -> Result<(u64, u64)> {
         let bytes = self.source.as_bytes();
+        let bomb_guard = BombGuard::new(*limits);
+
+        // Reject overlapping compressed entry spans (Fifield zip bombs) before verifying.
+        if limits.reject_overlapping_entries {
+            let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.metas.len());
+            for (idx, meta) in self.metas.iter().enumerate() {
+                if self.entries[idx].is_dir || meta.compressed_size == 0 {
+                    continue;
+                }
+                if let Ok(start) = meta.data_start(bytes)
+                    && let Some(end) = start.checked_add(meta.compressed_size)
+                {
+                    spans.push((start, end));
+                }
+            }
+            spans.sort_unstable();
+            let mut max_end = 0usize;
+            for (start, end) in spans {
+                if start < max_end {
+                    return Err(ZiprError::CorruptHeader(
+                        "ZIP archive contains overlapping compressed entry spans (zip bomb detected)"
+                            .into(),
+                    ));
+                }
+                max_end = max_end.max(end);
+            }
+        }
+
+        let drop_archive = should_drop_source_cache(self.source.len(), self.source.len());
         let verified_files = AtomicU64::new(0);
         let verified_bytes = AtomicU64::new(0);
         let entries: Vec<&VfsEntry> = self
@@ -339,13 +379,23 @@ impl ArchiveContainer for ZipContainer {
             .collect();
 
         entries.par_iter().try_for_each_init(
-            || (Decompress::new(false), Vec::<u8>::with_capacity(128 * 1024), None::<ZipArchive<Cursor<SourceBytes>>>),
+            || {
+                (
+                    Decompress::new(false),
+                    Vec::<u8>::with_capacity(128 * 1024),
+                    None::<ZipArchive<Cursor<SourceBytes>>>,
+                )
+            },
             |(dec, scratch, zip_cache), entry| -> Result<()> {
                 let idx = entry.id as usize;
                 let meta = self
                     .metas
                     .get(idx)
                     .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
+
+                bomb_guard.record_file()?;
+                let packed_size = meta.compressed_size as u64;
+                bomb_guard.check_ratio(&entry.path, meta.uncompressed_size as u64, packed_size)?;
 
                 let (len, actual_crc) =
                     if !meta.encrypted && !matches!(meta.method, FastZipMethod::Fallback) {
@@ -359,6 +409,7 @@ impl ArchiveContainer for ZipContainer {
                             ));
                         }
                         let raw = &bytes[data_start..end];
+                        let drop_cache = should_drop_source_cache(self.source.len(), raw.len());
                         match meta.method {
                             FastZipMethod::Store => {
                                 if raw.len() != meta.uncompressed_size {
@@ -369,7 +420,38 @@ impl ArchiveContainer for ZipContainer {
                                         raw.len()
                                     )));
                                 }
-                                (raw.len() as u64, crc32_hash(raw))
+                                let crc = if drop_cache {
+                                    let mut hasher = crc32fast::Hasher::new();
+                                    let chunk_size = 256 * 1024usize;
+                                    let mut dropped = 0usize;
+                                    for (chunk_idx, chunk) in raw.chunks(chunk_size).enumerate() {
+                                        hasher.update(chunk);
+                                        if (chunk_idx + 1).is_multiple_of(16) {
+                                            let end_rel = (chunk_idx + 1)
+                                                .saturating_mul(chunk_size)
+                                                .min(raw.len());
+                                            self.source.advise_dontneed(
+                                                data_start + dropped,
+                                                end_rel - dropped,
+                                            );
+                                            dropped = end_rel;
+                                        }
+                                    }
+                                    if raw.len() > dropped {
+                                        self.source.advise_dontneed(
+                                            data_start + dropped,
+                                            raw.len() - dropped,
+                                        );
+                                    }
+                                    hasher.finalize()
+                                } else {
+                                    let crc = crc32_hash(raw);
+                                    if drop_archive {
+                                        self.source.advise_dontneed(data_start, raw.len());
+                                    }
+                                    crc
+                                };
+                                (raw.len() as u64, crc)
                             }
                             FastZipMethod::Deflate => {
                                 if meta.uncompressed_size <= 2 * 1024 * 1024 {
@@ -379,23 +461,42 @@ impl ArchiveContainer for ZipContainer {
                                         dec,
                                         scratch,
                                     )?;
+                                    if drop_archive {
+                                        self.source.advise_dontneed(data_start, raw.len());
+                                    }
                                     (scratch.len() as u64, crc32_hash(scratch))
                                 } else {
-                                    stream_to_sink_crc32(flate2::read::DeflateDecoder::new(
-                                        Cursor::new(raw),
-                                    ))?
+                                    let res = stream_to_sink_crc32(flate2::read::DeflateDecoder::new(
+                                        AdvisingSliceReader::new(&self.source, data_start, raw),
+                                    ))?;
+                                    if drop_archive && !drop_cache {
+                                        self.source.advise_dontneed(data_start, raw.len());
+                                    }
+                                    res
                                 }
                             }
                             FastZipMethod::Zstd => {
-                                let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw))
-                                    .map_err(|e| ZiprError::Codec {
-                                        codec: "Zstd".into(),
-                                        message: e.to_string(),
-                                    })?;
-                                stream_to_sink_crc32(decoder)?
+                                let decoder = zstd::stream::read::Decoder::new(
+                                    AdvisingSliceReader::new(&self.source, data_start, raw),
+                                )
+                                .map_err(|e| ZiprError::Codec {
+                                    codec: "Zstd".into(),
+                                    message: e.to_string(),
+                                })?;
+                                let res = stream_to_sink_crc32(decoder)?;
+                                if drop_archive && !drop_cache {
+                                    self.source.advise_dontneed(data_start, raw.len());
+                                }
+                                res
                             }
                             FastZipMethod::Bzip2 => {
-                                stream_to_sink_crc32(bzip2::read::BzDecoder::new(Cursor::new(raw)))?
+                                let res = stream_to_sink_crc32(bzip2::read::BzDecoder::new(
+                                    AdvisingSliceReader::new(&self.source, data_start, raw),
+                                ))?;
+                                if drop_archive && !drop_cache {
+                                    self.source.advise_dontneed(data_start, raw.len());
+                                }
+                                res
                             }
                             FastZipMethod::Fallback => unreachable!(),
                         }
@@ -412,7 +513,7 @@ impl ArchiveContainer for ZipContainer {
                                 zip_cache.insert(opened)
                             }
                         };
-                        if meta.encrypted {
+                        let res = if meta.encrypted {
                             let pw = password.ok_or(ZiprError::PasswordRequired)?;
                             let file = archive
                                 .by_index_decrypt(idx, pw.as_bytes())
@@ -424,8 +525,21 @@ impl ArchiveContainer for ZipContainer {
                                 message: e.to_string(),
                             })?;
                             stream_to_sink_crc32(file)?
+                        };
+                        if drop_archive
+                            && meta.lfh_or_data_offset > 0
+                            && let Ok(data_start) = meta.data_start(bytes)
+                            && data_start
+                                .checked_add(meta.compressed_size)
+                                .is_some_and(|e| e <= bytes.len())
+                        {
+                            self.source.advise_dontneed(data_start, meta.compressed_size);
                         }
+                        res
                     };
+
+                bomb_guard.record_bytes(len)?;
+                bomb_guard.check_ratio(&entry.path, len, packed_size)?;
 
                 if let Some(expected_crc) = entry.crc32
                     && actual_crc != expected_crc
@@ -4543,6 +4657,52 @@ mod streaming_write_tests {
             payload.len() as u64
         );
         assert_eq!(comp_out, payload);
+    }
+
+    #[test]
+    fn zip_verify_all_with_limits_enforces_bomb_limits_and_allows_disabled() {
+        let payload = vec![b'Z'; 400_000];
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("bomb.txt", opts).unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip = ZipContainer::open(ArchiveSource::from_bytes("t.zip", zip_buf.into_inner()))
+            .unwrap();
+
+        let ratio_cap = BombLimits {
+            max_compression_ratio: Some(2.0),
+            ratio_check_min_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let err = zip.verify_all_with_limits(None, &ratio_cap).unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+
+        let byte_cap = BombLimits {
+            max_total_bytes: Some(128 * 1024),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        assert!(
+            zip.verify_all_with_limits(None, &byte_cap)
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+
+        let unlimited = BombLimits {
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            zip.verify_all_with_limits(None, &unlimited).unwrap(),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(zip.verify_all(None).unwrap(), (1, payload.len() as u64));
     }
 
     #[test]

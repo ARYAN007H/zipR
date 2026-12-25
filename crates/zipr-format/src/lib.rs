@@ -1978,6 +1978,8 @@ impl ZiprContainer {
             }
             descs.push((cidx, desc));
         }
+        // Logical sum of referenced chunk lengths (may over-count shared deduped chunks
+        // and omit ZDIR/dictionary overhead; ArchiveContainer::archive_size reports bytes on disk).
         entry.packed_size = packed_sum;
         entry.encrypted = any_enc;
         entry.codec = first_codec;
@@ -2245,6 +2247,8 @@ impl ZiprContainer {
                         }
                     }
                 }
+                // Logical sum of referenced chunk lengths (may over-count shared deduped chunks
+                // and omit ZDIR/dictionary overhead; ArchiveContainer::archive_size reports bytes on disk).
                 e.packed_size = packed_sum;
                 e.encrypted = any_enc;
                 e.codec = first_codec;
@@ -2436,6 +2440,25 @@ impl ZiprContainer {
         }
         Ok(arc)
     }
+
+    /// Sums compressed bytes of unique chunks referenced by `meta`.
+    /// Prevents intra-file deduplication from masking high expansion ratios.
+    fn entry_unique_packed_size(&self, meta: &ZiprEntryMeta) -> u64 {
+        if meta.chunk_indices.len() <= 1 {
+            return meta
+                .chunk_indices
+                .first()
+                .and_then(|&cidx| self.dir.chunks.get(cidx as usize))
+                .map_or(0, |ch| ch.packed_len as u64);
+        }
+        let mut indices = meta.chunk_indices.clone();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .filter_map(|cidx| self.dir.chunks.get(cidx as usize))
+            .fold(0u64, |acc, ch| acc.saturating_add(ch.packed_len as u64))
+    }
 }
 
 impl ArchiveContainer for ZiprContainer {
@@ -2451,9 +2474,24 @@ impl ArchiveContainer for ZiprContainer {
         &self.entries
     }
 
-    /// Parallel zero-disk integrity check: verifies every unique chunk's AEAD tag and
-    /// BLAKE3 MAC once, plus every entry's chunk references, length, and file MAC.
+    fn archive_size(&self) -> Option<u64> {
+        Some(self.source.len() as u64)
+    }
+
+    /// Parallel zero-disk integrity check enforcing `BombLimits::default()`, verifying every
+    /// unique chunk's AEAD tag and BLAKE3 MAC once, plus every entry's chunk references,
+    /// length, and file MAC while releasing mmap pages on large archives.
     fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        self.verify_all_with_limits(password, &BombLimits::default())
+    }
+
+    /// Parallel zero-disk integrity check enforcing `limits` (`BombGuard`) and releasing
+    /// processed mmap pages via `advise_dontneed` on large archives.
+    fn verify_all_with_limits(
+        &self,
+        password: Option<&str>,
+        limits: &BombLimits,
+    ) -> Result<(u64, u64)> {
         let needs_key = self.dir.chunks.iter().any(|c| c.encrypted);
         let v1_key = if needs_key && self.v2_subkeys.is_none() {
             let k = self.resolve_v1_key(password)?;
@@ -2465,38 +2503,72 @@ impl ArchiveContainer for ZiprContainer {
             None
         };
 
+        let bomb_guard = BombGuard::new(*limits);
+        // Pre-check entry chunk references, lengths, and BombLimits before decoding any chunk
+        // so bomb archives fail immediately without spending CPU or memory.
+        for meta in &self.dir.entries {
+            if meta.is_dir {
+                continue;
+            }
+            let mut total_avail = 0u64;
+            for &cidx in &meta.chunk_indices {
+                let desc = self
+                    .dir
+                    .chunks
+                    .get(cidx as usize)
+                    .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
+                total_avail = total_avail.saturating_add(desc.raw_len as u64);
+            }
+            if total_avail < meta.size {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR entry '{}' truncated: expected {} bytes, got {}",
+                    meta.path, meta.size, total_avail
+                )));
+            }
+            bomb_guard.record_file()?;
+            bomb_guard.record_bytes(meta.size)?;
+            if limits.max_compression_ratio.is_some()
+                && meta.size >= limits.ratio_check_min_bytes
+            {
+                let unique_packed = self.entry_unique_packed_size(meta);
+                bomb_guard.check_ratio(&meta.path, meta.size, unique_packed)?;
+            }
+        }
+
+        let drop_archive = should_drop_source_cache(self.source.len(), self.source.len());
+
         // 1) Verify every unique chunk once in parallel (authenticates AEAD tag + chunk BLAKE3).
         (0..self.dir.chunks.len()).into_par_iter().try_for_each_init(
-            || self.new_zstd_decompressor(),
-            |zstd_dec, cidx| -> Result<()> {
-                let _ = self.decode_chunk_with(cidx as u32, v1_key.as_ref(), true, zstd_dec)?;
+            || (self.new_zstd_decompressor(), Vec::new()),
+            |(zstd_dec, scratch), cidx| -> Result<()> {
+                let desc = &self.dir.chunks[cidx];
+                if limits.max_compression_ratio.is_some()
+                    && (desc.raw_len as u64) >= limits.ratio_check_min_bytes
+                {
+                    bomb_guard.check_ratio(
+                        &format!("chunk#{cidx}"),
+                        desc.raw_len as u64,
+                        desc.packed_len as u64,
+                    )?;
+                }
+                self.decode_chunk_into(cidx as u32, v1_key.as_ref(), true, zstd_dec, scratch)?;
+                if drop_archive
+                    && let Ok(off) = usize::try_from(desc.offset)
+                {
+                    self.source.advise_dontneed(off, desc.packed_len as usize);
+                }
                 Ok(())
             },
         )?;
 
-        // 2) Verify entry chunk references, lengths, and multi-chunk file-level BLAKE3 MACs.
+        // 2) Verify single-chunk and multi-chunk file-level BLAKE3 MACs.
         let verified_files = AtomicU64::new(0);
         let verified_bytes = AtomicU64::new(0);
         self.dir.entries.par_iter().try_for_each_init(
-            || self.new_zstd_decompressor(),
-            |zstd_dec, meta| -> Result<()> {
+            || (self.new_zstd_decompressor(), Vec::new()),
+            |(zstd_dec, scratch), meta| -> Result<()> {
                 if meta.is_dir {
                     return Ok(());
-                }
-                let mut total_avail = 0u64;
-                for &cidx in &meta.chunk_indices {
-                    let desc = self
-                        .dir
-                        .chunks
-                        .get(cidx as usize)
-                        .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
-                    total_avail = total_avail.saturating_add(desc.raw_len as u64);
-                }
-                if total_avail < meta.size {
-                    return Err(ZiprError::CorruptHeader(format!(
-                        "zipR entry '{}' truncated: expected {} bytes, got {}",
-                        meta.path, meta.size, total_avail
-                    )));
                 }
                 if meta.chunk_indices.len() == 1 {
                     let desc = &self.dir.chunks[meta.chunk_indices[0] as usize];
@@ -2514,15 +2586,22 @@ impl ArchiveContainer for ZiprContainer {
                         if rem == 0 {
                             break;
                         }
-                        let chunk = self.decode_chunk_with(
+                        self.decode_chunk_into(
                             cidx,
                             v1_key.as_ref(),
                             false,
                             zstd_dec,
+                            scratch,
                         )?;
-                        let take = rem.min(chunk.len() as u64) as usize;
-                        hasher.update(&chunk[..take]);
+                        let take = rem.min(scratch.len() as u64) as usize;
+                        hasher.update(&scratch[..take]);
                         rem -= take as u64;
+                        if drop_archive
+                            && let Some(desc) = self.dir.chunks.get(cidx as usize)
+                            && let Ok(off) = usize::try_from(desc.offset)
+                        {
+                            self.source.advise_dontneed(off, desc.packed_len as usize);
+                        }
                     }
                     if *hasher.finalize().as_bytes() != meta.file_blake3 {
                         return Err(ZiprError::ChecksumMismatch {
@@ -2630,11 +2709,13 @@ impl ArchiveContainer for ZiprContainer {
 
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
-        let packed_size = self
-            .entries
-            .get(entry_id as usize)
-            .map(|e| e.packed_size)
-            .unwrap_or(0);
+        let packed_size = if limits.max_compression_ratio.is_some()
+            && meta.size >= limits.ratio_check_min_bytes
+        {
+            self.entry_unique_packed_size(meta)
+        } else {
+            0
+        };
         let large_archive = should_drop_source_cache(self.source.len(), meta.size as usize);
         let mut zstd_dec = self.new_zstd_decompressor();
         let mut scratch = Vec::new();
@@ -2830,7 +2911,13 @@ impl ArchiveContainer for ZiprContainer {
                 None
             };
             // Pre-check expansion ratio before opening any destination file so bomb entries leave 0 files.
-            bomb_guard.check_ratio(&entry.path, meta.size, entry.packed_size)?;
+            let guard_limits = bomb_guard.limits();
+            if guard_limits.max_compression_ratio.is_some()
+                && meta.size >= guard_limits.ratio_check_min_bytes
+            {
+                let unique_packed = self.entry_unique_packed_size(meta);
+                bomb_guard.check_ratio(&entry.path, meta.size, unique_packed)?;
+            }
             #[cfg_attr(not(unix), allow(unused_variables))]
             let Some(opened) =
                 open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
@@ -3703,5 +3790,220 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(d_v2, multi_chunk);
+    }
+
+    #[test]
+    fn verify_all_enforces_bomb_limits_and_unique_packed_ratio() {
+        let base_tmp = unique_temp_dir("verify_bomb");
+        fs::create_dir_all(&base_tmp).unwrap();
+
+        // 1) Highly compressible single-file archive (1 MiB of zeros, 64 KiB chunks).
+        let zero_payload = vec![0u8; 1024 * 1024];
+        let zero_bytes = encode_zipr_bytes(
+            &[ZiprInputFile {
+                vfs_path: "zeros.log".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: zero_payload.clone(),
+            }],
+            &ZiprPackOptions {
+                chunk_size: 64 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let zero_c =
+            ZiprContainer::open(ArchiveSource::from_bytes("zeros.zipr", zero_bytes.clone()))
+                .unwrap();
+
+        let strict_limits = BombLimits {
+            max_compression_ratio: Some(250.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let err = zero_c
+            .verify_all_with_limits(None, &strict_limits)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("decompression bomb"), "unexpected err: {msg}");
+        assert!(msg.contains("--max-ratio 0"), "missing hint: {msg}");
+
+        let mut ext_opts = ExtractOptions::new(base_tmp.join("out_zero"));
+        ext_opts.bomb_limits = strict_limits;
+        let ext_err = zero_c.extract_to(&ext_opts, None).unwrap_err();
+        assert!(
+            ext_err.to_string().contains("decompression bomb"),
+            "extract_to mismatch: {ext_err}"
+        );
+
+        let unlimited = BombLimits {
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            zero_c.verify_all_with_limits(None, &unlimited).unwrap(),
+            (1, zero_payload.len() as u64)
+        );
+
+        let byte_cap = BombLimits {
+            max_total_bytes: Some(256 * 1024),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        assert!(
+            zero_c
+                .verify_all_with_limits(None, &byte_cap)
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+
+        // 2) Intra-file incompressible dedup bomb: 16 identical pseudo-random 64 KiB blocks.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut block = vec![0u8; 64 * 1024];
+        for b in &mut block {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            *b = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+        let mut dedup_payload = Vec::with_capacity(block.len() * 16);
+        for _ in 0..16 {
+            dedup_payload.extend_from_slice(&block);
+        }
+        let dedup_bytes = encode_zipr_bytes(
+            &[ZiprInputFile {
+                vfs_path: "dedup_bomb.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: dedup_payload.clone(),
+            }],
+            &ZiprPackOptions {
+                chunk_size: 64 * 1024,
+                deduplicate: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dedup_c =
+            ZiprContainer::open(ArchiveSource::from_bytes("dedup.zipr", dedup_bytes.clone()))
+                .unwrap();
+        assert_eq!(dedup_c.dir.chunks.len(), 1);
+        assert!(dedup_c.entries()[0].packed_size > 15 * 64 * 1024);
+        assert!(dedup_c.entry_unique_packed_size(&dedup_c.dir.entries[0]) < 70 * 1024);
+
+        let dedup_limits = BombLimits {
+            max_compression_ratio: Some(10.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        assert!(
+            dedup_c
+                .verify_all_with_limits(None, &dedup_limits)
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        let mut dedup_ext = ExtractOptions::new(base_tmp.join("out_dedup"));
+        dedup_ext.bomb_limits = dedup_limits;
+        assert!(
+            dedup_c
+                .extract_to(&dedup_ext, None)
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        assert_eq!(
+            dedup_c.verify_all_with_limits(None, &unlimited).unwrap(),
+            (1, dedup_payload.len() as u64)
+        );
+
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn archive_size_and_stats_total_packed_match_container_bytes() {
+        // 1) Deduped single file: stats().total_packed must not over-report shared chunk refs.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut block = vec![0u8; 64 * 1024];
+        for b in &mut block {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            *b = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+        let mut repeated = Vec::with_capacity(block.len() * 8);
+        for _ in 0..8 {
+            repeated.extend_from_slice(&block);
+        }
+        let dedup_bytes = encode_zipr_bytes(
+            &[ZiprInputFile {
+                vfs_path: "rep.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: repeated,
+            }],
+            &ZiprPackOptions {
+                chunk_size: 64 * 1024,
+                deduplicate: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dedup_c =
+            ZiprContainer::open(ArchiveSource::from_bytes("rep.zipr", dedup_bytes.clone()))
+                .unwrap();
+        assert_eq!(dedup_c.archive_size(), Some(dedup_bytes.len() as u64));
+        assert_eq!(dedup_c.stats().total_packed, dedup_bytes.len() as u64);
+        assert!(dedup_c.stats().total_packed < dedup_c.entries()[0].packed_size);
+
+        // 2) Many small files (with Zstd dictionary overhead when trained): must include ZDIR/dict bytes.
+        let many_inputs: Vec<ZiprInputFile> = (0..120)
+            .map(|i| ZiprInputFile {
+                vfs_path: format!("logs/service_{i:03}.jsonl"),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: format!(
+                    "{{\"ts\":\"2026-01-01T00:00:{:02}Z\",\"service\":\"telemetry-ingest\",\"level\":\"info\",\"req_id\":\"{:08x}\",\"status\":200,\"msg\":\"accepted event batch\"}}\n",
+                    i % 60,
+                    (i as u32).wrapping_mul(2654435761u32)
+                )
+                .repeat(24)
+                .into_bytes(),
+            })
+            .collect();
+        let dict_bytes = encode_zipr_bytes(
+            &many_inputs,
+            &ZiprPackOptions {
+                codec: CodecId::Zstd,
+                use_zstd_dict: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dict_c =
+            ZiprContainer::open(ArchiveSource::from_bytes("logs.zipr", dict_bytes.clone()))
+                .unwrap();
+        let entry_packed_sum: u64 = dict_c
+            .entries()
+            .iter()
+            .filter(|e| !e.is_dir)
+            .fold(0u64, |acc, e| acc.saturating_add(e.packed_size));
+        assert_eq!(dict_c.archive_size(), Some(dict_bytes.len() as u64));
+        assert_eq!(dict_c.stats().total_packed, dict_bytes.len() as u64);
+        assert!(dict_c.stats().total_packed > entry_packed_sum);
+
+        // 3) Empty archive edge case.
+        let empty_bytes = encode_zipr_bytes(&[], &ZiprPackOptions::default()).unwrap();
+        let empty_c =
+            ZiprContainer::open(ArchiveSource::from_bytes("empty.zipr", empty_bytes.clone()))
+                .unwrap();
+        assert_eq!(empty_c.archive_size(), Some(empty_bytes.len() as u64));
+        assert_eq!(empty_c.stats().total_packed, empty_bytes.len() as u64);
+        assert_eq!(empty_c.verify_all(None).unwrap(), (0, 0));
     }
 }
