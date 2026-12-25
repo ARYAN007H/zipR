@@ -63,9 +63,19 @@ const FREQ_VALUE_TABLE: [i8; 32] = [
     1, -1,
 ];
 
-const V1_HEADER_SIZE: usize = 744;
+const V1_HEADER_SIZE: usize =
+    50 + (ENCODE_L_SYMBOLS + ENCODE_M_SYMBOLS + ENCODE_D_SYMBOLS + ENCODE_LITERAL_SYMBOLS) * 2;
 const V2_HEADER_FIXED_SIZE: usize = 32;
 const MAX_MATCHES_PER_BLOCK: usize = 1 << 20;
+
+/// Read a little-endian `u16` with bounds checking.
+#[inline]
+fn read_u16_le(b: &[u8], off: usize) -> Result<u16> {
+    let s = b
+        .get(off..off.checked_add(2).ok_or_else(err_trunc)?)
+        .ok_or_else(err_trunc)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
 
 /// Read a little-endian `u32` with bounds checking.
 #[inline]
@@ -295,29 +305,39 @@ struct FseInStream<'a> {
 
 impl<'a> FseInStream<'a> {
     fn new(data: &'a [u8], initial_bits: i32) -> Result<Self> {
+        if !(-7..=0).contains(&initial_bits) {
+            return Err(err_msg(format!(
+                "invalid FSE initial_bits {initial_bits} (expected -7..=0)"
+            )));
+        }
         let mut s = Self {
             data,
             pos: data.len(),
             accum: 0,
             accum_nbits: 0,
         };
-        if s.pos >= 8 {
+        if initial_bits != 0 {
+            if s.pos < 8 {
+                return Err(err_trunc());
+            }
             s.pos -= 8;
             s.accum = read_u64_le(s.data, s.pos)?;
-            s.accum_nbits = initial_bits + 56;
-        } else if s.pos >= 4 {
-            s.pos -= 4;
-            s.accum = read_u32_le(s.data, s.pos)? as u64;
-            s.accum_nbits = initial_bits + 24;
+            s.accum_nbits = initial_bits + 64;
         } else {
+            if s.pos < 7 {
+                return Err(err_trunc());
+            }
+            s.pos -= 7;
+            let tail = s.data.get(s.pos..s.pos + 7).ok_or_else(err_trunc)?;
             let mut val = 0u64;
-            for (i, &b) in s.data.iter().enumerate() {
+            for (i, &b) in tail.iter().enumerate() {
                 val |= (b as u64) << (i * 8);
             }
-            let total = (s.data.len() as i32) * 8;
-            s.pos = 0;
             s.accum = val;
-            s.accum_nbits = (total - 8 + initial_bits).max(0);
+            s.accum_nbits = 56;
+        }
+        if (s.accum >> (s.accum_nbits as u32)) != 0 {
+            return Err(err_msg("invalid FSE initial padding bits"));
         }
         Ok(s)
     }
@@ -335,8 +355,8 @@ impl<'a> FseInStream<'a> {
             let n = nbytes as usize;
             self.pos -= n;
             let mut chunk = 0u64;
-            for i in 0..n {
-                chunk |= (self.data[self.pos + i] as u64) << (i * 8);
+            for (i, &b) in self.data[self.pos..self.pos + n].iter().enumerate() {
+                chunk |= (b as u64) << (i * 8);
             }
             self.accum = (self.accum << (n * 8)) | chunk;
             self.accum_nbits += nbytes * 8;
@@ -355,7 +375,10 @@ impl<'a> FseInStream<'a> {
             return Err(err_trunc());
         }
         self.accum_nbits -= nbits as i32;
-        Ok(((self.accum >> (self.accum_nbits as u32)) & ((1u64 << nbits) - 1)) as u32)
+        let rem = self.accum_nbits as u32;
+        let result = ((self.accum >> rem) & ((1u64 << nbits) - 1)) as u32;
+        self.accum &= (1u64 << rem) - 1;
+        Ok(result)
     }
 }
 
@@ -521,15 +544,15 @@ fn decode_fse_v1_block(
         n_lmd_payload_bytes: read_u32_le(h, 24)? as usize,
         literal_bits: read_u32_le(h, 28)? as i32,
         literal_state: [
-            u16::from_le_bytes([h[32], h[33]]),
-            u16::from_le_bytes([h[34], h[35]]),
-            u16::from_le_bytes([h[36], h[37]]),
-            u16::from_le_bytes([h[38], h[39]]),
+            read_u16_le(h, 32)?,
+            read_u16_le(h, 34)?,
+            read_u16_le(h, 36)?,
+            read_u16_le(h, 38)?,
         ],
         lmd_bits: read_u32_le(h, 40)? as i32,
-        l_state: u16::from_le_bytes([h[44], h[45]]),
-        m_state: u16::from_le_bytes([h[46], h[47]]),
-        d_state: u16::from_le_bytes([h[48], h[49]]),
+        l_state: read_u16_le(h, 44)?,
+        m_state: read_u16_le(h, 46)?,
+        d_state: read_u16_le(h, 48)?,
         l_freq: [0u16; ENCODE_L_SYMBOLS],
         m_freq: [0u16; ENCODE_M_SYMBOLS],
         d_freq: [0u16; ENCODE_D_SYMBOLS],
@@ -538,19 +561,19 @@ fn decode_fse_v1_block(
 
     let mut cursor = 50usize;
     for slot in &mut hdr.l_freq {
-        *slot = u16::from_le_bytes([h[cursor], h[cursor + 1]]);
+        *slot = read_u16_le(h, cursor)?;
         cursor += 2;
     }
     for slot in &mut hdr.m_freq {
-        *slot = u16::from_le_bytes([h[cursor], h[cursor + 1]]);
+        *slot = read_u16_le(h, cursor)?;
         cursor += 2;
     }
     for slot in &mut hdr.d_freq {
-        *slot = u16::from_le_bytes([h[cursor], h[cursor + 1]]);
+        *slot = read_u16_le(h, cursor)?;
         cursor += 2;
     }
     for slot in &mut hdr.literal_freq {
-        *slot = u16::from_le_bytes([h[cursor], h[cursor + 1]]);
+        *slot = read_u16_le(h, cursor)?;
         cursor += 2;
     }
 
@@ -783,15 +806,8 @@ fn decode_fse_payload(
         }
     }
 
-    // Flush any remaining trailing literals.
-    if lit_cursor < hdr.n_literals {
-        let rem = hdr.n_literals - lit_cursor;
-        if out.len().saturating_add(rem) > block_target {
-            return Err(err_msg("LZFSE trailing literals exceed block size"));
-        }
-        out.extend_from_slice(&literals[lit_cursor..hdr.n_literals]);
-    }
-
+    // Encoder pads n_literals up to a multiple of 4 with trailing 0x00 bytes;
+    // stop after n_matches commands without emitting unreferenced tail padding.
     Ok(lmd_end)
 }
 
@@ -856,5 +872,171 @@ mod tests {
         // Invalid LZVN back-reference beyond output start must error cleanly.
         let bad_lzvn = [0x62, 0x76, 0x78, 0x6E, 4, 0, 0, 0, 2, 0, 0, 0, 0xF4, 0x06];
         assert!(decompress_lzfse(&bad_lzvn, 1024).is_err());
+    }
+
+    #[test]
+    fn lzfse_bvx1_zero_and_truncated_headers_error_without_panic() {
+        assert_eq!(V1_HEADER_SIZE, 770);
+
+        let mut buf_1024 = vec![0u8; 1024];
+        buf_1024[..4].copy_from_slice(MAGIC_V1);
+        assert!(decompress_lzfse(&buf_1024, 4096).is_err());
+
+        let mut buf_769 = vec![0u8; 769];
+        buf_769[..4].copy_from_slice(MAGIC_V1);
+        assert!(decompress_lzfse(&buf_769, 4096).is_err());
+
+        let mut buf_770 = vec![0u8; V1_HEADER_SIZE];
+        buf_770[..4].copy_from_slice(MAGIC_V1);
+        assert!(decompress_lzfse(&buf_770, 4096).is_err());
+
+        // Header of exactly 770 bytes with valid frequency tables but no payloads.
+        let mut buf_770_valid_freq = vec![0u8; V1_HEADER_SIZE];
+        buf_770_valid_freq[..4].copy_from_slice(MAGIC_V1);
+        buf_770_valid_freq[50..52].copy_from_slice(&(ENCODE_L_STATES as u16).to_le_bytes());
+        buf_770_valid_freq[90..92].copy_from_slice(&(ENCODE_M_STATES as u16).to_le_bytes());
+        buf_770_valid_freq[130..132].copy_from_slice(&(ENCODE_D_STATES as u16).to_le_bytes());
+        buf_770_valid_freq[258..260].copy_from_slice(&(ENCODE_LITERAL_STATES as u16).to_le_bytes());
+        assert!(decompress_lzfse(&buf_770_valid_freq, 4096).is_err());
+    }
+
+    #[test]
+    fn lzfse_fse_in_stream_init_boundaries() {
+        let data7 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        assert!(FseInStream::new(&data7[..6], 0).is_err());
+
+        let mut s7 = FseInStream::new(&data7, 0).unwrap();
+        assert_eq!(s7.pos, 0);
+        assert_eq!(s7.accum_nbits, 56);
+        assert_eq!(s7.accum, 0x0077_6655_4433_2211);
+        assert_eq!(s7.pull(8).unwrap(), 0x77);
+        assert_eq!(s7.accum, 0x0000_6655_4433_2211);
+
+        let data8 = [0xAAu8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let mut s8 = FseInStream::new(&data8, 0).unwrap();
+        assert_eq!(s8.pos, 1);
+        assert_eq!(s8.accum_nbits, 56);
+        assert_eq!(s8.accum, 0x0077_6655_4433_2211);
+        assert_eq!(s8.pull(8).unwrap(), 0x77);
+        s8.flush();
+        assert_eq!(s8.pos, 0);
+        assert_eq!(s8.accum_nbits, 56);
+        assert_eq!(s8.accum, 0x0066_5544_3322_11AA);
+
+        // Nonzero initial_bits require 8 bytes and zeroed upper padding bits.
+        let mut ok_neg1 = data8;
+        ok_neg1[7] = 0x7F;
+        assert!(FseInStream::new(&ok_neg1[..7], -1).is_err());
+        let s_neg1 = FseInStream::new(&ok_neg1, -1).unwrap();
+        assert_eq!(s_neg1.pos, 0);
+        assert_eq!(s_neg1.accum_nbits, 63);
+        let mut bad_neg1 = data8;
+        bad_neg1[7] = 0x80;
+        assert!(FseInStream::new(&bad_neg1, -1).is_err());
+
+        let mut ok_neg7 = data8;
+        ok_neg7[7] = 0x01;
+        let s_neg7 = FseInStream::new(&ok_neg7, -7).unwrap();
+        assert_eq!(s_neg7.pos, 0);
+        assert_eq!(s_neg7.accum_nbits, 57);
+        let mut bad_neg7 = data8;
+        bad_neg7[7] = 0x02;
+        assert!(FseInStream::new(&bad_neg7, -7).is_err());
+
+        assert!(FseInStream::new(&data8, -8).is_err());
+        assert!(FseInStream::new(&data8, 1).is_err());
+        assert!(FseInStream::new(&data8, i32::MIN).is_err());
+    }
+
+    #[test]
+    fn lzfse_bvx1_valid_stream_with_unaligned_literals_roundtrip() {
+        // Plaintext: b"ABCDEABCDE!\xff" (12 bytes)
+        // Commands: (L=5, M=5, D=5), (L=2, M=0, D=0)
+        // n_literals = 7 (not divisible by 4; stream encodes 8 with trailing 0x00 pad).
+        // Uses literal symbol 0xFF so literal_freq[255] at header bytes 768..770 is exercised.
+        let lit_payload = [0u8, 0, 0, 0, 0, 0, 0, 0, 105, 111, 41];
+        let lmd_payload = [0u8, 0, 0, 0, 0, 0, 0, 0, 15];
+        let expected = b"ABCDEABCDE!\xff";
+
+        let mut hdr = [0u8; V1_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(MAGIC_V1);
+        hdr[4..8].copy_from_slice(&(expected.len() as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&((lit_payload.len() + lmd_payload.len()) as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&7u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&2u32.to_le_bytes());
+        hdr[20..24].copy_from_slice(&(lit_payload.len() as u32).to_le_bytes());
+        hdr[24..28].copy_from_slice(&(lmd_payload.len() as u32).to_le_bytes());
+        hdr[28..32].copy_from_slice(&(-2i32).to_le_bytes());
+        hdr[32..34].copy_from_slice(&352u16.to_le_bytes());
+        hdr[34..36].copy_from_slice(&399u16.to_le_bytes());
+        hdr[36..38].copy_from_slice(&626u16.to_le_bytes());
+        hdr[38..40].copy_from_slice(&771u16.to_le_bytes());
+        hdr[40..44].copy_from_slice(&(-4i32).to_le_bytes());
+        hdr[44..46].copy_from_slice(&53u16.to_le_bytes());
+        hdr[46..48].copy_from_slice(&58u16.to_le_bytes());
+        hdr[48..50].copy_from_slice(&233u16.to_le_bytes());
+
+        // l_freq[2]=20, l_freq[5]=44 (sum=64)
+        hdr[50 + 2 * 2..50 + 2 * 2 + 2].copy_from_slice(&20u16.to_le_bytes());
+        hdr[50 + 5 * 2..50 + 5 * 2 + 2].copy_from_slice(&44u16.to_le_bytes());
+        // m_freq[0]=24, m_freq[5]=40 (sum=64)
+        hdr[90..92].copy_from_slice(&24u16.to_le_bytes());
+        hdr[90 + 5 * 2..90 + 5 * 2 + 2].copy_from_slice(&40u16.to_le_bytes());
+        // d_freq[0]=100, d_freq[4]=156 (sum=256)
+        hdr[130..132].copy_from_slice(&100u16.to_le_bytes());
+        hdr[130 + 4 * 2..130 + 4 * 2 + 2].copy_from_slice(&156u16.to_le_bytes());
+        // literal_freq summing to 1024, including index 255 at bytes 768..770
+        for (sym, freq) in [
+            (0usize, 128u16),
+            (b'!' as usize, 120),
+            (0xFF, 120),
+            (b'A' as usize, 136),
+            (b'B' as usize, 130),
+            (b'C' as usize, 130),
+            (b'D' as usize, 130),
+            (b'E' as usize, 130),
+        ] {
+            let off = 258 + sym * 2;
+            hdr[off..off + 2].copy_from_slice(&freq.to_le_bytes());
+        }
+
+        let mut stream =
+            Vec::with_capacity(V1_HEADER_SIZE + lit_payload.len() + lmd_payload.len() + 4);
+        stream.extend_from_slice(&hdr);
+        stream.extend_from_slice(&lit_payload);
+        stream.extend_from_slice(&lmd_payload);
+        stream.extend_from_slice(MAGIC_EOS);
+
+        assert_eq!(decompress_lzfse(&stream, expected.len()).unwrap(), expected);
+    }
+
+    #[test]
+    fn lzfse_bvx2_valid_stream_with_padding_literals_roundtrip() {
+        // Plaintext: b"ABCDEABCDE" (10 bytes), literal_bits=-7, lmd_bits=-4, header_size=140.
+        // Commands: (L=5, M=5, D=5), (L=0, M=0, D=0).
+        // Stream encodes b"ABCDE\0\0\0" with hdr.n_literals=8 so lit_cursor=5 < n_literals=8
+        // when out.len() == block_target (reproduces encoder 0x00 trailing padding literals).
+        let mut stream = vec![
+            0x62, 0x76, 0x78, 0x32, 0x0A, 0x00, 0x00, 0x00, 0x08, 0x00, 0xB0, 0x00,
+            0x00, 0x02, 0x00, 0x00, 0x94, 0x2D, 0xC7, 0x65, 0xBB, 0x09, 0x00, 0x30,
+            0x8C, 0x00, 0x00, 0x00, 0x34, 0xE4, 0x70, 0x0E, 0xC7, 0x00, 0x4F, 0x01,
+            0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x3C,
+            0x13, 0xC0, 0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3C, 0x45, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xCF, 0xC7, 0xE3, 0xF1, 0x78, 0x3C, 0x1E, 0x8F, 0x07, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xDF, 0x2E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x0D, 0x62, 0x76, 0x78, 0x24,
+        ];
+        let expected = b"ABCDEABCDE";
+        assert_eq!(decompress_lzfse(&stream, expected.len()).unwrap(), expected);
+
+        // Also verify n_literals=5 (not divisible by 4) decodes identically.
+        stream[8] = 5;
+        assert_eq!(decompress_lzfse(&stream, expected.len()).unwrap(), expected);
     }
 }
