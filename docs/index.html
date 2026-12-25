@@ -1,785 +1,207 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="dark">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>zipR — Lightweight Archive Manager in Rust</title>
-  <meta name="description" content="zipR is a lightweight archive manager written in Rust by ARYAN007H. Native SIMD codecs, zero-copy mmap extraction, and compile-time memory safety." />
-
-  <!-- Unified architectural grotesque (Plus Jakarta Sans) + IBM Plex Mono strictly for paths, bytes & commands -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-
-  <!-- Tailwind CSS for responsive layout & structural spacing -->
-  <script src="https://cdn.tailwindcss.com"></script>
-
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem('zipr_theme_mode');
-        if (saved === 'light' || saved === 'dark') {
-          document.documentElement.setAttribute('data-theme', saved);
-        }
-      } catch (e) {}
-    })();
-  </script>
-
-  <link rel="stylesheet" href="./styles.css" />
-</head>
-<body>
-
-  <!-- Subtle 2D Cutting-Mat Coordinate Grid -->
-  <div class="cutting-mat-bg" aria-hidden="true"></div>
-
-  <!-- ========================================================================
-       SOLID ARCHITECTURAL HEADER WITH CREATIVE DARK (PINE) ↔ LIGHT (ORANGE) TOGGLE
-       ======================================================================== -->
-  <header class="site-header">
-    <div class="max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 h-16 flex items-center justify-between gap-3">
-      <a href="#folio-hero" class="flex items-baseline gap-2.5 shrink-0">
-        <span class="font-helvetica font-bold text-[1.4rem] leading-none tracking-[-0.045em] t-ink">zip<span class="t-accent">R</span></span>
-        <span id="headerTag" class="font-mono-code text-[11px] t-muted">v0.2.0</span>
-      </a>
-
-      <!-- Center Nav with Gliding 2D Active Underline -->
-      <nav aria-label="Page sections" class="hidden lg:flex h-full items-center">
-        <div id="navTrack" class="nav-track text-[13px] font-medium">
-          <a href="#folio-hero" data-nav="folio-hero" class="nav-item active">01 Folio</a>
-          <a href="#benchmarks" data-nav="benchmarks" class="nav-item">02 Benchmarks</a>
-          <a href="#sequence" data-nav="sequence" class="nav-item">03 Sequence</a>
-          <a href="#ledger" data-nav="ledger" class="nav-item">04 Footprint</a>
-          <a href="#acquire" data-nav="acquire" class="nav-item">05 Source</a>
-          <span id="navSlider" class="nav-slider" aria-hidden="true"></span>
-        </div>
-      </nav>
-
-      <!-- Right Controls: Creative Pine Dark ↔ White/Orange Light Toggle + Repo Link -->
-      <div class="flex items-center gap-3 sm:gap-4 shrink-0">
-        <button id="themeToggleBtn" type="button" class="theme-toggle-btn" aria-label="Switch between Pine Dark Mode and White & Orange Light Mode" title="Switch theme (Press T)">
-          <span class="theme-orb-track" aria-hidden="true">
-            <span class="theme-orb-icon"></span>
-          </span>
-          <span id="themeToggleLabel" class="font-mono-code text-[10px] font-semibold tracking-[0.04em]">DARK</span>
-        </button>
-
-        <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer" class="font-mono-code text-xs font-medium t-ink hover:opacity-75 transition-opacity flex items-center gap-1 py-2">
-          <span class="hidden sm:inline">ARYAN007H/zipR</span>
-          <span class="sm:hidden">GitHub</span>
-          <span class="arrow-shift" aria-hidden="true">↗</span>
-        </a>
-      </div>
-    </div>
-
-    <!-- Razor-Thin Scroll Progress Ruler -->
-    <div id="scrollProgressBar" class="scroll-progress-bar" aria-hidden="true"></div>
-  </header>
-
-  <main class="relative z-10">
-
-    <!-- ======================================================================
-         SECTION 01 — THE FOLIO HERO (SPATIAL 2D ARCHIVE FOLD STAGE)
-         ====================================================================== -->
-    <section id="folio-hero" class="min-h-[100svh] max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 pt-24 pb-12 flex flex-col justify-between">
-
-      <!-- Top Folio Index Line -->
-      <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b b-line font-mono-code text-[11px] t-muted surface-transition">
-        <span>FOLIO 01 — ARCHIVE MANAGER</span>
-        <span>ENGINE / <span id="heroLang" class="t-ink">RUST</span></span>
-        <span class="hidden sm:inline">RELEASE / <span id="heroDate" class="t-accent">DEC 2026</span></span>
-      </div>
-
-      <!-- Main Asymmetric 12-Col Hero Grid -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-10 items-center my-auto py-8 sm:py-10">
-
-        <!-- Left Column: Monumental Helvetica Typography & Actions (Cols 1-6) -->
-        <div class="lg:col-span-6">
-          <h1 class="font-helvetica font-bold text-[clamp(4.8rem,13.5vw,9.8rem)] leading-[1.05] tracking-[-0.055em] t-ink">
-            <span class="hero-word-mask"><span class="hero-word-inner">zip</span></span><span class="hero-word-mask"><span class="hero-word-inner t-accent" style="transition-delay: 95ms;">R</span></span>
-          </h1>
-
-          <p id="heroLead" class="curtain-reveal in-view mt-5 text-xl sm:text-2xl lg:text-[1.65rem] font-semibold leading-[1.32] tracking-[-0.02em] t-ink max-w-xl" style="transition-delay: 130ms;">
-            A lightweight archive manager written in Rust. Built to fold, inspect, and pack files cleanly with native SIMD speed and zero runtime weight.
-          </p>
-
-          <p class="mt-4 text-sm sm:text-[0.95rem] leading-relaxed t-sec max-w-lg">
-            No bloated desktop runtimes, no background updaters, and no legacy memory pitfalls. Just a lean open-source archive utility compiled directly to machine code.
-          </p>
-
-          <!-- Primary Hardware-Grade Actions -->
-          <div class="mt-8 flex flex-wrap items-center gap-3">
-            <a href="#acquire" class="btn-accent px-6 py-3.5 text-sm">
-              <span>Build zipR</span>
-              <span id="heroVersionBadge" class="font-mono-code text-xs opacity-80">v0.2.0</span>
-            </a>
-            <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer" class="btn-surface px-6 py-3.5 text-sm">
-              <span>View on GitHub</span>
-              <span class="arrow-shift" aria-hidden="true">↗</span>
-            </a>
-          </div>
-
-          <!-- Quiet Factual Metadata Strip -->
-          <div class="mt-9 pt-5 border-t b-line grid grid-cols-3 gap-4 max-w-md font-mono-code surface-transition">
-            <div>
-              <div class="text-[10px] t-muted">LANGUAGE</div>
-              <div id="statLang" class="text-sm font-semibold t-ink mt-0.5">Rust</div>
-            </div>
-            <div>
-              <div class="text-[10px] t-muted">LATEST</div>
-              <div id="statRelease" class="text-sm font-semibold t-accent mt-0.5">v0.2.0</div>
-            </div>
-            <div>
-              <div class="text-[10px] t-muted">STARS</div>
-              <div id="statStars" class="text-sm font-semibold t-ink mt-0.5">0</div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Right Column: Interactive 2D Archive Fold Stage (Signature Animation #1) -->
-        <div class="lg:col-span-6">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-3 font-mono-code text-[11px]">
-            <div class="flex items-center gap-2.5">
-              <span class="t-muted">SPECIMEN STAGE</span>
-              <span id="foldStateLabel" class="t-accent font-semibold">UNFOLDED — 5 SHEETS</span>
-            </div>
-            <button id="toggleFoldBtn" type="button" class="t-ink hover:opacity-75 font-semibold underline underline-offset-4 transition-opacity cursor-pointer py-1" style="text-decoration-color: var(--accent);">
-              Fold Archive
-            </button>
-          </div>
-
-          <!-- 2D Cutting Mat & Spatial File Sheets -->
-          <div id="foldStage" class="fold-stage" aria-label="Interactive 2D Archive Fold specimen">
-            <span class="mat-crosshair top-3.5 left-3.5"></span>
-            <span class="mat-crosshair top-3.5 right-3.5"></span>
-            <span class="mat-crosshair bottom-3.5 left-3.5"></span>
-            <span class="mat-crosshair bottom-3.5 right-3.5"></span>
-
-            <div class="absolute inset-y-6 left-1/2 w-px bg-line opacity-70 pointer-events-none"></div>
-            <div class="absolute inset-x-6 top-1/2 h-px bg-line opacity-70 pointer-events-none"></div>
-
-            <div id="foldPulseFrame" class="fold-pulse-frame" aria-hidden="true"></div>
-
-            <!-- 5 Physical 2D Archival File Sheets -->
-            <article class="file-sheet sheet-surface" data-sheet="0" tabindex="0">
-              <div class="flex items-center justify-between font-mono-code text-[10px] sheet-meta-surface">
-                <span>SHEET 01 / CONFIG</span>
-                <span>0.8 KB</span>
-              </div>
-              <div class="mt-2 font-mono-code text-sm font-semibold t-ink">Cargo.toml</div>
-              <div class="sheet-crease"></div>
-              <div class="font-mono-code text-[11px] t-sec-accent">edition = "2024" · opt-level = 3</div>
-            </article>
-
-            <article class="file-sheet" data-sheet="1" tabindex="0">
-              <div class="flex items-center justify-between font-mono-code text-[10px] sheet-meta-paper">
-                <span>SHEET 02 / SOURCE</span>
-                <span>6.4 KB</span>
-              </div>
-              <div class="mt-2 font-mono-code text-sm font-semibold t-paper-ink">src/main.rs</div>
-              <div class="sheet-crease"></div>
-              <div class="font-mono-code text-[11px] sheet-meta-paper">fn main() -&gt; io::Result&lt;()&gt;</div>
-            </article>
-
-            <article class="file-sheet sheet-accent" data-sheet="2" tabindex="0">
-              <div class="flex items-center justify-between font-mono-code text-[10px] sheet-meta-accent">
-                <span>SHEET 03 / CORE</span>
-                <span>14.2 KB</span>
-              </div>
-              <div class="mt-2 font-mono-code text-sm font-semibold">src/archive.rs</div>
-              <div class="sheet-crease"></div>
-              <div class="font-mono-code text-[11px] sheet-meta-accent">Zero-copy mmap · BLAKE3 dedup</div>
-            </article>
-
-            <article class="file-sheet sheet-surface" data-sheet="3" tabindex="0">
-              <div class="flex items-center justify-between font-mono-code text-[10px] sheet-meta-surface">
-                <span>SHEET 04 / DOCS</span>
-                <span>2.1 KB</span>
-              </div>
-              <div class="mt-2 font-mono-code text-sm font-semibold t-ink">README.md</div>
-              <div class="sheet-crease"></div>
-              <div class="font-mono-code text-[11px] t-accent">ARYAN007H/zipR · v0.2.0</div>
-            </article>
-
-            <article class="file-sheet" data-sheet="4" tabindex="0">
-              <div class="flex items-center justify-between font-mono-code text-[10px] sheet-meta-paper">
-                <span>SHEET 05 / LICENSE</span>
-                <span>1.1 KB</span>
-              </div>
-              <div class="mt-2 font-mono-code text-sm font-semibold t-paper-ink">LICENSE</div>
-              <div class="sheet-crease"></div>
-              <div class="font-mono-code text-[11px] sheet-meta-paper">Open source · Auditable</div>
-            </article>
-
-            <!-- Sealed Archive Sleeve -->
-            <div class="archive-seal-band" aria-hidden="true">
-              <div class="flex items-center justify-between font-mono-code text-[10px] t-accent">
-                <span>ARCHIVE SEALED</span>
-                <span>5 FILES PACKED</span>
-              </div>
-              <div class="mt-2.5 flex items-baseline justify-between gap-2">
-                <span class="font-mono-code text-lg font-semibold t-ink">release.zipr</span>
-                <span class="font-mono-code text-xs t-sec-accent">24.6 KB → 8.9 KB</span>
-              </div>
-              <div class="mt-3 pt-2.5 border-t b-line flex items-center justify-between font-mono-code text-[10px] t-sec">
-                <span>RATIO 0.36×</span>
-                <span>BLAKE3 VERIFIED</span>
-              </div>
-            </div>
-
-            <!-- Bottom Helper Legend Inside Stage -->
-            <div class="absolute bottom-3.5 left-4 right-4 flex items-center justify-between font-mono-code text-[10px] t-muted pointer-events-none">
-              <span id="stageHint">CLICK ANY SHEET TO INSPECT · SCROLL TO FOLD</span>
-              <span id="stageByteSum" class="t-sec">24.6 KB RAW</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Subtle Scroll Cue Footer -->
-      <div class="flex items-center justify-between pt-4 border-t b-line font-mono-code text-[11px] t-muted surface-transition">
-        <span>01 / 05 — PRESS T FOR PINE DARK / ORANGE LIGHT</span>
-        <a href="#benchmarks" class="t-accent hover:underline underline-offset-4">Continue ↓</a>
-      </div>
-    </section>
-
-    <!-- ======================================================================
-         SECTION 02 — AUTOMATED CI BENCHMARKS (VERBATIM RUN #51638651097 DATA)
-         ====================================================================== -->
-    <section id="benchmarks" class="max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 py-24 sm:py-32">
-
-      <div class="h-px w-full bg-line curtain-wipe-x mb-14"></div>
-
-      <!-- Top 4-Column Architectural CI Metric Strip -->
-      <div class="ci-kpi-strip grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 lg:divide-x b-line mb-16 sm:mb-20">
-        <div class="ci-kpi-cell sm:border-r lg:border-r-0 sm:border-b lg:border-b-0 b-line">
-          <div class="font-helvetica font-bold text-3xl sm:text-[2.15rem] tracking-[-0.045em] leading-none t-ink" data-kpi-count="5.85" data-kpi-decimals="2" data-kpi-suffix=" GiB/s">5.85 GiB/s</div>
-          <div class="mt-2.5 text-sm font-semibold t-ink">1 GB .tar extraction</div>
-          <div class="mt-1 font-mono-code text-[11px] t-muted">0.171s · 16 shards (2.34× vs 7z)</div>
-        </div>
-
-        <div class="ci-kpi-cell sm:border-b lg:border-b-0 b-line">
-          <div class="font-helvetica font-bold text-3xl sm:text-[2.15rem] tracking-[-0.045em] leading-none t-ink" data-kpi-count="1.41" data-kpi-decimals="2" data-kpi-suffix=" GiB/s">1.41 GiB/s</div>
-          <div class="mt-2.5 text-sm font-semibold t-ink">1 GB .zip extraction</div>
-          <div class="mt-1 font-mono-code text-[11px] t-muted">0.708s · CRC32 verified (5.94× vs 7z)</div>
-        </div>
-
-        <div class="ci-kpi-cell sm:border-r lg:border-r-0 b-line">
-          <div class="font-helvetica font-bold text-3xl sm:text-[2.15rem] tracking-[-0.045em] leading-none t-ink" data-kpi-count="0.118" data-kpi-decimals="3" data-kpi-suffix="s">0.118s</div>
-          <div class="mt-2.5 text-sm font-semibold t-ink">Pack 3,000 files to .zip</div>
-          <div class="mt-1 font-mono-code text-[11px] t-muted">155.3 MiB raw (14.98× vs 7z)</div>
-        </div>
-
-        <div class="ci-kpi-cell">
-          <div class="font-helvetica font-bold text-3xl sm:text-[2.15rem] tracking-[-0.045em] leading-none t-accent" data-kpi-count="2.9" data-kpi-decimals="1" data-kpi-suffix=" ms">2.9 ms</div>
-          <div class="mt-2.5 text-sm font-semibold t-ink">Indexed file lookup</div>
-          <div class="mt-1 font-mono-code text-[11px] t-muted">2,800-file solid archive (759.93× vs 7z)</div>
-        </div>
-      </div>
-
-      <!-- Heading + Raw CI Runner Link -->
-      <div class="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
-        <div class="max-w-2xl">
-          <div class="font-mono-code text-xs t-accent font-medium mb-3">02 / BENCHMARKS</div>
-          <h2 class="curtain-reveal text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] leading-[1.1] t-ink">
-            Measured in automated CI.
-          </h2>
-          <p class="mt-3.5 text-sm sm:text-base leading-relaxed t-sec max-w-xl">
-            Every elapsed time and throughput figure below comes verbatim from <span class="font-semibold t-ink">zipR v0.2.0</span> CI run <span class="font-mono-code t-ink">#51638651097</span> on an AMD EPYC 7763 (4-vCPU) Linux runner.
-          </p>
-        </div>
-
-        <a href="https://github.com/ARYAN007H/zipR/actions/runs/51638651097" target="_blank" rel="noopener noreferrer" class="font-mono-code text-xs font-medium t-ink hover:opacity-75 transition-opacity inline-flex items-center gap-1.5 pb-1 border-b b-strong self-start md:self-end">
-          <span>View raw CI run</span>
-          <span class="arrow-shift" aria-hidden="true">↗</span>
-        </a>
-      </div>
-
-      <!-- Gliding Underline Category Switcher -->
-      <div id="benchTablist" class="bench-tabbar mb-6" role="tablist" aria-label="CI benchmark views">
-        <button type="button" class="bench-tab active" data-bench="throughput" role="tab" aria-selected="true">Throughput</button>
-        <button type="button" class="bench-tab" data-bench="all-tests" role="tab" aria-selected="false">All 9 tests</button>
-        <button type="button" class="bench-tab" data-bench="codecs" role="tab" aria-selected="false">Codec speeds</button>
-        <button type="button" class="bench-tab" data-bench="safety" role="tab" aria-selected="false">Safety &amp; limits</button>
-        <span id="benchPillBg" class="bench-tab-underline" aria-hidden="true"></span>
-      </div>
-
-      <!-- Framed 2D CI Specimen Plate -->
-      <div class="bench-specimen-frame">
-        <div id="benchPanelStage" class="bench-panel-stage">
-
-          <!-- VIEW 1: THROUGHPUT (2×2 CI SPECIMEN CARDS) -->
-          <div data-bench-panel="throughput" class="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
-            <article class="ci-metric-card">
-              <div>
-                <div class="flex items-start justify-between gap-3">
-                  <h3 class="text-sm sm:text-[0.95rem] font-bold tracking-[-0.015em] t-ink">1.00 GiB .zip Sustained Extraction (Deflate)</h3>
-                  <span class="font-mono-code text-[10px] t-muted shrink-0">01</span>
-                </div>
-                <p class="mt-1 font-mono-code text-[11px] t-muted">16 × 64 MiB shards (1,024 MiB raw, archive 284.7 MiB)</p>
-              </div>
-              <div class="mt-6">
-                <div class="font-helvetica font-bold text-3xl sm:text-[2.2rem] tracking-[-0.04em] leading-none t-accent" data-ci-num="1446.7" data-ci-dec="1" data-ci-unit=" MiB/s">1446.7 MiB/s</div>
-                <div class="ci-meter-track mt-4">
-                  <div class="ci-meter-fill" data-ci-bar="24"></div>
-                </div>
-                <div class="mt-3 font-mono-code text-[11px] t-sec">0.708s elapsed · 16 files / 1,073,741,824 B + CRC32 verified (5.94× vs 7z)</div>
-              </div>
-            </article>
-
-            <article class="ci-metric-card">
-              <div>
-                <div class="flex items-start justify-between gap-3">
-                  <h3 class="text-sm sm:text-[0.95rem] font-bold tracking-[-0.015em] t-ink">1.00 GiB .tar Sustained Extraction (POSIX TAR)</h3>
-                  <span class="font-mono-code text-[10px] t-muted shrink-0">02</span>
-                </div>
-                <p class="mt-1 font-mono-code text-[11px] t-muted">16 × 64 MiB shards (1,024 MiB raw, archive 1024.0 MiB)</p>
-              </div>
-              <div class="mt-6">
-                <div class="font-helvetica font-bold text-3xl sm:text-[2.2rem] tracking-[-0.04em] leading-none t-accent" data-ci-num="5993.1" data-ci-dec="1" data-ci-unit=" MiB/s">5993.1 MiB/s</div>
-                <div class="ci-meter-track mt-4">
-                  <div class="ci-meter-fill" data-ci-bar="100"></div>
-                </div>
-                <div class="mt-3 font-mono-code text-[11px] t-sec">0.171s elapsed · 16 files / 1,073,741,824 B extracted cleanly (2.34× vs 7z)</div>
-              </div>
-            </article>
-
-            <article class="ci-metric-card">
-              <div>
-                <div class="flex items-start justify-between gap-3">
-                  <h3 class="text-sm sm:text-[0.95rem] font-bold tracking-[-0.015em] t-ink">Mainstream .zip Extraction</h3>
-                  <span class="font-mono-code text-[10px] t-muted shrink-0">03</span>
-                </div>
-                <p class="mt-1 font-mono-code text-[11px] t-muted">400 Deflate files (293.1 MiB raw)</p>
-              </div>
-              <div class="mt-6">
-                <div class="font-helvetica font-bold text-3xl sm:text-[2.2rem] tracking-[-0.04em] leading-none t-accent" data-ci-num="3531" data-ci-dec="0" data-ci-unit=" MiB/s">3531 MiB/s</div>
-                <div class="ci-meter-track mt-4">
-                  <div class="ci-meter-fill" data-ci-bar="59"></div>
-                </div>
-                <div class="mt-3 font-mono-code text-[11px] t-sec">0.083s elapsed · 400 files + CRC32 checksums verified (4.42× vs 7z)</div>
-              </div>
-            </article>
-
-            <article class="ci-metric-card">
-              <div>
-                <div class="flex items-start justify-between gap-3">
-                  <h3 class="text-sm sm:text-[0.95rem] font-bold tracking-[-0.015em] t-ink">Clean-Room RAR5 Extraction</h3>
-                  <span class="font-mono-code text-[10px] t-muted shrink-0">04</span>
-                </div>
-                <p class="mt-1 font-mono-code text-[11px] t-muted">300 files (210.2 MiB raw, Compressed RAR5 (-ma5 -m3))</p>
-              </div>
-              <div class="mt-6">
-                <div class="font-helvetica font-bold text-3xl sm:text-[2.2rem] tracking-[-0.04em] leading-none t-accent" data-ci-num="3754" data-ci-dec="0" data-ci-unit=" MiB/s">3754 MiB/s</div>
-                <div class="ci-meter-track mt-4">
-                  <div class="ci-meter-fill" data-ci-bar="63"></div>
-                </div>
-                <div class="mt-3 font-mono-code text-[11px] t-sec">0.056s elapsed · 300 files + CRC32/BLAKE2sp verified (4.17× vs unrar)</div>
-              </div>
-            </article>
-          </div>
-
-          <!-- VIEW 2: ALL 9 TESTS (VERBATIM 9-ROW CI BENCHMARK LEDGER) -->
-          <div data-bench-panel="all-tests" class="hidden">
-            <div class="overflow-x-auto">
-              <div class="min-w-[760px]">
-                <div class="grid grid-cols-12 gap-4 pb-3 border-b b-line font-mono-code text-[10px] t-muted px-2">
-                  <span class="col-span-4">WORKLOAD</span>
-                  <span class="col-span-4">SIZE / FILES</span>
-                  <span class="col-span-1 text-right">ZIPR TIME</span>
-                  <span class="col-span-3 pl-3">VERIFICATION</span>
-                </div>
-                <div id="ciAllTestsList"></div>
-              </div>
-            </div>
-            <div class="mt-5 pt-4 border-t b-line font-mono-code text-[11px] t-muted">
-              Command examples: <span class="t-ink font-medium">zipr extract</span>, <span class="t-ink font-medium">zipr pack -f zip</span>, and <span class="t-ink font-medium">zipr preview</span>. See the raw CI receipt for full run logs.
-            </div>
-          </div>
-
-          <!-- VIEW 3: CODEC SPEEDS (DUAL-BAR NATIVE SIMD BENCHMARK TABLE) -->
-          <div data-bench-panel="codecs" class="hidden">
-            <div class="overflow-x-auto">
-              <div class="min-w-[680px]">
-                <div class="grid grid-cols-12 gap-5 pb-3 border-b b-line font-mono-code text-[10px] t-muted px-2">
-                  <span class="col-span-2">CODEC</span>
-                  <span class="col-span-4">COMPRESS (MB/S)</span>
-                  <span class="col-span-4">DECOMPRESS (MB/S)</span>
-                  <span class="col-span-2 text-right">16 MIB PACKED</span>
-                </div>
-                <div id="ciCodecsList"></div>
-              </div>
-            </div>
-            <div class="mt-5 pt-4 border-t b-line font-mono-code text-[11px] t-muted">
-              Measured on a 16 MiB payload using native SIMD codecs built directly into zipR.
-            </div>
-          </div>
-
-          <!-- VIEW 4: SAFETY & LIMITS (VERBATIM 9-ROW SECURITY & CORRECTNESS SUITE) -->
-          <div data-bench-panel="safety" class="hidden">
-            <div class="overflow-x-auto">
-              <div class="min-w-[660px]">
-                <div class="grid grid-cols-12 gap-4 pb-3 border-b b-line font-mono-code text-[10px] t-muted px-2">
-                  <span class="col-span-2">RESULT</span>
-                  <span class="col-span-4">SAFETY TEST</span>
-                  <span class="col-span-6">VERIFIED BEHAVIOR</span>
-                </div>
-                <div id="ciSafetyList"></div>
-              </div>
-            </div>
-            <div class="mt-5 pt-4 border-t b-line text-xs leading-relaxed t-sec">
-              <span class="font-semibold t-ink">Physical limits:</span> On this AMD EPYC 7763 64-Core Processor (4-vCPU) runner, OS process startup takes <span class="font-mono-code t-ink">1.089 ms</span> minimum and measured 1.00 GiB <span class="font-mono-code t-ink">.tar</span> throughput reached <span class="font-mono-code t-accent font-semibold">5.85 GiB/s</span>. Single-stream gzip (RFC 1952) cannot be split across cores.
-            </div>
-          </div>
-
-        </div>
-      </div>
-    </section>
-
-    <!-- ======================================================================
-         SECTION 03 — THE FOLDING SEQUENCE (STICKY 2D PIPELINE CHOREOGRAPHY)
-         ====================================================================== -->
-    <section id="sequence" class="max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 py-24 sm:py-32">
-
-      <div class="h-px w-full bg-line curtain-wipe-x mb-14"></div>
-
-      <div class="max-w-2xl mb-14 sm:mb-16">
-        <div class="font-mono-code text-xs t-accent font-medium mb-3">03 / THE SEQUENCE</div>
-        <h2 class="curtain-reveal text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] leading-[1.1] t-ink">
-          Three disciplined stages from raw directory to compact archive.
-        </h2>
-      </div>
-
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
-
-        <!-- Left: Scroll/Click-Driven Phase Steps (Cols 1-5) -->
-        <div class="lg:col-span-5 space-y-12 lg:py-4">
-          <div class="phase-card active" data-phase-trigger="1" tabindex="0">
-            <div class="font-mono-code text-[11px] t-accent mb-2">PHASE 01 — INDEX</div>
-            <h3 class="text-xl sm:text-2xl font-bold tracking-[-0.02em] t-ink">
-              Zero-copy mapping without overhead.
-            </h3>
-            <p class="mt-2.5 text-sm sm:text-[0.95rem] leading-relaxed t-sec">
-              zipR maps file entries directly against operating system metadata and mmap buffers—recording paths, permissions, and exact byte lengths without loading unnecessary runtime layers.
-            </p>
-          </div>
-
-          <div class="phase-card" data-phase-trigger="2" tabindex="0">
-            <div class="font-mono-code text-[11px] t-accent mb-2">PHASE 02 — FOLD</div>
-            <h3 class="text-xl sm:text-2xl font-bold tracking-[-0.02em] t-ink">
-              Parallel SIMD codecs guarded by Rust ownership.
-            </h3>
-            <p class="mt-2.5 text-sm sm:text-[0.95rem] leading-relaxed t-sec">
-              Instead of unpredictable garbage-collection spikes or unsafe manual pointer math, file streams pass through deterministic parallel Deflate, Zstd, LZ4, and BLAKE3 dedup pipelines.
-            </p>
-          </div>
-
-          <div class="phase-card" data-phase-trigger="3" tabindex="0">
-            <div class="font-mono-code text-[11px] t-accent mb-2">PHASE 03 — SEAL</div>
-            <h3 class="text-xl sm:text-2xl font-bold tracking-[-0.02em] t-ink">
-              One verified archive, zero leftover friction.
-            </h3>
-            <p class="mt-2.5 text-sm sm:text-[0.95rem] leading-relaxed t-sec">
-              Tail directories close cleanly, CRC32 and 256-bit BLAKE3 checksums lock in, and Zip Slip traversal checks guarantee every extraction stays safely inside its target boundary.
-            </p>
-          </div>
-        </div>
-
-        <!-- Right: Sticky 2D Blueprint Visualizer (Cols 6-12) -->
-        <div class="lg:col-span-7 lg:sticky lg:top-24">
-          <div class="flex items-center justify-between mb-3 font-mono-code text-[11px]">
-            <span class="t-muted">2D PIPELINE SCHEMATIC</span>
-            <div class="flex items-center gap-1.5">
-              <button type="button" data-phase-btn="1" class="phase-btn active">01</button>
-              <button type="button" data-phase-btn="2" class="phase-btn">02</button>
-              <button type="button" data-phase-btn="3" class="phase-btn">03</button>
-            </div>
-          </div>
-
-          <!-- Clean Flex-Column Blueprint Frame -->
-          <div id="blueprintFrame" class="blueprint-frame" data-phase="1">
-            <!-- Dedicated Top Status Bar (Never Overlapped) -->
-            <div class="shrink-0 h-11 px-6 border-b b-line flex items-center justify-between font-mono-code text-[10px]">
-              <span id="bpStatusText" class="t-accent font-semibold">STAGE 01 · INDEXING 4 FILE ENTRIES</span>
-              <span id="bpMetricText" class="t-sec-accent">ZERO-COPY METADATA</span>
-            </div>
-
-            <!-- Dedicated Inner Spatial Canvas -->
-            <div class="relative flex-1 overflow-hidden">
-              <!-- Animated 2D Stream Nodes -->
-              <div id="bpNode0" class="bp-node" style="top: 24px;">
-                <span class="font-mono-code text-xs t-ink font-medium truncate">src/main.rs</span>
-                <span class="font-mono-code text-[11px] t-sec shrink-0">6,412 B</span>
-              </div>
-
-              <div id="bpNode1" class="bp-node" style="top: 94px;">
-                <span class="font-mono-code text-xs t-ink font-medium truncate">src/archive.rs</span>
-                <span class="font-mono-code text-[11px] t-sec shrink-0">14,208 B</span>
-              </div>
-
-              <div id="bpNode2" class="bp-node" style="top: 164px;">
-                <span class="font-mono-code text-xs t-ink font-medium truncate">Cargo.toml</span>
-                <span class="font-mono-code text-[11px] t-sec shrink-0">842 B</span>
-              </div>
-
-              <div id="bpNode3" class="bp-node" style="top: 234px;">
-                <span class="font-mono-code text-xs t-ink font-medium truncate">README.md</span>
-                <span class="font-mono-code text-[11px] t-sec shrink-0">2,140 B</span>
-              </div>
-
-              <!-- Phase 03 Sealed Archive Artifact (Clip-Path Curtain Wipe Strictly Inside Canvas) -->
-              <div class="bp-seal-overlay">
-                <div class="flex items-center justify-between pb-3.5 border-b b-paper-line font-mono-code text-[10px]">
-                  <span class="t-paper-muted">SEALED ARCHIVE OUTPUT</span>
-                  <span class="t-paper-ink font-semibold">CRC32 + BLAKE3 VERIFIED</span>
-                </div>
-
-                <div class="my-auto py-3">
-                  <div class="font-mono-code text-[11px] t-paper-muted mb-1">OUTPUT ARTIFACT</div>
-                  <div class="text-2xl sm:text-3xl font-extrabold tracking-[-0.03em] t-paper-ink">zipR-bundle.zipr</div>
-                  <div class="mt-4 pt-3.5 border-t b-paper-line grid grid-cols-3 gap-4 font-mono-code">
-                    <div>
-                      <div class="text-[10px] t-paper-muted">ENTRIES</div>
-                      <div class="text-xs font-semibold t-paper-ink mt-0.5">4 Files</div>
-                    </div>
-                    <div>
-                      <div class="text-[10px] t-paper-muted">LOOKUP</div>
-                      <div class="text-xs font-semibold t-paper-ink mt-0.5">O(1) Tail</div>
-                    </div>
-                    <div>
-                      <div class="text-[10px] t-paper-muted">MEMORY</div>
-                      <div class="text-xs font-semibold t-paper-ink mt-0.5">Zero GC</div>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="flex items-center justify-between pt-3.5 border-t b-paper-line font-mono-code text-[10px] t-paper-muted">
-                  <span>RUST OWNERSHIP GUARANTEED</span>
-                  <span>EXIT CODE 0</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ======================================================================
-         SECTION 04 — CONTRAST ARCHIVAL PAPER FOLIO INSERT (FOOTPRINT & RUST)
-         ====================================================================== -->
-    <section id="ledger" class="max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 py-14 sm:py-20">
-      <div class="paper-folio p-7 sm:p-12 lg:p-16">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
-
-          <!-- Left Architectural Thesis (Cols 1-6) -->
-          <div class="lg:col-span-6">
-            <div class="font-mono-code text-[11px] t-paper-muted mb-3">04 / ARCHITECTURAL FOOTPRINT</div>
-            <h2 class="curtain-reveal text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] leading-[1.08] t-paper-ink">
-              Why Rust changes how an archive tool feels.
-            </h2>
-            <p class="mt-5 text-sm sm:text-base leading-relaxed t-paper-muted max-w-lg">
-              Archive utilities sit at the boundary between untrusted files and your filesystem. Compiling zipR to a single native binary eliminates interpreter startup, delivers 0.825 ms OS cold launch, and closes entire classes of memory bugs before release.
-            </p>
-
-            <!-- Live Cargo.toml Crate Hydration -->
-            <div class="mt-8 pt-6 border-t b-paper-line">
-              <div class="font-mono-code text-[10px] t-paper-muted mb-3">DETECTED CRATE MANIFEST (CARGO.TOML)</div>
-              <div id="cargoCratesList" class="flex flex-wrap gap-2 font-mono-code text-xs">
-                <span class="crate-pill">rust-std</span>
-                <span class="crate-pill">native-simd</span>
-                <span class="crate-pill">cargo-release</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Right 2D Architectural Comparison Bars (Cols 7-12) -->
-          <div class="lg:col-span-6 space-y-7 lg:pt-2">
-            <div class="pb-6 border-b b-paper-line">
-              <div class="flex items-baseline justify-between font-mono-code text-xs mb-2.5">
-                <span class="font-semibold t-paper-ink">zipR (Native Rust Binary)</span>
-                <span class="t-paper-muted">0.825 ms cold launch · Zero VM</span>
-              </div>
-              <div class="h-3.5 w-full bg-paper-soft rounded overflow-hidden">
-                <div class="h-full w-[12%] bg-paper-ink rounded curtain-wipe-x"></div>
-              </div>
-              <p class="mt-2.5 text-xs t-paper-muted">
-                Compiles straight to target instructions with predictable memory ceilings and native SIMD acceleration.
-              </p>
-            </div>
-
-            <div class="pb-6 border-b b-paper-line">
-              <div class="flex items-baseline justify-between font-mono-code text-xs mb-2.5">
-                <span class="font-semibold t-paper-ink">Managed Runtime Utilities (JVM / Python)</span>
-                <span class="t-paper-muted">Runtime + GC overhead</span>
-              </div>
-              <div class="h-3.5 w-full bg-paper-soft rounded overflow-hidden">
-                <div class="h-full w-[58%] bg-paper-ink opacity-50 rounded curtain-wipe-x"></div>
-              </div>
-            </div>
-
-            <div>
-              <div class="flex items-baseline justify-between font-mono-code text-xs mb-2.5">
-                <span class="font-semibold t-paper-ink">Bundled Web-View Archivers (Electron)</span>
-                <span class="t-paper-muted">Embedded browser stack</span>
-              </div>
-              <div class="h-3.5 w-full bg-paper-soft rounded overflow-hidden">
-                <div class="h-full w-[94%] bg-paper-ink opacity-25 rounded curtain-wipe-x"></div>
-              </div>
-            </div>
-
-            <!-- Key Spec Counters -->
-            <div class="pt-4 grid grid-cols-3 gap-4 border-t b-paper-line font-mono-code">
-              <div>
-                <div class="text-[10px] t-paper-muted">GC PAUSES</div>
-                <div class="text-xl font-semibold t-paper-ink mt-1">0 ms</div>
-              </div>
-              <div>
-                <div class="text-[10px] t-paper-muted">SAFETY SUITE</div>
-                <div class="text-xl font-semibold t-paper-ink mt-1">9 / 9 PASS</div>
-              </div>
-              <div>
-                <div class="text-[10px] t-paper-muted">SOURCE</div>
-                <div class="text-xl font-semibold t-paper-ink mt-1">100% Open</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ======================================================================
-         SECTION 05 — ACQUIRE & LIVE RELEASE SPEC LEDGER
-         ====================================================================== -->
-    <section id="acquire" class="max-w-[1380px] mx-auto px-5 sm:px-8 lg:px-10 pt-20 pb-20">
-
-      <div class="h-px w-full bg-line curtain-wipe-x mb-14"></div>
-
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
-
-        <!-- Left: Gliding Pill Command Switcher (Cols 1-7) -->
-        <div class="lg:col-span-7">
-          <div class="font-mono-code text-xs t-accent font-medium mb-3">05 / SOURCE &amp; BUILD</div>
-          <h2 class="curtain-reveal text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] leading-[1.1] t-ink">
-            Compile locally in seconds.
-          </h2>
-          <p class="mt-3.5 text-sm sm:text-base t-sec max-w-xl">
-            Every release ships directly from <span class="font-mono-code t-ink">ARYAN007H/zipR</span>. Clone and compile with Cargo, or check the release ledger for published builds.
-          </p>
-
-          <!-- Gliding Pill Mode Tabs -->
-          <div id="cmdTablist" class="cmd-tablist mt-8 mb-3" role="tablist" aria-label="Build method">
-            <span id="cmdPillBg" class="cmd-pill-bg" aria-hidden="true"></span>
-            <button type="button" class="cmd-tab active" data-cmd-tab="clone" role="tab" aria-selected="true">Clone &amp; Build</button>
-            <button type="button" class="cmd-tab" data-cmd-tab="install" role="tab" aria-selected="false">Cargo Install</button>
-            <button type="button" class="cmd-tab" data-cmd-tab="run" role="tab" aria-selected="false">CLI Examples</button>
-          </div>
-
-          <!-- Solid High-Contrast Code Plate -->
-          <div class="code-plate overflow-hidden">
-            <div class="code-plate-header px-5 py-3 flex items-center justify-between font-mono-code text-[11px]" style="color: var(--code-muted);">
-              <span id="cmdPlateTitle">SHELL — RELEASE BINARY</span>
-              <button id="copyCmdBtn" type="button" class="font-semibold hover:opacity-80 transition-opacity cursor-pointer py-0.5" style="color: var(--accent);">
-                Copy snippet
-              </button>
-            </div>
-
-            <div id="cmdPanelInner" class="code-panel-inner p-5 sm:p-6 font-mono-code text-xs sm:text-[13px] leading-[1.9] overflow-x-auto" style="color: var(--code-ink);">
-              <pre id="cmdCodeText" class="m-0"><code><span class="code-prompt">$</span> git clone https://github.com/ARYAN007H/zipR.git
-<span class="code-prompt">$</span> cd zipR
-<span class="code-prompt">$</span> cargo build --release</code></pre>
-            </div>
-          </div>
-
-          <!-- Release Binary / Source CTA Row -->
-          <div id="releaseDownloadRow" class="mt-5 flex flex-wrap items-center gap-3">
-            <a id="primaryReleaseLink" href="https://github.com/ARYAN007H/zipR/releases" target="_blank" rel="noopener noreferrer" class="btn-accent px-5 py-3 text-sm">
-              <span id="primaryReleaseLabel">Inspect Releases (v0.2.0)</span>
-              <span class="arrow-shift" aria-hidden="true">↗</span>
-            </a>
-            <a href="https://github.com/ARYAN007H/zipR/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer" class="btn-surface px-5 py-3 text-sm">
-              <span>Download Source .zip</span>
-            </a>
-          </div>
-        </div>
-
-        <!-- Right: Clean Live GitHub Telemetry Sheet (Cols 8-12) -->
-        <div class="lg:col-span-5 bg-surface border b-strong rounded-lg p-6 sm:p-8 surface-transition">
-          <div class="flex items-center justify-between pb-4 border-b b-line font-mono-code text-[11px]">
-            <span class="t-ink font-semibold">REPOSITORY SPEC</span>
-            <span id="apiSyncNote" class="t-sec-accent">GITHUB / PUBLIC</span>
-          </div>
-
-          <dl class="divide-y b-line font-mono-code text-xs">
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">REPOSITORY</dt>
-              <dd><a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer" class="t-ink hover:underline font-medium">ARYAN007H/zipR ↗</a></dd>
-            </div>
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">LATEST TAG</dt>
-              <dd id="specTag" class="t-accent font-semibold">v0.2.0</dd>
-            </div>
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">PRIMARY LANGUAGE</dt>
-              <dd id="specLang" class="t-ink">Rust</dd>
-            </div>
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">STARS / FORKS</dt>
-              <dd id="specStarsForks" class="t-ink">0 ★ / 0 forks</dd>
-            </div>
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">LICENSE</dt>
-              <dd id="specLicense" class="t-ink">Open Source</dd>
-            </div>
-            <div class="py-3.5 flex items-center justify-between gap-4">
-              <dt class="t-muted">LAST UPDATED</dt>
-              <dd id="specUpdated" class="t-ink">Dec 2026</dd>
-            </div>
-          </dl>
-
-          <div class="mt-5 pt-4 border-t b-line">
-            <div class="font-mono-code text-[10px] t-muted mb-1.5">DESCRIPTION</div>
-            <p id="specDescription" class="text-xs leading-relaxed t-sec">
-              A lightweight archive manager written in Rust.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <!-- Monumental Helvetica Footer Colophon -->
-      <footer class="mt-24 pt-10 border-t b-line surface-transition">
-        <div class="flex flex-col md:flex-row md:items-end justify-between gap-6">
-          <div>
-            <div class="font-helvetica font-bold text-[clamp(3.6rem,11vw,7.5rem)] leading-[0.94] tracking-[-0.055em] t-ink select-none">
-              zip<span class="t-accent">R</span>
-            </div>
-            <p class="mt-2 font-mono-code text-xs t-muted">
-              Written in Rust by ARYAN007H · Lightweight open-source archive manager
-            </p>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-6 font-mono-code text-xs t-sec">
-            <a href="https://github.com/ARYAN007H/zipR" target="_blank" rel="noopener noreferrer" class="hover:opacity-75 transition-opacity">Repository ↗</a>
-            <a href="https://github.com/ARYAN007H/zipR/releases" target="_blank" rel="noopener noreferrer" class="hover:opacity-75 transition-opacity">Releases ↗</a>
-            <a href="https://github.com/ARYAN007H/zipR/issues" target="_blank" rel="noopener noreferrer" class="hover:opacity-75 transition-opacity">Issues ↗</a>
-            <a href="#folio-hero" class="t-accent hover:underline underline-offset-4">Top ↑</a>
-          </div>
-        </div>
-      </footer>
-    </section>
-  </main>
-
-  <!-- Fullscreen 2D SVG Compass-Iris Overlay for Creative Theme Transitions -->
-  <svg id="themeIrisOverlay" aria-hidden="true">
-    <circle id="irisFillCircle" cx="0" cy="0" r="0" fill="none"></circle>
-    <circle id="irisMainRing" cx="0" cy="0" r="0" fill="none" stroke-width="2"></circle>
-    <circle id="irisEchoRing" cx="0" cy="0" r="0" fill="none" stroke-width="1" stroke-dasharray="6 8"></circle>
-    <line id="irisCrossH" x1="0" y1="0" x2="0" y2="0" stroke-width="1"></line>
-    <line id="irisCrossV" x1="0" y1="0" x2="0" y2="0" stroke-width="1"></line>
-  </svg>
-  <div id="themeTransitionTag" class="font-mono-code" aria-hidden="true"></div>
-
-  <!-- Minimal Toast Banner (Zero alert/confirm) -->
-  <div id="toastBanner" role="status" aria-live="polite"></div>
-
-  <script src="./app.js" defer></script>
-</body>
-</html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zipR: the parallel archive engine</title>
+<meta name="description" content="Fast parallel archive engine and desktop workbench built in Rust and GPUI.">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,400..800&family=Martian+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#10163a;--denim:#26398c;--brass:#e8b55a;--pull:#e9654a;--cloth:#f1f3ff}
+*{box-sizing:border-box;margin:0}html{scroll-behavior:smooth}
+body{background:var(--cloth);color:var(--ink);font:17px/1.55 'Bricolage Grotesque',system-ui,sans-serif;overflow-x:clip}
+h2{font-size:clamp(44px,9vw,128px);line-height:.92;font-weight:800;letter-spacing:-.035em;margin-bottom:32px}
+@supports(animation-timeline:view()){h2{animation:squeeze linear both;animation-timeline:view();animation-range:entry cover 45%}@keyframes squeeze{from{font-stretch:100%;letter-spacing:.02em}to{font-stretch:75%}}}
+a{color:inherit}button{font:inherit;cursor:pointer;border:2px solid var(--ink);background:none;color:inherit;padding:10px 18px;border-radius:99px}
+button:hover,button[aria-pressed=true]{background:var(--ink);color:var(--cloth)}:focus-visible{outline:3px solid var(--pull);outline-offset:3px}
+#hero{height:300vh}.stick{position:sticky;top:0;height:100vh;height:100svh;overflow:hidden;background:var(--ink);color:var(--cloth)}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y;cursor:grab}
+.under{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:24px}
+.under b{font-size:clamp(88px,min(28vw,38svh),380px);line-height:.85;font-stretch:75%;color:var(--brass);letter-spacing:-.04em}
+.under p{font-size:clamp(20px,3vw,32px);max-width:24ch;margin:16px auto 28px}
+.go{display:inline-block;background:var(--pull);color:var(--ink);padding:14px 28px;border-radius:99px;font-weight:700;text-decoration:none}
+#cue{position:absolute;bottom:24px;left:24px;border-color:var(--cloth);color:var(--cloth);background:var(--ink)}
+section.s{padding:14vh 6vw}
+.lead{max-width:54ch;margin-bottom:32px}
+.row{display:flex;flex-wrap:wrap;gap:10px}
+.lane{margin-top:28px}.lane div{display:flex;justify-content:space-between;font-weight:700}
+.track{height:64px;border-bottom:4px dashed var(--ink);position:relative}
+.box{position:absolute;bottom:8px;left:0;width:64px;height:44px;background:var(--denim);border-radius:8px;color:var(--brass);display:grid;place-items:center;font-weight:800}
+.z .box{background:var(--pull);color:var(--ink)}
+#win{font-size:clamp(56px,12vw,170px);font-weight:800;font-stretch:75%;line-height:1;margin-top:32px;color:var(--denim)}
+#formats{background:var(--denim);color:var(--cloth);overflow-x:clip}
+#pile{display:flex;flex-wrap:wrap;gap:8px;position:relative;margin-top:32px}
+#pile span{border:2px solid var(--brass);border-radius:6px;padding:6px 14px;transition:transform .7s cubic-bezier(.7,-.3,.2,1.3),background .4s}
+#pile span.id{border-style:dashed;opacity:.7}
+#pile.zip span{background:var(--brass);color:var(--ink);opacity:1}
+#zb{border-color:var(--cloth)}
+#cli{background:var(--ink);color:var(--cloth)}
+.cmd{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:16px;width:100%;text-align:left;border:0;border-bottom:2px solid #384078;border-radius:0;padding:22px 8px}
+.cmd code{font:14px 'Martian Mono',monospace;color:var(--brass);overflow-wrap:anywhere}
+.cmd:hover{background:var(--denim)}
+.dl{display:flex;justify-content:space-between;gap:16px;font-size:clamp(30px,6vw,84px);font-weight:800;font-stretch:75%;text-decoration:none;border-top:3px solid var(--ink);padding:18px 0;transition:font-stretch .4s,padding .4s,background .3s}
+.dl:hover,.dl:focus-visible{font-stretch:100%;background:var(--brass);padding-inline:20px}
+footer{padding:40px 6vw;border-top:14px dotted var(--brass);background:var(--ink);color:var(--cloth)}
+@media(max-width:640px){.cmd{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+#rail{position:fixed;right:6px;top:0;bottom:0;width:8px;z-index:5;pointer-events:none;background:repeating-linear-gradient(var(--brass) 0 6px,transparent 6px 12px)}
+#rail i{position:absolute;left:-5px;width:18px;height:34px;border-radius:7px;background:var(--pull);top:calc(var(--p,0)*(100% - 34px))}
+#kb{position:fixed;top:14px;right:26px;z-index:6;background:var(--ink);color:var(--cloth);border-color:var(--cloth)}
+dialog{margin:14vh auto;width:min(520px,90vw);border:3px solid var(--ink);border-radius:16px;padding:12px;background:var(--cloth);color:var(--ink)}
+dialog::backdrop{background:#10163acc}dialog input{width:100%;font:inherit;padding:12px;border:0;border-bottom:2px solid}
+#res a{display:block;padding:10px 12px;text-decoration:none;font-weight:700}#res a:hover,#res a:focus-visible{background:var(--brass)}
+
+
+#press{background:var(--brass)}#bed{position:relative;height:340px;border-bottom:18px solid var(--ink);margin:24px 0;display:flex;align-items:flex-end;justify-content:center}
+#ram{position:absolute;top:0;left:12%;right:12%;height:30px;background:repeating-linear-gradient(90deg,var(--ink) 0 40px,#27306a 40px 80px);border-bottom:14px solid var(--pull);transition:height .9s cubic-bezier(.8,0,.2,1)}
+#blk{width:56%;height:240px;background:var(--denim);color:var(--cloth);display:grid;place-items:center;text-align:center;padding:0 16px;overflow:hidden;overflow-wrap:anywhere;font-weight:800;border-radius:12px;transition:height .9s cubic-bezier(.8,0,.2,1),width .9s cubic-bezier(.8,0,.2,1)}
+.hit{animation:hit .3s .85s}@keyframes hit{50%{transform:translateY(8px)}}
+#out{font-size:clamp(28px,5vw,56px);font-weight:800;font-stretch:75%;line-height:1.1;margin-top:20px}
+#win{position:relative}.bit{position:absolute;left:50%;bottom:30px;width:14px;height:10px;border-radius:3px;background:var(--pull);pointer-events:none}
+#crates{display:flex;gap:8px;height:420px}
+#crates button{position:relative;flex:1 1 0;min-width:0;padding:0;border:0;border-radius:18px;transform:none;background:linear-gradient(160deg,#2e429c,#1b2763);color:var(--cloth);overflow:hidden;text-align:left;transition:flex-grow .8s cubic-bezier(.22,1,.36,1),height .7s cubic-bezier(.22,1,.36,1)}
+#crates button::before{content:'';position:absolute;inset:0;background:radial-gradient(460px circle at var(--mx,30%) var(--my,20%),#f48d70,#d9573f 75%);opacity:0;transition:opacity .6s}
+#crates button::after{content:'';position:absolute;inset:9px;border:1px dashed #e8b55a77;border-radius:11px;pointer-events:none}
+#crates i{position:absolute;top:26px;left:50%;translate:-50%;writing-mode:vertical-rl;white-space:nowrap;font-style:normal;font-weight:700;font-size:19px;transition:opacity .3s .3s}
+#crates .body{position:absolute;inset:0 auto 0 0;width:min(calc((88vw - 60px)*.53),100%);padding:clamp(20px,3vw,34px);display:flex;flex-direction:column;align-items:flex-start;color:var(--ink)}
+#crates .body>*{opacity:0;transform:translateY(14px);transition:opacity .2s,transform .2s}
+#crates [aria-pressed=true]{flex-grow:7}#crates [aria-pressed=true]::before{opacity:1}#crates [aria-pressed=true] i{opacity:0;transition-delay:0s}
+#crates [aria-pressed=true] .body>*{opacity:1;transform:none;transition:opacity .5s .22s,transform .8s .22s cubic-bezier(.22,1,.36,1)}
+#crates [aria-pressed=true] .body>.d{transition-delay:.3s}#crates [aria-pressed=true] .body>.t{transition-delay:.38s}
+#crates b{font-size:clamp(26px,3.8vw,52px);line-height:1;letter-spacing:-.02em}
+#crates .d{margin-top:auto;font-size:clamp(17px,1.7vw,22px);max-width:30ch}
+#crates .t{display:flex;flex-wrap:wrap;gap:6px;margin-top:16px}#crates em{font-style:normal;font-size:13px;padding:4px 10px;border-radius:6px;background:#10163a22}
+#crates u{position:absolute;left:0;bottom:0;width:100%;height:3px;background:var(--ink);transform-origin:left;transform:scaleX(0)}
+#crates.auto [aria-pressed=true] u{animation:fill 3.4s linear forwards}@keyframes fill{to{transform:scaleX(1)}}
+@media(max-width:640px){#crates{flex-direction:column;height:auto}#crates button{flex:none;height:62px}#crates [aria-pressed=true]{height:260px}#crates i{writing-mode:horizontal-tb;top:18px}#crates .body{width:100%;padding:24px}}
+body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:20;opacity:.06;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+::selection{background:var(--brass);color:var(--ink)}
+button{border-width:1px;transition:background .35s,color .35s,transform .35s cubic-bezier(.22,1,.36,1)}button:hover{transform:translateY(-2px)}
+.cmd{transition:padding .45s cubic-bezier(.22,1,.36,1),background .35s}.cmd:hover{transform:none;padding-left:22px}
+.go{transition:transform .35s,box-shadow .35s}.go:hover{transform:translateY(-3px);box-shadow:0 14px 26px -12px var(--pull)}
+#rail{width:3px;right:7px;opacity:.7}#rail i{left:-3px;width:9px;height:42px}
+.track{border-bottom:1px solid #10163a33}.track::after{content:'';position:absolute;left:0;bottom:-2px;width:100%;height:3px;background:var(--pull);transform-origin:left;transform:scaleX(var(--q,0))}
+.box{border-radius:10px;box-shadow:0 10px 18px -10px #10163a}
+
+
+#press{background:#e2e6f8}#ram{border-bottom-width:8px;border-radius:0 0 10px 10px}#blk{background:linear-gradient(160deg,#2e429c,#1b2763);box-shadow:inset 0 1px #fff3,0 22px 30px -20px #10163a}
+.bit{width:10px;height:3px;background:var(--brass)}
+#pile span{border-width:1px;transition:transform .9s cubic-bezier(.65,0,.15,1),background .4s}
+dialog{border-width:1px;box-shadow:0 30px 70px -20px #10163a}dialog[open]{animation:pop .4s cubic-bezier(.22,1,.36,1)}@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.97)}}
+.trap code{color:var(--ink);position:relative;justify-self:start}.trap code::after{content:'';position:absolute;left:0;top:50%;width:100%;height:2px;background:var(--pull);transform:scaleX(0);transform-origin:left;transition:transform .5s cubic-bezier(.22,1,.36,1)}
+.trap.caught code::after{transform:scaleX(1)}.trap.caught,.trap:hover{background:#e9654a22}
+@media(max-width:640px){#kb{font-size:0}#kb::after{content:'Jump';font-size:14px}}
+@media(max-width:640px){#tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}#tabs button{flex:none}}#pile span.id{opacity:.85}
+.track::before{content:'';position:absolute;right:0;top:12px;bottom:0;width:6px;background:repeating-linear-gradient(var(--ink) 0 6px,transparent 6px 12px)}#win{min-height:1em}#note{min-height:3.2em;margin:16px 0}.bidi{display:inline-block;font-size:11px;padding:1px 6px;margin:0 3px;border-radius:4px;background:var(--pull);color:var(--ink);font-weight:700;vertical-align:middle}.dl-meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:12px 24px;font-weight:600}
+</style></head><body>
+<div id="rail" aria-hidden="true"><i></i></div><button id="kb">Jump (Ctrl K)</button>
+<dialog id="pal"><input id="q" placeholder="Where to?" aria-label="Search sections"><div id="res"></div></dialog><header id="hero"><div class="stick">
+<div class="under"><div><b>3×</b><p>faster than 7-Zip at everyday .zip extraction. Fetching the last file from a solid archive with the .zipr index: 927×.</p><a class="go" href="#get">Download zipR 0.2.0</a></div></div>
+<canvas id="c" role="img" aria-label="zipR, a parallel archive engine. A zipper opens as you scroll."></canvas>
+<button id="cue">Unzip</button></div></header>
+<main>
+<section class="s" id="race"><h2>Race it<br>against 7-Zip</h2>
+<p class="lead">zipR 0.2.0 on a 4-vCPU Intel Xeon 6975P-C GitHub Actions runner, from <a href="https://github.com/ARYAN007H/zipR/actions/runs/51789246569">CI run #51789246569</a>. Synthetic test corpora in warm page cache on a shared runner — expect your numbers to vary. Playback is scaled to the slower tool. Pick a job.</p>
+<div class="row" id="tabs"></div>
+<div class="lane z"><div><span>zipR</span><span id="tz"></span></div><div class="track"><span class="box" id="bz">zR</span></div></div>
+<div class="lane"><div><span id="bl">7-Zip 26.00</span><span id="ts"></span></div><div class="track"><span class="box" id="bs">vs</span></div></div>
+<p id="win" aria-live="polite"></p><p id="note" class="lead"></p><button id="again">Replay</button></section>
+<section class="s" id="formats"><h2>59 formats,<br>one tool</h2>
+<p class="lead">zipR reads and writes 10 of them. The 49 with dashed outlines are extract only.</p>
+<button id="zb">Compress them</button><div id="pile"></div></section>
+<section class="s" id="safe"><h2>Hostile files,<br>caught</h2><p class="lead">Hover a booby-trapped entry to see which zipR guard is there for it.</p><div id="bad"></div><p class="lead" style="margin-top:28px">The native .zipr format encrypts with XChaCha20-Poly1305 and Argon2id keys; .zip and .7z support AES-256.</p></section>
+<section class="s" id="inside"><h2>Seven crates<br>inside</h2><p class="lead">Hover over a crate to open it.</p><div id="crates"></div></section>
+<section class="s" id="cli"><h2>Short commands</h2><p class="lead">Select a line to copy it.</p><div id="cmds"></div></section>
+
+<section class="s" id="press"><h2>Crush a<br>file</h2><p class="lead">Drop any file on the press. This demo uses your browser’s Deflate, not zipR, and the file never leaves this tab.</p>
+<div class="row"><button id="pick">Choose a file</button><button id="self">Crush this page</button><input type="file" id="file" hidden></div>
+<div id="bed"><div id="ram"></div><div id="blk">Your file goes here</div></div><p id="out" aria-live="polite"></p></section>
+<section class="s" id="get"><h2>Take it home</h2><div id="dls"></div><p class="dl-meta"><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/SHA256SUMS.txt">Check the SHA-256 sums</a><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/benchmark-receipt.zip">Download benchmark receipt (CI #51789246569)</a></p></section>
+</main>
+<footer>Built in Rust by ARYAN007H. <a href="https://github.com/ARYAN007H/zipR">View the source on GitHub</a></footer>
+<script>
+const $=s=>document.querySelector(s),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const c=$('#c'),x=c.getContext('2d'),hero=$('#hero');let W,H,p=0,drag=null;
+function size(){const d=devicePixelRatio||1;W=c.clientWidth;H=c.clientHeight;c.width=W*d;c.height=H*d;x.setTransform(d,0,0,d,0,0);draw()}
+function draw(){
+const py=H*(.16+2.9*p*p),sp=W*Math.min(1.1,p*1.7),off=y=>y<py?sp*Math.pow((py-y)/py,1.6):0;
+x.clearRect(0,0,W,H);
+for(const s of[-1,1]){
+const edge=new Path2D;edge.moveTo(W/2+s*W*2,-20);for(let y=-20;y<=H+20;y+=10)edge.lineTo(W/2+s*off(y),y);edge.lineTo(W/2+s*W*2,H+20);edge.closePath();
+x.save();x.clip(edge);x.fillStyle='#26398c';x.fillRect(0,0,W,H);
+x.strokeStyle='#ffffff14';for(let i=-H;i<W;i+=9){x.beginPath();x.moveTo(i,0);x.lineTo(i+H,H);x.stroke()}
+const m=s*sp*.35;x.beginPath();x.rect(s<0?W/2+m-2*W:W/2+m,0,2*W,H);x.clip();x.fillStyle='#f1f3ff';x.textAlign='center';x.font=`800 ${Math.min(W*.4,H*.5)}px 'Bricolage Grotesque',sans-serif`;x.fillText('zipR',W/2+m,H*.57);
+x.font=`500 ${Math.max(16,Math.min(28,W*.025))}px 'Bricolage Grotesque',sans-serif`;x.fillText('Archives, opened in parallel.',W/2+m,H*.72);x.restore();
+for(let y=s<0?0:9;y<H;y+=18){const X=W/2+s*off(y);x.fillStyle='#e8b55a';x.beginPath();x.roundRect(X-(s<0?13:-1)-(y<py?0:-s*5),y,12,10,3);x.fill()}
+x.setLineDash([9,7]);x.strokeStyle='#e8b55a';x.lineWidth=2;x.beginPath();for(let y=0;y<=H;y+=10)x.lineTo(W/2+s*(off(y)+26),y);x.stroke();x.setLineDash([]);x.lineWidth=1}
+if(py<H+40){const sw=still?0:Math.sin(scrollY/60)*.18;x.save();x.translate(W/2,py);x.fillStyle='#e8b55a';x.beginPath();x.roundRect(-22,-18,44,36,10);x.fill();x.rotate(sw);x.strokeStyle='#e9654a';x.lineWidth=12;x.beginPath();x.roundRect(-18,20,36,72,18);x.stroke();x.restore()}
+c.style.pointerEvents=p>.9?'none':'auto';$('#cue').hidden=p>.5}
+addEventListener('resize',size);size();document.fonts.load("800 100px 'Bricolage Grotesque'").then(draw,draw);
+c.onpointerdown=e=>{if(e.pointerType=='mouse'){drag=e.clientY;c.setPointerCapture(e.pointerId)}};
+c.onpointermove=e=>{if(drag!==null){scrollBy({top:(e.clientY-drag)*4,behavior:'instant'});drag=e.clientY}};
+c.onpointerup=c.onpointercancel=()=>drag=null;
+$('#cue').onclick=()=>scrollTo({top:hero.offsetHeight-H,behavior:still?'instant':'smooth'});
+
+const Z='7-Zip 26.00',B=[
+['Extract .zip',.073,.219,3.02,Z,'400 Deflate files, 293.1 MiB raw. Both verified cleanly.'],
+['Pack .zip',.071,1.518,21.31,Z,'3,000 files, 155.3 MiB. zipR uses Deflate level 6; 7-Zip runs with -mmt=on at its default level. Output sizes were not compared.'],
+['1 GiB .zip',.591,3.286,5.56,Z,'16 × 64 MiB Deflate shards (1,732.2 vs 311.6 MiB/s).'],
+['1 GiB .tar',.140,.303,2.16,Z,'16 × 64 MiB POSIX TAR shards (7,292.5 vs 3,381.4 MiB/s). No decompression involved.'],
+['Solid tail seek',.0022,2.0085,927.54,Z,'Compares two formats: .zipr jumps directly by its O(1) tail index, while 7-Zip decodes a single-block solid .7z (-ms=4g) to reach the last file. Warm cache.'],
+['RAR5',.036,.152,4.27,'unrar 7.20','300 compressed RAR5 (-ma5 -m3) files, 210.2 MiB raw.'],
+['.tar.gz',.078,.167,2.14,'GNU tar','1,500 files, 258.7 MiB raw POSIX tarball (single-stream gzip).'],
+['Nested zip',.454,10.678,23.53,Z,'5,000 zips inside one outer zip (10,000 leaf files). The benchmark script invokes 7z once per inner zip, so process startup is included in its time; zipR runs once in memory.'],
+['Preview a file',.002,.051,29.65,Z,'Single file decoded from a 2,000-file archive: indexed .zipr vs solid .7z.'],
+['Pack .zipr vs .7z',.046,.515,11.24,Z,'Honest tradeoff: on this repetitive 50%-dedup corpus, .7z produces a much smaller file (30.8 KiB vs .zipr 204.8 KiB with Zstd).'],
+['Extract .zipr vs .7z',.060,.143,2.38,Z,'Different formats and codecs: 2,000 files, 85.7 MiB raw, BLAKE3 verified.'],
+['TAR zero-copy',.040,.101,2.50,Z,'3,000 files, 155.3 MiB POSIX TAR extracted via mmap.']];
+let cur=0,raf,seen=false;
+function race(){cancelAnimationFrame(raf);const[,z,s,sp,bl,note]=B[cur];
+$('#bl').textContent=bl;$('#bs').textContent=bl.startsWith('unrar')?'rar':bl.startsWith('GNU')?'tar':'7z';
+$('#win').textContent='';$('#note').textContent=note;
+const T=2600,t0=performance.now(),dec=v=>Math.max(3,(String(v).split('.')[1]||'').length);
+const step=n=>{const el=still?s:Math.max(0,Math.min(1,(n-t0)/T))*s;
+for(const[id,t]of[['z',z],['s',s]]){const q=Math.min(1,el/t),b=$('#b'+id);
+b.style.left=`calc(${q*100}% - ${q*64}px)`;b.parentNode.style.setProperty('--q',q);
+$('#t'+id).textContent=(q*t).toFixed(dec(t))+' s'}
+if(el<s)raf=requestAnimationFrame(step);else $('#win').textContent=sp+'× faster'};
+raf=requestAnimationFrame(step)}
+$('#again').onclick=race;
+B.forEach((b,i)=>{const e=document.createElement('button');e.textContent=b[0];e.setAttribute('aria-pressed',i==0);e.onclick=()=>{cur=i;[...$('#tabs').children].forEach((n,j)=>n.setAttribute('aria-pressed',i==j));e.scrollIntoView({inline:'nearest',block:'nearest'});race()};$('#tabs').append(e)});
+new IntersectionObserver(([e])=>{if(e.isIntersecting&&!seen){seen=true;race()}},{threshold:.5}).observe($('#bs'));
+
+const pile=$('#pile');for(const f of ["Zipr", "7z", "Zip", "Tar", "Xz", "Lzma", "Gzip", "Bzip2", "Zstd", "Brotli", "Lz4", "CompressZ", "Base64", "Split", "Rar4", "Rar5", "Wim", "Cab", "Chm", "MsiCom", "Nsis", "Ar", "Deb", "Rpm", "Cpio", "Arj", "Lzh", "Xar", "Dmg", "Mslz", "Ihex", "Swf", "Flv", "Sparse", "Elf", "Pe", "MachO", "Mub", "Iso", "Udf", "Gpt", "Mbr", "Apm", "Fat", "Ntfs", "Ext", "Hfs", "Apfs", "SquashFs", "CramFs", "Vhd", "Vhdx", "Vdi", "Vmdk", "Qcow2", "Uefi", "Avb", "Lvm", "Lp"]){const s=document.createElement('span');s.textContent=f;s.className=['Zipr','7z','Zip','Tar','Xz','Gzip','Bzip2','Zstd','Brotli','Lz4'].includes(f)?'':'id';pile.append(s)}
+function layoutPile(){const on=pile.classList.contains('zip');[...pile.children].forEach((s,i)=>{s.style.transitionDelay=on?i*8+'ms':'0ms';s.style.transform=on?`translate(${pile.clientWidth/2-s.offsetLeft-s.offsetWidth/2}px,${pile.clientHeight/2-s.offsetTop-s.offsetHeight/2}px) rotate(${(i%7-3)*3}deg)`:''})}$('#zb').onclick=e=>{const on=pile.classList.toggle('zip');layoutPile();e.target.textContent=on?'Extract them':'Compress them'};addEventListener('resize',()=>{if(pile.classList.contains('zip'))layoutPile()});
+
+for(const[a,d]of[['zipr x archive.zip','Extract here'],['zipr x archive.rar -o ./out','Extract to a folder'],['zipr a ./folder backup.zip','Pack; format follows the extension'],['zipr l archive.7z','List what’s inside'],['zipr t archive.zip','Verify without writing to disk'],['zipr p backup.zipr path/to/file.txt','Preview one file'],['zipr b','Benchmark codecs on your machine']]){
+const e=document.createElement('button');e.className='cmd';e.innerHTML=`<code>${a}</code><span>${d}</span>`;e.onclick=()=>{const ok=()=>{e.lastChild.textContent='Copied';setTimeout(()=>e.lastChild.textContent=d,1200)},fb=()=>{try{const t=document.createElement('textarea');t.value=a;t.style.position='fixed';t.style.opacity='0';document.body.append(t);t.select();const s=document.execCommand('copy');t.remove();s?ok():(e.lastChild.textContent='Select to copy')}catch{e.lastChild.textContent='Select to copy'}};navigator.clipboard&&isSecureContext?navigator.clipboard.writeText(a).then(ok,fb):fb()};$('#cmds').append(e)}
+for(const[n,f]of[['Linux x86_64','x86_64-unknown-linux-gnu'],['macOS Apple silicon','aarch64-apple-darwin'],['Windows x86_64','x86_64-pc-windows-msvc']])$('#dls').insertAdjacentHTML('beforeend',`<a class="dl" href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/zipr-${f}.zip"><span>${n}</span><span aria-hidden="true">↓</span></a>`);
+
+function fx(){const r=document.documentElement;r.style.setProperty('--p',Math.min(1,Math.max(0,scrollY/Math.max(1,r.scrollHeight-innerHeight))))}
+addEventListener('scroll',fx,{passive:true});fx();
+const bed=$('#bed'),ram=$('#ram'),blk=$('#blk'),fmt=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';let job=0;
+async function crush(f){if(!f)return;const me=++job,out=$('#out');if(!f.size){out.textContent='That file is empty. Try another.';return}
+ram.style.height='30px';blk.style.height='240px';blk.style.width='56%';blk.textContent=f.name;out.textContent='Pressing…';
+try{let n=0;const rd=f.stream().pipeThrough(new CompressionStream('deflate')).getReader();for(let c;!(c=await rd.read()).done;)n+=c.value.length;
+if(me!==job)return;const r=Math.min(1,n/f.size),ht=Math.max(48,240*r);blk.style.height=ht+'px';blk.style.width=56+(1-r)*24+'%';ram.style.height=322-ht+'px';
+bed.classList.remove('hit');void bed.offsetWidth;bed.classList.add('hit');
+setTimeout(()=>{if(me!==job)return;out.textContent=`${fmt(f.size)} → ${fmt(n)}. `+(r>.95?'Already packed tight, it barely budged.':Math.round((1-r)*100)+'% smaller.')},900)}
+catch{out.textContent='Couldn’t compress that here. Try another file or a newer browser.'}}
+$('#pick').onclick=()=>$('#file').click();$('#file').onchange=e=>{crush(e.target.files[0]);e.target.value=''};
+$('#self').onclick=()=>crush(new File([document.documentElement.outerHTML],'this-page.html'));
+bed.ondragover=e=>e.preventDefault();bed.ondrop=e=>{e.preventDefault();crush(e.dataTransfer.files[0])};
+const box=$('#crates');let on=0,vis=false,hold=false;
+const sync=()=>box.classList.toggle('auto',vis&&!hold),pick=i=>{on=i;[...box.children].forEach((k,j)=>k.setAttribute('aria-pressed',j==i))};
+[['core','Memory-mapped reading, parallel extraction and path safety.','mmap,BombGuard,Zip-Slip guard'],['codecs','Compression, hashing and encryption.','zlib-rs,Zstd,LZ4,BLAKE3,Argon2id'],['format','The native .zipr container.','chunk index,dedup,O(1) directory'],['rar','A clean-room RAR reader.','RAR4,RAR5,extract only'],['formats','Detection and containers for 59 formats.','ZIP,7z,TAR,ISO,MSI'],['cli','Everything from your terminal.','extract,pack,update,verify,bench'],['app','The desktop workbench.','GPUI,preview,Ctrl K']].forEach(([n,d,t],i)=>{const b=document.createElement('button');
+b.innerHTML=`<i aria-hidden="true">zipr-${n}</i><span class="body"><b>zipr-${n}</b><span class="d">${d}</span><span class="t">${t.split(',').map(s=>`<em>${s}</em>`).join('')}</span></span><u></u>`;
+b.setAttribute('aria-pressed',i==0);b.onclick=b.onfocus=()=>pick(i);
+b.onpointermove=e=>{if(on!=i)pick(i);const r=b.getBoundingClientRect();b.style.setProperty('--mx',e.clientX-r.left+'px');b.style.setProperty('--my',e.clientY-r.top+'px')};box.append(b)});
+box.onpointerenter=box.onfocusin=()=>{hold=true;sync()};box.onpointerleave=box.onfocusout=()=>{hold=false;sync()};
+box.addEventListener('animationend',e=>{if(e.animationName=='fill')pick((on+1)%7)});
+new IntersectionObserver(([e])=>{vis=e.isIntersecting;sync()},{threshold:.4}).observe(box);
+const P=[['Race 7-Zip','race'],['Crush a file','press'],['Formats','formats'],['Safety','safe'],['Seven crates','inside'],['Commands','cli'],['Download','get']],pal=$('#pal'),q=$('#q');
+const list=()=>$('#res').innerHTML=P.filter(a=>a[0].toLowerCase().includes(q.value.toLowerCase())).map(a=>`<a href="#${a[1]}">${a[0]}</a>`).join('');
+const pop=()=>{if(pal.open)return pal.close();q.value='';list();pal.showModal()};
+$('#kb').onclick=pop;q.oninput=list;q.onkeydown=e=>{if(e.key=='Enter'){e.preventDefault();$('#res a')?.click()}};$('#res').onclick=()=>pal.close();
+addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()=='k'){e.preventDefault();pop()}});
+const goal=()=>Math.min(1,Math.max(0,scrollY/(hero.offsetHeight-H)/.85));
+function tick(){const g=goal(),d=g-p;if(Math.abs(d)>.0004){p=still?g:p+d*.11;draw()}requestAnimationFrame(tick)}
+p=goal();draw();tick();
+[['../../.ssh/authorized_keys','Climbs out of your folder','the Zip-Slip guard'],['safe[U+202E]gpj.exe','Really an .exe disguised with a right-to-left override','BiDi sanitizing'],['notes.txt:payload.exe','Hides a second stream on Windows','ADS sanitizing'],['CON.txt','A name Windows reserves','reserved-name sanitizing'],['tiny.zip that unpacks to petabytes','Fills your disk','BombGuard']].forEach(([a,w,g])=>{const e=document.createElement('button');e.className='cmd trap';e.innerHTML=`<code>${a.replace('[U+202E]','<span class="bidi" title="Unicode U+202E right-to-left override">RLO</span>')}</code><span>${w}</span>`;e.onpointerenter=e.onfocus=e.onclick=()=>{e.classList.add('caught');e.lastChild.textContent='Handled by '+g};$('#bad').append(e)});
+</script></body></html>

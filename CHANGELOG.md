@@ -12,8 +12,8 @@ All notable changes to **zipR** by **ARYAN007H**.
 - **Waves 21–22a (Encryption, Mutation & Streaming `--stdout`)**: Added **WinZip AE-2 (AES-256)** and **7z AES-256** encryption, streaming **QCOW2/VDI/VHD**, zero-recompress atomic ZIP/TAR mutation (`delete`/`rename`/`update`), streaming `--stdout` (`write_entry_to`), RAR5 multi-volume verification, low-RAM `.zipr` packing, CLI/GUI parity, and zero-warning hardening.
 
 ### Updated CI Benchmarks & Pages
-- Refreshed verified CI receipt to Run [`#51638651097`](https://github.com/ARYAN007H/zipR/actions/runs/51638651097) (`1ce6c30`, `AMD EPYC 7763`, 4 vCPU, Waves 1–25): solid tail seek at **`2.9 ms` (`759.93×`)**, nested `.zip` unwrap at **`0.800s` (`21.36×`)**, `.zipr` dedup pack at **`0.052s` (`12.48×`)**, `1.00 GiB .tar` at **`5,993.1 MiB/s` (`0.171s`, `2.34×`)**, and `1.00 GiB .zip` at **`1,446.7 MiB/s` (`0.708s`, `5.94×`)**.
-- Redesigned GitHub Pages site (`docs/`) as *The Archive Fold* with dual Pine Dark / Gallery White-Orange themes, split into `index.html`, `styles.css`, and `app.js`.
+- Refreshed verified CI receipt to Run [`#51789246569`](https://github.com/ARYAN007H/zipR/actions/runs/51789246569) (`4f10845`, `Intel(R) Xeon(R) 6975P-C`, 4 vCPU, `zipr 0.2.0`, Waves 1–26): solid tail seek at **`2.2 ms` (`927.54×`)**, O(1) tail preview at **`0.002s` (`29.65×`)**, nested `.zip` unwrap at **`0.454s` (`23.53×`)**, `.zip` pack at **`0.071s` (`21.31×`)**, `.zipr` dedup pack at **`0.046s` (`11.24×`)**, `1.00 GiB .zip` at **`1,732.2 MiB/s` (`0.591s`, `5.56×`)**, and `1.00 GiB .tar` at **`7,292.5 MiB/s` (`0.140s`, `2.16×`)**.
+- Updated GitHub Pages (`docs/index.html`) to the interactive zipper showcase with fixed proportional race lanes, verified `v0.2.0` benchmarks & caveats, and exact `10 full / 49 extract-only` format matrix.
 
 ## `0.1.0` (Waves 1–20)
 

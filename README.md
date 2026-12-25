@@ -42,33 +42,33 @@ printf '%s' "$ARCHIVE_PW" | zipr t --password-stdin secret.zipr
 
 > **Note:** On `zipr a` / `pack`, arguments are `<SOURCE> <DEST>` (if swapped, zipR prints a direct hint). High-ratio archives intentionally exceeding the default bomb cap can be extracted with `--max-ratio 0`.
 
-## Verified Multi-Domain Benchmarks (`zipR 0.2.0` pre-release — Run `#51638651097`)
+## Verified Multi-Domain Benchmarks (`zipR 0.2.0` — Run `#51789246569`)
 
-Measured in GitHub Actions (`ubuntu-latest`, `AMD EPYC 7763`, 4 logical cores — Run [`#51638651097`](https://github.com/ARYAN007H/zipR/actions/runs/51638651097), commit `1ce6c30`, Waves 1–25) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
+Measured in GitHub Actions (`ubuntu-latest`, `Intel(R) Xeon(R) 6975P-C`, 4 logical cores — Run [`#51789246569`](https://github.com/ARYAN007H/zipR/actions/runs/51789246569), commit `4f10845`, `zipr 0.2.0`, Waves 1–26) using [`benchmarks/run_suite.py`](./benchmarks/run_suite.py):
 
-| Domain | Workload | Baseline | Baseline Time | zipR (`#51638651097`) | Speedup | Verification |
+| Domain | Workload | Baseline | Baseline Time | zipR (`#51789246569`) | Speedup | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Solid Tail Seek** | 2,800 unique files (350.1 MiB, `-ms=4g`) | `7-Zip 26.00` | `2.2092s` | **`0.0029s`** | **759.93×** | 131,107 B byte-exact |
-| **1.00 GiB `.zip` Sustained** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `4.203s` (`243.6 MiB/s`) | **`0.708s`** (**`1,446.7 MiB/s`**) | **5.94×** | 16 files + CRC32 verified |
-| **1.00 GiB `.tar` Sustained** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.401s` (`2,556.7 MiB/s`) | **`0.171s`** (**`5,993.1 MiB/s`**) | **2.34×** | 16 files / 1,073,741,824 B |
-| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.366s` | **`0.083s`** | **4.42×** | 400 files + CRC32 verified |
-| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.769s` | **`0.118s`** | **14.98×** | Passed `7z t` |
-| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.234s` | **`0.056s`** | **4.17×** | 300 files + CRC32/BLAKE2sp |
-| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.337s` | **`0.109s`** | **3.09×** | 1,500 files extracted |
-| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `17.085s` | **`0.800s`** | **21.36×** | Byte-for-byte match |
-| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.087s` | **`0.004s`** | **21.80×** | Single chunk tail seek |
-| `.zipr` Dedup Pack | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.646s` | **`0.052s`** | **12.48×** | `.zipr` 209.7 KiB vs `.7z` 31.4 KiB |
-| `.zipr` Full Extract | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.265s` | **`0.093s`** | **2.86×** | 2,000 files + BLAKE3 verified |
-| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.285s` | **`0.076s`** | **3.74×** | Parallel + `fchmod` fast path |
+| **Solid Tail Seek** | 2,800 unique files (350.1 MiB, `-ms=4g`) | `7-Zip 26.00` | `2.0085s` | **`0.0022s`** | **927.54×** | 131,107 B byte-exact |
+| **1.00 GiB `.zip` Sustained** | 16 × 64 MiB Deflate shards (1,024 MiB) | `7-Zip 26.00` | `3.286s` (`311.6 MiB/s`) | **`0.591s`** (**`1,732.2 MiB/s`**) | **5.56×** | 16 files + CRC32 verified |
+| **1.00 GiB `.tar` Sustained** | 16 × 64 MiB POSIX TAR shards (1,024 MiB) | `7-Zip 26.00` | `0.303s` (`3,381.4 MiB/s`) | **`0.140s`** (**`7,292.5 MiB/s`**) | **2.16×** | 16 files / 1,073,741,824 B |
+| Mainstream `.zip` Extract | 400 Deflate files (293.1 MiB raw) | `7-Zip 26.00` | `0.219s` | **`0.073s`** | **3.02×** | 400 files + CRC32 verified |
+| Mainstream `.zip` Pack | 3,000 source files (155.3 MiB, Deflate) | `7-Zip 26.00` | `1.518s` | **`0.071s`** | **21.31×** | Passed `7z t` |
+| Clean-Room RAR5 Extract | 300 files (210.2 MiB, `-ma5 -m3`) | `unrar 7.20` | `0.152s` | **`0.036s`** | **4.27×** | 300 files + CRC32/BLAKE2sp |
+| Mainstream `.tar.gz` Extract | 1,500 files (258.7 MiB POSIX tarball) | `GNU tar + gzip` | `0.167s` | **`0.078s`** | **2.14×** | 1,500 files extracted |
+| Nested `.zip` Unwrap | 5,000 nested ZIPs -> 10,000 files (351.6 MiB) | `7-Zip 26.00` | `10.678s` | **`0.454s`** | **23.53×** | Byte-for-byte match |
+| O(1) Tail Preview | Seek & decode 1 entry from 2,000-file archive | `7-Zip 26.00` | `0.051s` | **`0.002s`** | **29.65×** | Single chunk tail seek |
+| `.zipr` Dedup Pack | 2,000 files (85.7 MiB, 50% dedup, Zstd) | `7-Zip 26.00` | `0.515s` | **`0.046s`** | **11.24×** | `.zipr` 204.8 KiB vs `.7z` 30.8 KiB |
+| `.zipr` Full Extract | 2,000 files (85.7 MiB, BLAKE3 verified) | `7-Zip 26.00` | `0.143s` | **`0.060s`** | **2.38×** | 2,000 files + BLAKE3 verified |
+| Zero-Copy Mmap `.tar` | 3,000 files (155.3 MiB POSIX TAR) | `7-Zip 26.00` | `0.101s` | **`0.040s`** | **2.50×** | Parallel + `fchmod` fast path |
 
-*Runner note:* Run `#51638651097` executed on `AMD EPYC 7763` (whereas earlier `#50701470139` ran on `AMD EPYC 9V45`). Always compare absolute elapsed times alongside same-run baseline numbers.
+*Methodology & runner note:* Benchmarks run in warm page cache on a shared 4-vCPU CI runner (`Intel(R) Xeon(R) 6975P-C`; earlier runs used `AMD EPYC 7763` / `9V45`). `Solid Tail Seek` compares `.zipr`'s O(1) tail index against a single-block solid `.7z` (`-ms=4g`). `Nested .zip Unwrap` invokes `7z` once per inner zip, whereas `zipR` unwraps in-memory in one process. `Mainstream .zip Pack` runs `zipR` at Deflate level 6 and `7z -mmt=on` at its default level (output sizes not compared). On `.zipr` Dedup Pack, `.7z` remains smaller (`30.8 KiB` vs `204.8 KiB`).
 
-### Hardware Measurements & Syscall Profile (`#51638651097`)
+### Hardware Measurements & Syscall Profile (`#51789246569`)
 
-- **Process spawn floor:** `1.089 ms` min / `1.123 ms` median (`zipr --version ×10`).
-- **Native SIMD codec ceilings (16 MiB payload):** `Deflate (zlib-rs)` `2,210.3 MB/s` dec / `2,964.9 MB/s` enc · `Zstd` `1,924.1 MB/s` dec / `4,087.1 MB/s` enc · `LZ4` `1,409.6 MB/s` dec / `2,200.3 MB/s` enc · `CRC32` `3.64 GiB/s`.
-- **Kernel VFS & write ceiling:** `page_cache_write` `3.46 GiB/s`, `memcpy` `1.70 GiB/s`, empty-file create+close `43.82 µs` 1-core.
-- **Syscall profile (`strace -f -c`):** `2,345` vs `16,284` calls on 400 `.zip` files (**6.94× fewer**); `13,054` vs `45,293` calls on 3,000 `.tar` files (**3.47× fewer**).
+- **Process spawn floor:** `0.675 ms` min / `0.693 ms` median (`zipr --version ×10`).
+- **Native SIMD codec ceilings (16 MiB payload):** `Deflate (zlib-rs)` `4,015.9 MB/s` dec / `3,607.0 MB/s` enc · `Zstd` `3,303.6 MB/s` dec / `5,814.8 MB/s` enc · `LZ4` `1,743.9 MB/s` dec / `2,812.1 MB/s` enc · `CRC32` `4.86 GiB/s`.
+- **Kernel VFS & write ceiling:** `page_cache_write` `4.03 GiB/s`, `memcpy` `2.88 GiB/s`, empty-file create+close `15.33 µs` 1-core.
+- **Syscall profile (`strace -f -c`):** `2,391` vs `16,284` calls on 400 `.zip` files (**6.81× fewer**); `13,046` vs `45,293` calls on 3,000 `.tar` files (**3.47× fewer**).
 
 Reproduce locally:
 

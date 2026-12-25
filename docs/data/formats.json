@@ -82,7 +82,7 @@
     ],
     "category": "CompressionStream",
     "read": true,
-    "write": true,
+    "write": false,
     "encryption": false,
     "solid": false,
     "notes": "Raw LZMA1 stream"
