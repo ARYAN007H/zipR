@@ -2,6 +2,14 @@
 
 High-speed, parallel archive engine and desktop workbench built in **Rust + GPUI** by **ARYAN007H**.
 
+<p align="center">
+  <img src="./docs/assets/zipr-terminal-demo.gif" alt="zipR v0.2.0 terminal workflow: pack with Zstd dictionary, list, zero-disk verify, preview, and extract" width="760" />
+</p>
+
+<p align="center">
+  <img src="./docs/assets/zipr-bench-demo.gif" alt="zipR v0.2.0 live SIMD codec benchmark and 59-format matrix" width="760" />
+</p>
+
 ## Architecture
 
 zipR is organized as a 7-crate Rust workspace:
