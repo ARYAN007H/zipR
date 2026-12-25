@@ -508,6 +508,54 @@ fn resolve_inode_runs(bytes: &[u8], sb: &ExtSuperblock, inode: &ExtInode) -> Res
     Ok(runs)
 }
 
+fn unique_range_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for (s, e) in ranges.into_iter().skip(1) {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    total.saturating_add(cur_end.saturating_sub(cur_start))
+}
+
+fn compute_ext_packed_size(bytes: &[u8], sb: &ExtSuperblock, inode: &ExtInode) -> Result<u64> {
+    let runs = resolve_inode_runs(bytes, sb, inode)?;
+    let mut remaining = inode.size;
+    let bs = sb.block_size as u64;
+    let mut phys_ranges = Vec::new();
+    for run in runs {
+        if remaining == 0 {
+            break;
+        }
+        match run {
+            BlockRun::Sparse { count } => {
+                let skip = count.saturating_mul(bs).min(remaining);
+                remaining -= skip;
+            }
+            BlockRun::Data { phys_block, count } => {
+                let run_bytes = count.saturating_mul(bs).min(remaining);
+                if run_bytes > 0
+                    && let Some(start) = phys_block.checked_mul(bs)
+                {
+                    phys_ranges.push((start, start.saturating_add(run_bytes)));
+                }
+                remaining -= run_bytes;
+            }
+        }
+    }
+    Ok(unique_range_bytes(phys_ranges))
+}
+
 fn read_symlink_target(bytes: &[u8], sb: &ExtSuperblock, inode: &ExtInode) -> Result<String> {
     let target_len = usize::try_from(inode.size.min(65_536))
         .map_err(|_| ZiprError::CorruptHeader("EXT symlink length overflow".into()))?;
@@ -664,9 +712,11 @@ fn walk_dir(
                                         )?;
                                     }
                                     EXT_S_IFREG => {
+                                        let packed_size =
+                                            compute_ext_packed_size(bytes, sb, &child)?;
                                         let mut e = VfsEntry::from_raw_path(id, &full_path, false);
                                         e.size = child.size;
-                                        e.packed_size = child.size.max(1);
+                                        e.packed_size = packed_size;
                                         e.permissions = Some((child.mode & 0x0FFF) as u32);
                                         e.modified_unix = Some(child.mtime);
                                         e.codec = CodecId::Filesystem;
@@ -757,7 +807,7 @@ impl ExtFsContainer {
                         if cancel_flag.load(Ordering::Relaxed) {
                             return Err(ZiprError::Cancelled);
                         }
-                        let take = (left as usize).min(zero_buf.len());
+                        let take = left.min(zero_buf.len() as u64) as usize;
                         written = written.saturating_add(take as u64);
                         bomb_guard.record_bytes(take as u64)?;
                         bomb_guard.check_ratio(entry_name, written, packed_size)?;
@@ -1202,6 +1252,12 @@ mod tests {
         for (label, use_extents) in [("ext4.img", true), ("ext2.img", false)] {
             let img = build_synthetic_ext(use_extents);
             let c = ExtFsContainer::open(ArchiveSource::from_bytes(label, img)).unwrap();
+            let sparse_entry = c
+                .entries()
+                .iter()
+                .find(|e| e.path == "sub/sparse.bin")
+                .unwrap();
+            assert_eq!(sparse_entry.packed_size, 4096 + 128, "{label}");
             let (vf, vb) = c.verify_all(None).unwrap();
             assert_eq!(vf, 1, "{label}");
             assert_eq!(vb, 8192 + 128, "{label}");
@@ -1284,5 +1340,46 @@ mod tests {
         assert_eq!(fs::read(out_dir.join("dir/hello.txt")).unwrap(), payload);
         assert_eq!(fs::read(out_dir.join("top.txt")).unwrap(), b"top-level");
         assert!(!out_dir.join("bad_link").exists());
+    }
+
+    #[test]
+    fn ext4_sparse_bomb_sets_zero_packed_size_and_triggers_bomb_guard() {
+        let mut img = build_synthetic_ext(true);
+        let bs = 4096usize;
+        let it_off = 2 * bs;
+        let off = it_off + (13 - 1) * 128;
+        let bomb_size = 40 * 1024 * 1024u64;
+        img[off + 4..off + 8].copy_from_slice(&(bomb_size as u32).to_le_bytes());
+        img[off + 108..off + 112].copy_from_slice(&((bomb_size >> 32) as u32).to_le_bytes());
+        let mut empty_ext = [0u8; 60];
+        empty_ext[0..2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        empty_ext[2..4].copy_from_slice(&0u16.to_le_bytes());
+        empty_ext[4..6].copy_from_slice(&4u16.to_le_bytes());
+        empty_ext[6..8].copy_from_slice(&0u16.to_le_bytes());
+        img[off + 40..off + 100].copy_from_slice(&empty_ext);
+
+        let c = ExtFsContainer::open(ArchiveSource::from_bytes("bomb.ext4", img)).unwrap();
+        let entry = c
+            .entries()
+            .iter()
+            .find(|e| e.path == "sub/sparse.bin")
+            .unwrap();
+        assert_eq!(entry.size, bomb_size);
+        assert_eq!(entry.packed_size, 0);
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(matches!(
+            c.read_entry_bytes(entry.id, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ExtractOptions::new(tmp.path().join("out"));
+        assert!(matches!(
+            c.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!opts.dest_dir.join("sub/sparse.bin").exists());
     }
 }

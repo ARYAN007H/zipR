@@ -62,7 +62,63 @@ struct ApfsExtent {
 #[derive(Debug, Clone)]
 struct ApfsFileSpec {
     size: u64,
+    packed_size: u64,
     extents: Vec<ApfsExtent>,
+}
+
+fn unique_range_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for (s, e) in ranges.into_iter().skip(1) {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    total.saturating_add(cur_end.saturating_sub(cur_start))
+}
+
+fn compute_apfs_packed_size(
+    size: u64,
+    extents: &[ApfsExtent],
+    block_size: u64,
+    block_count: u64,
+) -> u64 {
+    let mut remaining = size;
+    let mut logical_pos = 0u64;
+    let mut phys_ranges = Vec::new();
+    for ext in extents {
+        if remaining == 0 {
+            break;
+        }
+        if ext.logical_addr > logical_pos {
+            let gap = (ext.logical_addr - logical_pos).min(remaining);
+            logical_pos = logical_pos.saturating_add(gap);
+            remaining = remaining.saturating_sub(gap);
+        }
+        if remaining == 0 {
+            break;
+        }
+        let take = ext.len_bytes.min(remaining);
+        if ext.phys_block != 0
+            && ext.phys_block < block_count
+            && take > 0
+            && let Some(start) = ext.phys_block.checked_mul(block_size)
+        {
+            phys_ranges.push((start, start.saturating_add(take)));
+        }
+        logical_pos = logical_pos.saturating_add(take);
+        remaining = remaining.saturating_sub(take);
+    }
+    unique_range_bytes(phys_ranges)
 }
 
 #[derive(Debug, Clone)]
@@ -110,11 +166,14 @@ impl ApfsContainer {
         cancel: &AtomicBool,
     ) -> Result<u64> {
         let bytes = self.source.as_bytes();
-        let packed = spec.size.max(1);
+        let packed = spec.packed_size;
         let mut remaining = spec.size;
         let mut logical_pos = 0u64;
         let mut written = 0u64;
-        let zero_chunk = vec![0u8; STREAM_CHUNK_BYTES.min((spec.size as usize).max(4096))];
+        let zero_chunk = vec![
+            0u8;
+            STREAM_CHUNK_BYTES.min(usize::try_from(spec.size).unwrap_or(STREAM_CHUNK_BYTES).max(4096))
+        ];
 
         for ext in &spec.extents {
             if remaining == 0 {
@@ -148,7 +207,10 @@ impl ApfsContainer {
             if ext.phys_block == 0 {
                 let mut sparse = take_u64;
                 while sparse > 0 {
-                    let take = (sparse as usize).min(zero_chunk.len());
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    let take = sparse.min(zero_chunk.len() as u64) as usize;
                     let n = take as u64;
                     written = written.saturating_add(n);
                     guard.record_bytes(n)?;
@@ -198,7 +260,7 @@ impl ApfsContainer {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let take = (remaining as usize).min(zero_chunk.len());
+            let take = remaining.min(zero_chunk.len() as u64) as usize;
             let n = take as u64;
             written = written.saturating_add(n);
             guard.record_bytes(n)?;
@@ -273,10 +335,7 @@ impl ArchiveContainer for ApfsContainer {
             buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
             cap: cap_u64 as usize,
         };
-        let guard = BombGuard::new(BombLimits {
-            max_compression_ratio: None,
-            ..Default::default()
-        });
+        let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
         self.stream_spec(spec, &entry.path, &mut sink, &guard, &cancel)?;
         Ok(sink.buf)
@@ -880,11 +939,14 @@ fn parse_apfs(
                 let mut file_exts = extents.remove(&dr.file_id).unwrap_or_default();
                 file_exts.sort_by_key(|e| e.logical_addr);
                 let size = inode.map(|i| i.size).unwrap_or(0);
+                let packed_size =
+                    compute_apfs_packed_size(size, &file_exts, bs_u64, block_count);
                 entry.size = size;
-                entry.packed_size = size;
+                entry.packed_size = packed_size;
                 entry.codec = CodecId::Store;
                 Some(ApfsFileSpec {
                     size,
+                    packed_size,
                     extents: file_exts,
                 })
             } else {
@@ -1048,6 +1110,7 @@ mod tests {
         let c = ApfsContainer::open(ArchiveSource::from_bytes("test.apfs", img)).unwrap();
         assert_eq!(c.entries().len(), 1);
         assert_eq!(c.entries()[0].path, "hello.txt");
+        assert_eq!(c.entries()[0].packed_size, payload.len() as u64);
         assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), payload);
         assert_eq!(c.verify_all(None).unwrap(), (1, payload.len() as u64));
 
@@ -1073,5 +1136,100 @@ mod tests {
             ApfsContainer::open(ArchiveSource::from_bytes("bad.apfs", bad_chk)),
             Err(ZiprError::ChecksumMismatch { .. })
         ));
+    }
+
+    fn build_synthetic_apfs_sparse(file_size: u64) -> Vec<u8> {
+        let bs = 4096usize;
+        let blocks = 8u64;
+        let mut img = vec![0u8; bs * blocks as usize];
+
+        let mut nx = vec![0u8; bs];
+        nx[16..24].copy_from_slice(&1u64.to_le_bytes());
+        nx[32..36].copy_from_slice(NX_MAGIC);
+        nx[36..40].copy_from_slice(&(bs as u32).to_le_bytes());
+        nx[40..48].copy_from_slice(&blocks.to_le_bytes());
+        nx[152..160].copy_from_slice(&1u64.to_le_bytes());
+        nx[180..184].copy_from_slice(&1u32.to_le_bytes());
+        nx[184..192].copy_from_slice(&100u64.to_le_bytes());
+        seal_block(&mut nx);
+        img[0..bs].copy_from_slice(&nx);
+
+        let mut nx_omap = vec![0u8; bs];
+        nx_omap[48..56].copy_from_slice(&2u64.to_le_bytes());
+        seal_block(&mut nx_omap);
+        img[bs..bs * 2].copy_from_slice(&nx_omap);
+
+        let nx_tree = build_fixed_leaf_omap(bs, &[(100, 1, 3)]);
+        img[bs * 2..bs * 3].copy_from_slice(&nx_tree);
+
+        let mut apsb = vec![0u8; bs];
+        apsb[16..24].copy_from_slice(&1u64.to_le_bytes());
+        apsb[32..36].copy_from_slice(APSB_MAGIC);
+        apsb[72..80].copy_from_slice(&APFS_FS_UNENCRYPTED.to_le_bytes());
+        apsb[128..136].copy_from_slice(&4u64.to_le_bytes());
+        apsb[136..144].copy_from_slice(&200u64.to_le_bytes());
+        seal_block(&mut apsb);
+        img[bs * 3..bs * 4].copy_from_slice(&apsb);
+
+        let mut vol_omap = vec![0u8; bs];
+        vol_omap[48..56].copy_from_slice(&5u64.to_le_bytes());
+        seal_block(&mut vol_omap);
+        img[bs * 4..bs * 5].copy_from_slice(&vol_omap);
+
+        let vol_tree = build_fixed_leaf_omap(bs, &[(200, 1, 6)]);
+        img[bs * 5..bs * 6].copy_from_slice(&vol_tree);
+
+        let mut k_drec = Vec::new();
+        k_drec.extend_from_slice(&(((APFS_TYPE_DIR_REC as u64) << 60) | ROOT_INODE_ID).to_le_bytes());
+        let name = b"sparse.bin\0";
+        k_drec.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        k_drec.extend_from_slice(name);
+        let mut v_drec = vec![0u8; 18];
+        v_drec[0..8].copy_from_slice(&16u64.to_le_bytes());
+
+        let mut k_ino = Vec::new();
+        k_ino.extend_from_slice(&(((APFS_TYPE_INODE as u64) << 60) | 16).to_le_bytes());
+        let mut v_ino = vec![0u8; 92];
+        v_ino[80..82].copy_from_slice(&0o100644u16.to_le_bytes());
+        v_ino[84..92].copy_from_slice(&file_size.to_le_bytes());
+
+        let fs_node = build_var_leaf_fs(bs, &[(k_drec, v_drec), (k_ino, v_ino)]);
+        img[bs * 6..bs * 7].copy_from_slice(&fs_node);
+        img
+    }
+
+    #[test]
+    fn apfs_sparse_bomb_sets_zero_packed_size_and_triggers_bomb_guard() {
+        let small = build_synthetic_apfs_sparse(16 * 1024);
+        let c_small = ApfsContainer::open(ArchiveSource::from_bytes("small.apfs", small)).unwrap();
+        assert_eq!(c_small.entries()[0].size, 16 * 1024);
+        assert_eq!(c_small.entries()[0].packed_size, 0);
+        assert_eq!(
+            c_small.read_entry_bytes(0, None, None).unwrap(),
+            vec![0u8; 16 * 1024]
+        );
+        assert_eq!(c_small.verify_all(None).unwrap(), (1, 16 * 1024));
+
+        let bomb_size = 40 * 1024 * 1024u64;
+        let bomb = build_synthetic_apfs_sparse(bomb_size);
+        let c_bomb = ApfsContainer::open(ArchiveSource::from_bytes("bomb.apfs", bomb)).unwrap();
+        assert_eq!(c_bomb.entries()[0].size, bomb_size);
+        assert_eq!(c_bomb.entries()[0].packed_size, 0);
+        let err = c_bomb.verify_all(None).unwrap_err();
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref m) if m.contains("decompression bomb")),
+            "unexpected error: {err}"
+        );
+        assert!(matches!(
+            c_bomb.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ExtractOptions::new(tmp.path().join("out"));
+        assert!(matches!(
+            c_bomb.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!opts.dest_dir.join("sparse.bin").exists());
     }
 }

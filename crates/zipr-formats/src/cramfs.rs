@@ -162,6 +162,49 @@ fn validate_child_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn compute_cramfs_packed_size(bytes: &[u8], sb: &CramFsSuperblock, loc: CramFsFileLoc) -> u64 {
+    let total_size = loc.size as usize;
+    if total_size == 0 {
+        return 0;
+    }
+    let num_blocks = total_size.div_ceil(CRAMFS_PAGE_SIZE);
+    let Some(ptr_table_bytes) = num_blocks.checked_mul(4) else {
+        return 0;
+    };
+    let Some(data_start) = loc.data_offset.checked_add(ptr_table_bytes) else {
+        return 0;
+    };
+    if data_start > sb.size {
+        return 0;
+    }
+    let mut prev_end = data_start;
+    let mut physical = 0u64;
+    for i in 0..num_blocks {
+        let ptr_off = loc.data_offset + i * 4;
+        let raw_ptr = u32::from_le_bytes(bytes[ptr_off..ptr_off + 4].try_into().expect("4"));
+        let (is_direct, ptr) = if sb.ext_block_ptrs {
+            (
+                (raw_ptr & CRAMFS_BLK_FLAG_DIRECT_PTR) != 0,
+                (raw_ptr & CRAMFS_BLK_OFFSET_MASK) as usize,
+            )
+        } else {
+            (false, raw_ptr as usize)
+        };
+        if is_direct {
+            break;
+        }
+        if raw_ptr == 0 || ptr == prev_end {
+            continue;
+        }
+        if ptr < prev_end || ptr > sb.size {
+            break;
+        }
+        physical = physical.saturating_add((ptr - prev_end) as u64);
+        prev_end = ptr;
+    }
+    physical
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_cramfs_file<W: Write + ?Sized>(
     bytes: &[u8],
@@ -286,7 +329,7 @@ fn decode_symlink_target(bytes: &[u8], sb: &CramFsSuperblock, loc: CramFsFileLoc
         sb,
         loc,
         "symlink",
-        (loc.size as u64).max(1),
+        compute_cramfs_packed_size(bytes, sb, loc),
         &mut out,
         &guard,
         &cancel,
@@ -402,7 +445,7 @@ fn walk_dir(
                 };
                 let mut e = VfsEntry::from_raw_path(id, &full_path, false);
                 e.size = child.size as u64;
-                e.packed_size = (child.size as u64).max(1);
+                e.packed_size = compute_cramfs_packed_size(bytes, sb, loc);
                 e.permissions = Some((child.mode & 0x0FFF) as u32);
                 e.codec = CodecId::Deflate;
                 entries.push(e);
@@ -851,6 +894,8 @@ mod tests {
         assert_eq!(container.read_entry_bytes(hello.id, None, None).unwrap(), b"hello cramfs");
 
         let big_entry = container.entries().iter().find(|e| e.path == "sub/big.bin").unwrap();
+        assert!(big_entry.packed_size > CRAMFS_PAGE_SIZE as u64);
+        assert!(big_entry.packed_size < big.len() as u64);
         assert_eq!(container.read_entry_bytes(big_entry.id, None, None).unwrap(), big);
 
         let sym = container.entries().iter().find(|e| e.path == "link.bin").unwrap();
@@ -907,6 +952,45 @@ mod tests {
         assert!(matches!(
             CramFsContainer::open(ArchiveSource::from_bytes("trav.cramfs", trav)),
             Err(ZiprError::PathTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn cramfs_pure_hole_file_has_zero_packed_size() {
+        let mut img = vec![0u8; CRAMFS_MIN_IMAGE_SIZE];
+        let hole_size = 64 * 1024u32;
+        let num_blocks = (hole_size as usize) / CRAMFS_PAGE_SIZE;
+        let file_off = img.len();
+        img.resize(file_off + num_blocks * 4, 0);
+        let dir_off = img.len();
+        let name = pad4(b"holes.bin");
+        img.extend_from_slice(&encode_inode(
+            S_IFREG | 0o644,
+            0,
+            hole_size,
+            0,
+            name.len(),
+            file_off,
+        ));
+        img.extend_from_slice(&name);
+        let root_inode = encode_inode(S_IFDIR | 0o755, 0, (12 + name.len()) as u32, 0, 0, dir_off);
+        finalize_superblock(&mut img, CRAMFS_FLAG_FSID_VERSION_2, root_inode);
+
+        let c = CramFsContainer::open(ArchiveSource::from_bytes("holes.cramfs", img)).unwrap();
+        assert_eq!(c.entries()[0].size, hole_size as u64);
+        assert_eq!(c.entries()[0].packed_size, 0);
+        assert_eq!(
+            c.read_entry_bytes(0, None, None).unwrap(),
+            vec![0u8; hole_size as usize]
+        );
+        let tight = BombLimits {
+            max_compression_ratio: Some(250.0),
+            ratio_check_min_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        assert!(matches!(
+            c.write_entry_to(0, None, &tight, None, &mut io::sink()),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
     }
 }

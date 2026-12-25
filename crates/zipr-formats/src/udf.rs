@@ -123,6 +123,50 @@ struct UdfFileData {
     extents: Vec<FileExtent>,
 }
 
+fn unique_range_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for (s, e) in ranges.into_iter().skip(1) {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    total.saturating_add(cur_end.saturating_sub(cur_start))
+}
+
+fn compute_udf_packed_size(data: &UdfFileData) -> u64 {
+    let mut remaining = data.info_length;
+    let mut phys_ranges = Vec::new();
+    for ext in &data.extents {
+        if remaining == 0 {
+            break;
+        }
+        match *ext {
+            FileExtent::Inline(off, len) | FileExtent::Mapped { offset: off, len } => {
+                let take = remaining.min(len as u64);
+                if take > 0 {
+                    let start = off as u64;
+                    phys_ranges.push((start, start.saturating_add(take)));
+                }
+                remaining -= take;
+            }
+            FileExtent::Sparse { len } => {
+                remaining = remaining.saturating_sub(len.min(remaining));
+            }
+        }
+    }
+    unique_range_bytes(phys_ranges)
+}
+
 fn crc_itu_t(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &b in data {
@@ -592,7 +636,7 @@ fn stream_udf_data<W: Write + ?Sized>(
                     if cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let take = (left as usize).min(zero_buf.len());
+                    let take = left.min(zero_buf.len() as u64) as usize;
                     written = written.saturating_add(take as u64);
                     bomb_guard.record_bytes(take as u64)?;
                     bomb_guard.check_ratio(entry_name, written, packed_size)?;
@@ -602,6 +646,12 @@ fn stream_udf_data<W: Write + ?Sized>(
                 }
             }
         }
+    }
+    if remaining > 0 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "UDF entry '{entry_name}' extent map shorter than info_length ({written} < {})",
+            data.info_length
+        )));
     }
     Ok(written)
 }
@@ -621,7 +671,7 @@ fn read_all_bounded(bytes: &[u8], data: &UdfFileData, cap: usize) -> Result<Vec<
         bytes,
         data,
         "udf_meta",
-        data.info_length.max(1),
+        compute_udf_packed_size(data),
         &mut out,
         &zero_buf,
         &guard,
@@ -789,9 +839,10 @@ fn walk_dir(
                     )?;
                 }
                 ICB_TYPE_FILE => {
+                    let packed_size = compute_udf_packed_size(&child_fe.data);
                     let mut e = VfsEntry::from_raw_path(id, &full_path, false);
                     e.size = child_fe.data.info_length;
-                    e.packed_size = child_fe.data.info_length.max(1);
+                    e.packed_size = packed_size;
                     e.permissions = Some(posix_mode);
                     e.modified_unix = child_fe.mtime;
                     e.codec = CodecId::Filesystem;
@@ -1278,12 +1329,15 @@ mod tests {
         assert_eq!(container.entries().len(), 2);
 
         let e_inline = container.entries().iter().find(|e| e.path == "inline.txt").unwrap();
+        assert_eq!(e_inline.packed_size, 17);
         assert_eq!(
             container.read_entry_bytes(e_inline.id, None, None).unwrap(),
             b"hello udf inline!"
         );
 
         let e_sparse = container.entries().iter().find(|e| e.path == "café.bin").unwrap();
+        assert_eq!(e_sparse.size, 16);
+        assert_eq!(e_sparse.packed_size, 6);
         let mut expected = b"ABCDEF".to_vec();
         expected.extend_from_slice(&[0u8; 10]);
         assert_eq!(
@@ -1337,6 +1391,59 @@ mod tests {
         assert!(matches!(
             UdfContainer::open(ArchiveSource::from_bytes("trav.udf", trav)),
             Err(ZiprError::PathTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn udf_rejects_short_extent_and_sparse_bomb() {
+        let sec = 2048usize;
+        let part_start = 264usize;
+
+        // Short extent: info_length = 100 but only 6 bytes mapped.
+        let mut short_img = build_sample_udf();
+        let mut short_ads = [0u8; 8];
+        write_short_ad(&mut short_ads[0..8], 6, 4);
+        let fe_short = make_fe(ICB_TYPE_FILE, AD_TYPE_SHORT, 100, &short_ads, 3, true);
+        short_img[(part_start + 3) * sec..(part_start + 4) * sec].copy_from_slice(&fe_short);
+        let c_short = UdfContainer::open(ArchiveSource::from_bytes("short.udf", short_img)).unwrap();
+        let e_short = c_short.entries().iter().find(|e| e.path == "café.bin").unwrap();
+        assert!(matches!(
+            c_short.read_entry_bytes(e_short.id, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+        assert!(matches!(
+            c_short.write_entry_to(e_short.id, None, &BombLimits::default(), None, &mut Vec::new()),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+        assert!(matches!(
+            c_short.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            c_short.extract_to(&ExtractOptions::new(tmp.path()), None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+        assert!(!tmp.path().join("café.bin").exists());
+
+        // Sparse bomb: 40 MiB sparse extent has packed_size = 0 and triggers BombGuard.
+        let bomb_size = 40 * 1024 * 1024u64;
+        let mut bomb_img = build_sample_udf();
+        let mut bomb_ads = [0u8; 8];
+        write_short_ad(&mut bomb_ads[0..8], (2u32 << 30) | (bomb_size as u32), 0);
+        let fe_bomb = make_fe(ICB_TYPE_FILE, AD_TYPE_SHORT, bomb_size, &bomb_ads, 3, true);
+        bomb_img[(part_start + 3) * sec..(part_start + 4) * sec].copy_from_slice(&fe_bomb);
+        let c_bomb = UdfContainer::open(ArchiveSource::from_bytes("bomb.udf", bomb_img)).unwrap();
+        let e_bomb = c_bomb.entries().iter().find(|e| e.path == "café.bin").unwrap();
+        assert_eq!(e_bomb.size, bomb_size);
+        assert_eq!(e_bomb.packed_size, 0);
+        assert!(matches!(
+            c_bomb.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(matches!(
+            c_bomb.read_entry_bytes(e_bomb.id, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
     }
 }

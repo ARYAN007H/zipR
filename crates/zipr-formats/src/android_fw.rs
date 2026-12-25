@@ -122,6 +122,26 @@ struct LpPartitionData {
     extents: Vec<LpExtent>,
 }
 
+fn unique_range_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for (s, e) in ranges.into_iter().skip(1) {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    total.saturating_add(cur_end.saturating_sub(cur_start))
+}
+
 fn parse_lp_table_desc(buf: &[u8], tables_size: usize) -> Result<LpTableDesc> {
     let offset = usize::try_from(u32::from_le_bytes(buf[0..4].try_into().expect("4")))
         .map_err(|_| ZiprError::CorruptHeader("LP table offset overflow".into()))?;
@@ -295,6 +315,7 @@ fn parse_lp(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LpPartitionData>)> {
         }
 
         let mut extents = Vec::with_capacity(num_ext as usize);
+        let mut phys_ranges = Vec::new();
         let mut virtual_size = 0u64;
         for ei in first_ext..end_ext {
             let e_off = ext_desc.offset + (ei as usize) * ext_desc.entry_size;
@@ -326,6 +347,9 @@ fn parse_lp(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LpPartitionData>)> {
                             "LP linear extent for {file_name} extends beyond image"
                         )));
                     }
+                    if byte_len > 0 {
+                        phys_ranges.push((byte_offset, ext_end));
+                    }
                     extents.push(LpExtent::Linear {
                         byte_offset,
                         byte_len,
@@ -345,7 +369,7 @@ fn parse_lp(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LpPartitionData>)> {
         let id = entries.len() as u64;
         let mut entry = VfsEntry::from_raw_path(id, &file_name, false);
         entry.size = virtual_size;
-        entry.packed_size = virtual_size.max(1);
+        entry.packed_size = unique_range_bytes(phys_ranges);
         entry.codec = CodecId::Filesystem;
         entries.push(entry);
         partitions.push(LpPartitionData {
@@ -407,7 +431,7 @@ fn stream_lp_partition<W: Write + ?Sized>(
                     if cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let take = (left as usize).min(zero_buf.len());
+                    let take = left.min(zero_buf.len() as u64) as usize;
                     written = written.saturating_add(take as u64);
                     bomb_guard.record_bytes(take as u64)?;
                     bomb_guard.check_ratio(entry_name, written, packed_size)?;
@@ -1720,6 +1744,8 @@ mod tests {
         assert_eq!(c.format(), FormatId::Lp);
         assert_eq!(c.entries().len(), 1);
         assert_eq!(c.entries()[0].path, "system.img");
+        assert_eq!(c.entries()[0].size, 1536);
+        assert_eq!(c.entries()[0].packed_size, 1024);
 
         let mut expected = vec![0xABu8; 1024];
         expected.extend_from_slice(&[0u8; 512]);
@@ -1774,6 +1800,58 @@ mod tests {
             LpContainer::open(ArchiveSource::from_bytes("huge.img", huge)),
             Err(ZiprError::CorruptHeader(_))
         ));
+    }
+
+    #[test]
+    fn lp_zero_extent_triggers_bomb_guard() {
+        let zero_size = 40 * 1024 * 1024u64;
+        let zero_sectors = zero_size / LP_SECTOR_SIZE;
+        let mut img = vec![0u8; 32 * 1024];
+        let mut tables = vec![0u8; 52 + 24];
+        tables[0..5].copy_from_slice(b"zeros");
+        tables[44..48].copy_from_slice(&1u32.to_le_bytes());
+        tables[52..60].copy_from_slice(&zero_sectors.to_le_bytes());
+        tables[60..64].copy_from_slice(&LP_TARGET_ZERO.to_le_bytes());
+
+        let mut hdr = [0u8; 128];
+        hdr[0..4].copy_from_slice(&LP_HEADER_MAGIC.to_le_bytes());
+        hdr[4..6].copy_from_slice(&LP_MAJOR_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&128u32.to_le_bytes());
+        hdr[44..48].copy_from_slice(&(tables.len() as u32).to_le_bytes());
+        hdr[48..80].copy_from_slice(&sha256_hash(&tables));
+        hdr[80..84].copy_from_slice(&0u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&1u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&52u32.to_le_bytes());
+        hdr[92..96].copy_from_slice(&52u32.to_le_bytes());
+        hdr[96..100].copy_from_slice(&1u32.to_le_bytes());
+        hdr[100..104].copy_from_slice(&24u32.to_le_bytes());
+        let h_hash = sha256_hash(&hdr);
+        hdr[12..44].copy_from_slice(&h_hash);
+
+        img[8192..8192 + 128].copy_from_slice(&hdr);
+        img[8192 + 128..8192 + 128 + tables.len()].copy_from_slice(&tables);
+
+        let c = LpContainer::open(ArchiveSource::from_bytes("zeros.img", img)).unwrap();
+        assert_eq!(c.entries()[0].size, zero_size);
+        assert_eq!(c.entries()[0].packed_size, 0);
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(matches!(
+            c.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(matches!(
+            c.write_entry_to(0, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            c.extract_to(&ExtractOptions::new(tmp.path()), None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!tmp.path().join("zeros.img").exists());
     }
 
     fn push_avb_desc(out: &mut Vec<u8>, tag: u64, body: &[u8]) {
