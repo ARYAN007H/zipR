@@ -73,7 +73,7 @@ impl ProbEntry {
     }
 }
 
-/// Forward MSB-first 32-bit range decoder.
+/// Forward 32-bit range decoder using 16-bit LE words per `[MS-LZMS]`.
 struct RangeDecoder<'a> {
     data: &'a [u8],
     pos: usize,
@@ -90,7 +90,9 @@ impl<'a> RangeDecoder<'a> {
                 message: "LZMS input shorter than 4-byte range-coder seed".into(),
             });
         }
-        let code = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let hi = u16::from_le_bytes([data[0], data[1]]) as u32;
+        let lo = u16::from_le_bytes([data[2], data[3]]) as u32;
+        let code = (hi << 16) | lo;
         Ok(Self {
             data,
             pos: 4,
@@ -101,35 +103,45 @@ impl<'a> RangeDecoder<'a> {
     }
 
     #[inline]
-    fn next_byte(&mut self) -> Result<u8> {
-        if self.pos < self.data.len() {
-            let b = self.data[self.pos];
-            self.pos += 1;
-            Ok(b)
+    fn next_word(&mut self) -> Result<u16> {
+        if self.pos.checked_add(2).is_some_and(|e| e <= self.data.len()) {
+            let w = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+            self.pos += 2;
+            Ok(w)
         } else {
-            self.overread = self.overread.saturating_add(1);
-            if self.overread > 8 {
+            let rem = self.data.len().saturating_sub(self.pos);
+            let add = 2usize.saturating_sub(rem);
+            if self.overread.saturating_add(add) > 2 {
                 return Err(ZiprError::Codec {
                     codec: "LZMS".into(),
                     message: "truncated LZMS range-coder stream".into(),
                 });
             }
-            Ok(0)
+            let w = if rem == 1 {
+                let b = self.data[self.pos] as u16;
+                self.pos += 1;
+                b
+            } else {
+                0
+            };
+            self.overread = self.overread.saturating_add(add);
+            Ok(w)
         }
     }
 
     #[inline]
     fn normalize(&mut self) -> Result<()> {
-        while self.range <= 0x00FF_FFFF {
-            self.range <<= 8;
-            let b = self.next_byte()?;
-            self.code = (self.code << 8) | (b as u32);
+        while self.range <= 0xFFFF {
+            self.range <<= 16;
+            let w = self.next_word()?;
+            self.code = (self.code << 16) | (w as u32);
         }
         Ok(())
     }
 
     #[inline]
     fn decode_bit(&mut self, entry: &mut ProbEntry) -> Result<u32> {
+        self.normalize()?;
         let prob = entry.prob_zero();
         let bound = (self.range >> 6).saturating_mul(prob).max(1);
         let bit = if self.code < bound {
@@ -141,7 +153,6 @@ impl<'a> RangeDecoder<'a> {
             1
         };
         entry.record(bit);
-        self.normalize()?;
         Ok(bit)
     }
 }
@@ -188,7 +199,7 @@ impl<'a> RevBitReader<'a> {
     fn ensure_bits(&mut self, n: u32) -> Result<()> {
         debug_assert!(n <= 32);
         while self.bits_left < n {
-            if self.overread > 8 {
+            if self.overread >= 2 {
                 return Err(ZiprError::Codec {
                     codec: "LZMS".into(),
                     message: "truncated LZMS backward bitstream".into(),
@@ -209,11 +220,19 @@ impl<'a> RevBitReader<'a> {
     }
 
     #[inline]
-    fn drop_bits(&mut self, n: u32) {
-        if n > 0 {
-            self.buf <<= n;
-            self.bits_left = self.bits_left.saturating_sub(n);
+    fn consume_bits(&mut self, n: u32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
         }
+        if self.bits_left < n || ((self.bits_left - n) as usize) < self.overread.saturating_mul(8) {
+            return Err(ZiprError::Codec {
+                codec: "LZMS".into(),
+                message: "truncated LZMS backward bitstream".into(),
+            });
+        }
+        self.buf <<= n;
+        self.bits_left -= n;
+        Ok(())
     }
 
     #[inline]
@@ -222,7 +241,7 @@ impl<'a> RevBitReader<'a> {
             return Ok(0);
         }
         let v = self.peek_bits(n)?;
-        self.drop_bits(n);
+        self.consume_bits(n)?;
         Ok(v)
     }
 }
@@ -264,7 +283,7 @@ impl AdaptiveHuff {
         let peek = br.peek_bits(FAST_BITS as u32)? as usize;
         let fl = self.fast_len[peek] as usize;
         let sym = if fl > 0 {
-            br.drop_bits(fl as u32);
+            br.consume_bits(fl as u32)?;
             self.fast_sym[peek] as usize
         } else {
             let max_l = self.max_len.min(MAX_HUFF_CODE_BITS);
@@ -276,7 +295,7 @@ impl AdaptiveHuff {
                 let cnt = self.slow_count[len];
                 if cnt > 0 && c >= first && (c - first) < cnt as u32 {
                     let idx = self.slow_first_sym[len] + (c - first) as usize;
-                    br.drop_bits(len as u32);
+                    br.consume_bits(len as u32)?;
                     found = Some(self.slow_syms[idx] as usize);
                     break;
                 }
@@ -732,23 +751,69 @@ pub fn decompress_lzms(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Optional MS-LZMS x86 E8/E9 relative-to-absolute call/jump post-processing filter.
+/// Optional MS-LZMS x86 relative-to-absolute instruction filter (undo pass).
+///
+/// Matches `wimlib`'s `lzms_x86_filter(..., undo = true)`: ignores byte 0 and the
+/// trailing 16 bytes, skips `0xE9` (5 bytes), tracks recent low-16-bit target usages
+/// over a 65535-byte identification window, and reverses `0xE8` (max offset 511) and
+/// `0x48`/`0x4C` `LEA`/`MOV`, `0xF0 0x83 0x05`, `0xFF 0x15` (max offset 1023).
 pub fn decode_lzms_x86(buf: &mut [u8]) {
-    if buf.len() < 5 {
+    const ID_WINDOW_SIZE: i64 = 65_535;
+    const MAX_TRANS_OFFSET: i64 = 1_023;
+
+    if buf.len() <= 17 {
         return;
     }
-    let limit = buf.len() - 4;
-    let mut i = 0usize;
-    while i < limit {
-        let op = buf[i];
-        if op == 0xE8 || op == 0xE9 {
-            let abs = u32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
-            let rel = abs.wrapping_sub(i as u32);
-            buf[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
-            i += 5;
-        } else {
-            i += 1;
+    let mut last_target_usages = vec![-ID_WINDOW_SIZE - 1; 65_536];
+    let mut last_x86_pos: i64 = -MAX_TRANS_OFFSET - 1;
+
+    let mut pos = 1usize;
+    let tail = buf.len() - 16;
+    while pos < tail {
+        let op = buf[pos];
+        let (opcode_nbytes, max_trans) = match op {
+            0xFF if buf[pos + 1] == 0x15 => (2usize, MAX_TRANS_OFFSET),
+            0xF0 if buf[pos + 1] == 0x83 && buf[pos + 2] == 0x05 => (3usize, MAX_TRANS_OFFSET),
+            0x48 | 0x4C
+                if (buf[pos + 2] & 0x07) == 0x05
+                    && (buf[pos + 1] == 0x8D
+                        || (buf[pos + 1] == 0x8B
+                            && (op & 0x04) == 0
+                            && (buf[pos + 2] & 0xF0) == 0)) =>
+            {
+                (3usize, MAX_TRANS_OFFSET)
+            }
+            0xE9 => {
+                pos += 5;
+                continue;
+            }
+            0xE8 => (1usize, MAX_TRANS_OFFSET >> 1),
+            _ => {
+                pos += 1;
+                continue;
+            }
+        };
+
+        let i = pos as i64;
+        let disp_pos = pos + opcode_nbytes;
+        if i - last_x86_pos <= max_trans {
+            let n = u32::from_le_bytes([
+                buf[disp_pos],
+                buf[disp_pos + 1],
+                buf[disp_pos + 2],
+                buf[disp_pos + 3],
+            ]);
+            buf[disp_pos..disp_pos + 4].copy_from_slice(&n.wrapping_sub(i as u32).to_le_bytes());
         }
+        let target16 = (i as u16)
+            .wrapping_add(u16::from_le_bytes([buf[disp_pos], buf[disp_pos + 1]]))
+            as usize;
+        let i_end = i + opcode_nbytes as i64 + 3;
+        if i_end - last_target_usages[target16] <= ID_WINDOW_SIZE {
+            last_x86_pos = i_end;
+        }
+        last_target_usages[target16] = i_end;
+        pos = disp_pos + 4;
     }
 }
 
@@ -759,7 +824,7 @@ pub(crate) mod test_enc {
     pub(crate) struct RangeEncoder {
         low: u64,
         range: u32,
-        cache: u8,
+        cache: u16,
         cache_size: u64,
         out: Vec<u8>,
     }
@@ -776,6 +841,10 @@ pub(crate) mod test_enc {
         }
 
         pub(crate) fn encode_bit(&mut self, entry: &mut ProbEntry, bit: u32) {
+            if self.range <= 0xFFFF {
+                self.range <<= 16;
+                self.shift_low();
+            }
             let prob = entry.prob_zero();
             let bound = (self.range >> 6).saturating_mul(prob).max(1);
             if bit == 0 {
@@ -785,37 +854,34 @@ pub(crate) mod test_enc {
                 self.range = self.range.saturating_sub(bound).max(1);
             }
             entry.record(bit);
-            while self.range <= 0x00FF_FFFF {
-                self.range <<= 8;
-                self.shift_low();
-            }
         }
 
         fn shift_low(&mut self) {
-            let carry = (self.low >> 32) as u8;
-            if (self.low as u32) < 0xFF00_0000 || carry != 0 {
+            let carry = (self.low >> 32) as u16;
+            if (self.low as u32) < 0xFFFF_0000 || carry != 0 {
                 let mut temp = self.cache;
                 loop {
-                    self.out.push(temp.wrapping_add(carry));
-                    temp = 0xFF;
+                    self.out
+                        .extend_from_slice(&temp.wrapping_add(carry).to_le_bytes());
+                    temp = 0xFFFF;
                     self.cache_size -= 1;
                     if self.cache_size == 0 {
                         break;
                     }
                 }
-                self.cache = (self.low >> 24) as u8;
+                self.cache = (self.low >> 16) as u16;
             }
             self.cache_size += 1;
-            self.low = (self.low & 0x00FF_FFFF) << 8;
+            self.low = (self.low & 0x0000_FFFF) << 16;
         }
 
         pub(crate) fn finish(mut self) -> Vec<u8> {
-            for _ in 0..5 {
+            for _ in 0..3 {
                 self.shift_low();
             }
-            // Drop the initial leading dummy cache byte emitted by the carryless encoder.
-            if !self.out.is_empty() {
-                self.out.remove(0);
+            // Drop the initial leading dummy cache word emitted by the carryless encoder.
+            if self.out.len() >= 2 {
+                self.out.drain(0..2);
             }
             self.out
         }
@@ -1056,12 +1122,62 @@ mod tests {
     }
 
     #[test]
-    fn lzms_x86_filter_reverses_relative_calls() {
-        let mut buf = vec![0xE8, 0x05, 0x01, 0x00, 0x00, 0x90, 0xE9, 0x06, 0x02, 0x00, 0x00];
-        let orig = buf.clone();
-        decode_lzms_x86(&mut buf);
-        assert_eq!(&buf[1..5], &0x0000_0105u32.to_le_bytes());
-        assert_eq!(&buf[7..11], &0x0000_0200u32.to_le_bytes());
-        assert_ne!(buf, orig);
+    fn lzms_range_decoder_uses_le16_words_and_bounds_overread() {
+        let mut rc = RangeDecoder::new(&[0x34, 0x12, 0x78, 0x56]).unwrap();
+        assert_eq!(rc.code, 0x1234_5678);
+        assert_eq!(rc.next_word().unwrap(), 0);
+        // Second EOF word exceeds the 2-byte trailing tolerance.
+        assert!(rc.next_word().is_err());
+
+        // Truncated 4-byte stream must fail instead of synthesizing phantom zero bytes.
+        assert!(decompress_lzms(&[0u8; 4], 16).is_err());
+        assert!(decompress_lzms(&[0u8; 6], 64).is_err());
+
+        let mut br = RevBitReader::new(&[]);
+        assert!(br.ensure_bits(10).is_ok());
+        assert!(br.consume_bits(1).is_err());
+    }
+
+    #[test]
+    fn lzms_x86_filter_matches_wimlib_rules() {
+        // Buffers <= 17 bytes are left untouched.
+        let short = vec![0xE8, 0x05, 0x01, 0x00, 0x00, 0x90, 0xE9, 0x06, 0x02, 0x00, 0x00];
+        let mut short_out = short.clone();
+        decode_lzms_x86(&mut short_out);
+        assert_eq!(short_out, short);
+
+        // Construct encoded buffer matching wimlib's lzms_x86_filter(..., undo = false):
+        let mut expected = vec![0x90u8; 600];
+        expected[0] = 0xE8;
+        expected[1..5].copy_from_slice(&0x0200u32.to_le_bytes()); // byte 0 ignored
+        expected[6] = 0xE8;
+        expected[7..11].copy_from_slice(&(0x0200u32 - 6).to_le_bytes()); // 1st ref
+        expected[16] = 0xE8;
+        expected[17..21].copy_from_slice(&(0x0200u32 - 16).to_le_bytes()); // 2nd ref -> activates last_x86_pos=20
+        expected[24] = 0xE8;
+        expected[25..29].copy_from_slice(&0x0300u32.to_le_bytes()); // dist 4 <= 511 -> decoded
+        expected[30] = 0xE9;
+        expected[31..35].copy_from_slice(&0x0400u32.to_le_bytes()); // E9 explicitly skipped
+        expected[36..39].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        expected[39..43].copy_from_slice(&0x0500u32.to_le_bytes()); // LEA RIP-rel -> decoded
+        expected[44..46].copy_from_slice(&[0xFF, 0x15]);
+        expected[46..50].copy_from_slice(&0x0600u32.to_le_bytes()); // CALL [RIP+rel] -> decoded
+        expected[52..55].copy_from_slice(&[0xF0, 0x83, 0x05]);
+        expected[55..59].copy_from_slice(&0x0700u32.to_le_bytes()); // LOCK ADD [RIP+rel] -> decoded
+        // At offset 540: dist = 540 - 20 = 520 > 511 (E8 disabled) but <= 1023 (48 8D enabled).
+        expected[540] = 0xE8;
+        expected[541..545].copy_from_slice(&0x0800u32.to_le_bytes());
+        expected[550..553].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        expected[553..557].copy_from_slice(&0x0900u32.to_le_bytes());
+
+        let mut encoded = expected.clone();
+        encoded[25..29].copy_from_slice(&(0x0300u32 + 24).to_le_bytes());
+        encoded[39..43].copy_from_slice(&(0x0500u32 + 36).to_le_bytes());
+        encoded[46..50].copy_from_slice(&(0x0600u32 + 44).to_le_bytes());
+        encoded[55..59].copy_from_slice(&(0x0700u32 + 52).to_le_bytes());
+        encoded[553..557].copy_from_slice(&(0x0900u32 + 550).to_le_bytes());
+
+        decode_lzms_x86(&mut encoded);
+        assert_eq!(encoded, expected);
     }
 }

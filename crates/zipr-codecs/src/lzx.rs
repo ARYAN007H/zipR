@@ -16,6 +16,7 @@ const MAX_MAIN_ELEMENTS: usize = NUM_CHARS + 8 * 50; // 656 (window_bits = 21)
 const MAX_HUFF_BITS: usize = 16;
 const LZX_FRAME_SIZE: usize = 32_768;
 const LZX_E8_MAX_FRAMES: u64 = 32_768; // 1 GiB
+const LZX_E8_MAX_BYTES: u64 = LZX_E8_MAX_FRAMES * (LZX_FRAME_SIZE as u64);
 
 const BLOCKTYPE_VERBATIM: u32 = 1;
 const BLOCKTYPE_ALIGNED: u32 = 2;
@@ -89,7 +90,7 @@ impl<'a> WordBitReader<'a> {
     fn ensure_bits(&mut self, n: u32, codec: &str) -> Result<()> {
         debug_assert!(n <= 32);
         while self.bits_left < n {
-            if self.overread_bytes > 8 {
+            if self.overread_bytes >= 2 {
                 return Err(ZiprError::Codec {
                     codec: codec.into(),
                     message: "truncated bitstream".into(),
@@ -110,11 +111,20 @@ impl<'a> WordBitReader<'a> {
     }
 
     #[inline]
-    fn remove_bits(&mut self, n: u32) {
-        if n > 0 {
-            self.buf <<= n;
-            self.bits_left = self.bits_left.saturating_sub(n);
+    fn consume_bits(&mut self, n: u32, codec: &str) -> Result<()> {
+        if n == 0 {
+            return Ok(());
         }
+        if self.bits_left < n || ((self.bits_left - n) as usize) < self.overread_bytes.saturating_mul(8)
+        {
+            return Err(ZiprError::Codec {
+                codec: codec.into(),
+                message: "truncated bitstream".into(),
+            });
+        }
+        self.buf <<= n;
+        self.bits_left -= n;
+        Ok(())
     }
 
     #[inline]
@@ -123,7 +133,7 @@ impl<'a> WordBitReader<'a> {
             return Ok(0);
         }
         let v = self.peek_bits(n, codec)?;
-        self.remove_bits(n);
+        self.consume_bits(n, codec)?;
         Ok(v)
     }
 
@@ -139,11 +149,25 @@ impl<'a> WordBitReader<'a> {
             self.pos -= 2;
             self.bits_left -= 16;
             if self.overread_bytes > 0 {
-                self.overread_bytes = self.overread_bytes.saturating_sub(2);
+                let rolled = if self.pos >= self.data.len() {
+                    2
+                } else if self.pos + 1 >= self.data.len() {
+                    1
+                } else {
+                    0
+                };
+                self.overread_bytes = self.overread_bytes.saturating_sub(rolled);
             }
+        }
+        if self.overread_bytes > 0 {
+            return Err(ZiprError::Codec {
+                codec: codec.into(),
+                message: "truncated bitstream".into(),
+            });
         }
         self.buf = 0;
         self.bits_left = 0;
+        self.overread_bytes = 0;
         Ok(())
     }
 
@@ -363,7 +387,7 @@ impl CanonicalHuffman {
             let entry = self.fast[idx];
             let len = (entry >> 12) as u32;
             if len != 0 {
-                br.remove_bits(len);
+                br.consume_bits(len, codec)?;
                 return Ok(entry & 0x0FFF);
             }
         }
@@ -377,7 +401,7 @@ impl CanonicalHuffman {
                     codec: codec.into(),
                     message: "Huffman symbol index out of range".into(),
                 })?;
-                br.remove_bits(len as u32);
+                br.consume_bits(len as u32, codec)?;
                 return Ok(sym);
             }
         }
@@ -415,7 +439,7 @@ pub struct LzxDecoder {
     header_read: bool,
     intel_filesize: u32,
     intel_started: bool,
-    frames_decoded: u64,
+    bytes_decoded: u64,
     bytes_since_reset: usize,
 }
 
@@ -455,7 +479,7 @@ impl LzxDecoder {
             header_read: false,
             intel_filesize: 0,
             intel_started: false,
-            frames_decoded: 0,
+            bytes_decoded: 0,
             bytes_since_reset: 0,
         })
     }
@@ -489,7 +513,7 @@ impl LzxDecoder {
         self.header_read = false;
         self.intel_filesize = 0;
         self.intel_started = false;
-        self.frames_decoded = 0;
+        self.bytes_decoded = 0;
         self.bytes_since_reset = 0;
     }
 
@@ -570,10 +594,10 @@ impl LzxDecoder {
             // Apply Intel E8 call translation per <= 32 KiB frame when signalled.
             if self.intel_filesize != 0
                 && self.intel_started
-                && self.frames_decoded < LZX_E8_MAX_FRAMES
+                && self.bytes_decoded < LZX_E8_MAX_BYTES
                 && got > 10
             {
-                let cur_base = self.frames_decoded.saturating_mul(LZX_FRAME_SIZE as u64) as i64;
+                let cur_base = self.bytes_decoded as i64;
                 apply_e8_translation(
                     &mut out[frame_start_out..frame_start_out + got],
                     cur_base,
@@ -582,7 +606,7 @@ impl LzxDecoder {
             }
 
             produced += got;
-            self.frames_decoded = self.frames_decoded.saturating_add(1);
+            self.bytes_decoded = self.bytes_decoded.saturating_add(got as u64);
             self.bytes_since_reset = self.bytes_since_reset.saturating_add(got);
         }
 
@@ -1172,6 +1196,11 @@ pub fn decompress_xpress_huffman(input: &[u8], expected_len: usize) -> Result<Ve
             let offset_bits = (s >> 4) as u32;
             let mut match_len = s & 0x0F;
 
+            // Per [MS-XCA] §2.2.4 / wimlib xpress_decompress.c, ensure 16 buffered bits
+            // and consume offset bits before reading raw extended-length bytes.
+            br.ensure_bits(16, "XPRESS-Huffman")?;
+            let offset = (1u32 << offset_bits) | br.read_bits(offset_bits, "XPRESS-Huffman")?;
+
             if match_len == 15 {
                 let ext = br.read_raw_u8("XPRESS-Huffman")? as usize;
                 if ext == 255 {
@@ -1189,8 +1218,6 @@ pub fn decompress_xpress_huffman(input: &[u8], expected_len: usize) -> Result<Ve
                 codec: "XPRESS-Huffman".into(),
                 message: "XPRESS-Huffman match length overflow".into(),
             })?;
-
-            let offset = (1u32 << offset_bits) | br.read_bits(offset_bits, "XPRESS-Huffman")?;
             let off_usize = offset as usize;
             if off_usize == 0 || off_usize > out.len() {
                 return Err(ZiprError::Codec {
@@ -1609,6 +1636,93 @@ mod tests {
 
         let got = decompress_xpress_huffman(&packed, 18).unwrap();
         assert_eq!(got, b"hello hello hello!");
+    }
+
+    #[test]
+    fn xpress_huffman_reads_offset_bits_before_extended_length_bytes() {
+        // Force ensure_bits(16) refill after decoding a match symbol (len=15, ext byte):
+        // - 'A'(2): loads word 0 (pos=258, bits_left=16) -> consumes 2 (bits_left=14).
+        // - 'B'(2): loads word 1 (pos=260, bits_left=30) -> consumes 2 (bits_left=28).
+        // - 'A'x3(6): bits_left=22.
+        // - match_sym(8): 22 >= 16 (no load) -> consumes 8 (bits_left=14 < 16!).
+        // - ensure_bits(16) must load word 2 (pos=262) BEFORE read_raw_u8 reads ext at pos=262.
+        // With offset_bits=2, offset_val=1 -> offset=(1<<2)|1=5 ("ABAAA"), ext=2 -> match_len=20.
+        let match_sym = 256 + (2 << 4) + 15;
+        let mut lens = [0u8; 512];
+        lens[b'A' as usize] = 2;
+        lens[b'B' as usize] = 2;
+        lens[match_sym] = 8;
+        let codes = canonical_codes(&lens);
+
+        let mut table = [0u8; 256];
+        for i in 0..256 {
+            table[i] = (lens[2 * i] & 0x0F) | (lens[2 * i + 1] << 4);
+        }
+
+        // Bitstream layout per [MS-XCA] §2.2.4:
+        // 'A'(2) 'B'(2) 'A'(2) 'A'(2) 'A'(2) match_sym(8) => 18 bits.
+        // offset_bits=2 sit at bits 18..20 (inside word 1); bits_left=14 < 16 after match_sym
+        // triggers ensure_bits(16) to prefetch word 2 (bytes 4..6) BEFORE reading raw ext byte 6.
+        let mut packed = table.to_vec();
+        let mut bw = WordBitWriter::new();
+        for &ch in b"ABAAA" {
+            let (c, l) = codes[ch as usize];
+            bw.write_bits(c, l as u32);
+        }
+        let (mc, ml) = codes[match_sym];
+        bw.write_bits(mc, ml as u32);
+        bw.write_bits(1, 2); // offset = (1<<2) | 1 = 5
+        bw.write_bits(0, 12); // pad word 1 to 32 bits
+        bw.write_bits(0, 16); // word 2 (prefetched by ensure_bits(16) before ext byte!)
+        packed.extend_from_slice(&bw.finish());
+        packed.push(2); // ext = 2 => match_len = 2 + 15 + 3 = 20
+
+        let got = decompress_xpress_huffman(&packed, 25).unwrap();
+        let mut expected = b"ABAAA".to_vec();
+        expected.extend_from_slice(&b"ABAAA".repeat(4));
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn xpress_huffman_rejects_header_only_truncated_stream() {
+        let mut header_only = vec![0u8; 256];
+        header_only[0] = 0x01; // symbol 0 has code length 1
+        assert!(decompress_xpress_huffman(&header_only, 1).is_err());
+        assert!(decompress_xpress_huffman(&header_only, 65).is_err());
+    }
+
+    #[test]
+    fn lzx_e8_cur_base_tracks_actual_bytes_with_non_32k_reset_interval() {
+        let filesize = 0x1000u32;
+        let mut chunk1 = vec![0x90u8; 20];
+        chunk1[0] = 0xE8;
+        chunk1[1..5].copy_from_slice(&0x0040i32.to_le_bytes());
+
+        let mut chunk2 = vec![0x90u8; 20];
+        chunk2[0] = 0xE8;
+        chunk2[1..5].copy_from_slice(&0x0040i32.to_le_bytes());
+
+        let mut bw = WordBitWriter::new();
+        bw.write_bits(1, 1); // intel E8 enabled
+        bw.write_bits(filesize >> 16, 16);
+        bw.write_bits(filesize & 0xFFFF, 16);
+        bw.write_bits(BLOCKTYPE_UNCOMPRESSED, 3);
+        bw.write_bits(0, 16);
+        bw.write_bits(20, 8);
+        bw.align_lzx_uncompressed();
+        bw.write_raw_bytes(&1u32.to_le_bytes());
+        bw.write_raw_bytes(&1u32.to_le_bytes());
+        bw.write_raw_bytes(&1u32.to_le_bytes());
+        bw.write_raw_bytes(&chunk1);
+        let mut stream = bw.finish();
+        stream.extend_from_slice(&encode_lzx_uncompressed_block(&chunk2, 1, 1, 1, false));
+
+        let mut dec = LzxDecoder::new(15, Some(20)).unwrap();
+        let got = dec.decompress(&stream, 40).unwrap();
+        // Frame 1 starts at logical offset 0 -> 0x40 - 0 = 0x40.
+        assert_eq!(&got[1..5], &0x0040i32.to_le_bytes());
+        // Frame 2 starts at logical offset 20 (NOT 32768!) -> 0x40 - 20 = 0x2C.
+        assert_eq!(&got[21..25], &0x002Ci32.to_le_bytes());
     }
 
     #[test]
