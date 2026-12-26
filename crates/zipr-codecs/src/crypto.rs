@@ -367,11 +367,19 @@ pub const ZIPR_V2_ARGON2_M_COST_KIB: u32 = 65_536;
 pub const ZIPR_V2_ARGON2_T_COST: u32 = 3;
 /// OWASP-recommended Argon2id parallelism for `.zipr` v2.
 pub const ZIPR_V2_ARGON2_P_COST: u32 = 1;
+/// Maximum accepted Argon2id memory cost in KiB for untrusted `.zipr` v2 headers (128 MiB).
+pub const ZIPR_V2_ARGON2_MAX_M_COST_KIB: u32 = 128 * 1024;
+/// Maximum accepted Argon2id iteration count for untrusted `.zipr` v2 headers.
+pub const ZIPR_V2_ARGON2_MAX_T_COST: u32 = 8;
+/// Maximum accepted Argon2id parallelism for untrusted `.zipr` v2 headers.
+pub const ZIPR_V2_ARGON2_MAX_P_COST: u32 = 4;
+/// Maximum combined Argon2id work (`m_cost_kib * t_cost`, 512 MiB-passes) for untrusted headers.
+pub const ZIPR_V2_ARGON2_MAX_WORK_KIB_PASSES: u64 = 512 * 1024;
 
 /// Derive a 32-byte master key with explicit, bounds-checked Argon2id parameters.
 ///
-/// The bounds keep hostile archives from forcing a multi-gigabyte / multi-minute KDF run while
-/// still allowing generous tuning. The returned key is zeroized on drop.
+/// The bounds keep hostile archives from forcing excessive memory/CPU KDF runs while
+/// still allowing reasonable tuning above the v2 defaults. The returned key is zeroized on drop.
 pub fn derive_key_argon2id_params(
     password: &str,
     salt: &[u8; 16],
@@ -379,9 +387,11 @@ pub fn derive_key_argon2id_params(
     t_cost: u32,
     p_cost: u32,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>> {
-    if !(1024..=256 * 1024).contains(&m_cost_kib)
-        || !(1..=32).contains(&t_cost)
-        || !(1..=16).contains(&p_cost)
+    let work = u64::from(m_cost_kib).saturating_mul(u64::from(t_cost));
+    if !(1024..=ZIPR_V2_ARGON2_MAX_M_COST_KIB).contains(&m_cost_kib)
+        || !(1..=ZIPR_V2_ARGON2_MAX_T_COST).contains(&t_cost)
+        || !(1..=ZIPR_V2_ARGON2_MAX_P_COST).contains(&p_cost)
+        || work > ZIPR_V2_ARGON2_MAX_WORK_KIB_PASSES
     {
         return Err(ZiprError::CorruptHeader(format!(
             "Argon2id KDF parameters out of safe bounds (m={m_cost_kib} KiB, t={t_cost}, p={p_cost})"
@@ -497,9 +507,13 @@ pub fn derive_rar5_keys(
     password: &str,
     salt: &[u8; 16],
     kdf_count: u8,
-) -> ([u8; 32], [u8; 32], [u8; 12]) {
-    let clamped = kdf_count.min(24);
-    let iterations = 1u32 << (clamped as u32);
+) -> Result<([u8; 32], [u8; 32], [u8; 12])> {
+    if kdf_count > 24 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "RAR5 KDF iteration count {kdf_count} exceeds spec maximum 24"
+        )));
+    }
+    let iterations = 1u32 << (kdf_count as u32);
     let base_mac = <Hmac<Sha256> as Mac>::new_from_slice(password.as_bytes())
         .expect("HMAC-SHA256 accepts any key length");
 
@@ -538,7 +552,7 @@ pub fn derive_rar5_keys(
     let check_digest = sha256_hash(&psw_check[..8]);
     psw_check[8..12].copy_from_slice(&check_digest[..4]);
 
-    (dk_key, dk_hash, psw_check)
+    Ok((dk_key, dk_hash, psw_check))
 }
 
 pub fn decrypt_aes256_cbc_nopad(
@@ -1062,11 +1076,55 @@ mod tests {
     #[test]
     fn rar5_kdf_produces_distinct_progression_and_valid_check_digest() {
         let salt = [0x11u8; 16];
-        let (key, hash_key, psw_check) = derive_rar5_keys("hunter2", &salt, 1);
+        let (key, hash_key, psw_check) = derive_rar5_keys("hunter2", &salt, 1).unwrap();
         assert_ne!(key, hash_key);
         let expected_sig = sha256_hash(&psw_check[..8]);
         assert!(ct_eq(&psw_check[8..12], &expected_sig[..4]));
         assert!(!ct_eq(&psw_check[..8], &[0u8; 8]));
+    }
+
+    #[test]
+    fn rar5_kdf_rejects_kdf_count_above_spec_max() {
+        let salt = [0x22u8; 16];
+        for bad in [25u8, 32, u8::MAX] {
+            let err = derive_rar5_keys("hunter2", &salt, bad).unwrap_err();
+            assert!(
+                matches!(err, ZiprError::CorruptHeader(_)),
+                "kdf_count={bad} expected CorruptHeader, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn argon2id_params_reject_dos_ceilings_and_allow_defaults() {
+        // Default v2 parameters must remain within the tightened acceptance bounds.
+        const _: () = assert!(ZIPR_V2_ARGON2_M_COST_KIB <= ZIPR_V2_ARGON2_MAX_M_COST_KIB);
+        const _: () = assert!(ZIPR_V2_ARGON2_T_COST <= ZIPR_V2_ARGON2_MAX_T_COST);
+        const _: () = assert!(ZIPR_V2_ARGON2_P_COST <= ZIPR_V2_ARGON2_MAX_P_COST);
+        const _: () = assert!(
+            (ZIPR_V2_ARGON2_M_COST_KIB as u64) * (ZIPR_V2_ARGON2_T_COST as u64)
+                <= ZIPR_V2_ARGON2_MAX_WORK_KIB_PASSES
+        );
+
+        let salt = [0x33u8; 16];
+        for (m, t, p) in [
+            (256 * 1024, 32, 16), // audit PoC
+            (128 * 1024 + 1, 1, 1),
+            (64 * 1024, 9, 1),
+            (64 * 1024, 1, 5),
+            (128 * 1024, 8, 1), // exceeds combined 512 MiB-pass bound
+            (512, 1, 1),
+            (4096, 0, 1),
+            (4096, 1, 0),
+        ] {
+            let err = derive_key_argon2id_params("pw", &salt, m, t, p).unwrap_err();
+            assert!(
+                matches!(err, ZiprError::CorruptHeader(_)),
+                "params ({m}, {t}, {p}) expected CorruptHeader, got {err:?}"
+            );
+        }
+
+        assert!(derive_key_argon2id_params("pw", &salt, 4096, 1, 1).is_ok());
     }
 
     #[test]

@@ -317,7 +317,7 @@ impl Rar5Container {
                             )));
                         }
                         let pw = password.ok_or(ZiprError::PasswordRequired)?;
-                        let (dk_key, _, psw_check) = derive_rar5_keys(pw, &salt, kdf);
+                        let (dk_key, _, psw_check) = derive_rar5_keys(pw, &salt, kdf)?;
                         if let Some(expected_chk) = check_value
                             && !ct_eq(&psw_check, &expected_chk)
                         {
@@ -718,7 +718,7 @@ impl Rar5Container {
                 )));
             }
             let pw = password.ok_or(ZiprError::PasswordRequired)?;
-            let (dk_key, dk_hash, psw_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count);
+            let (dk_key, dk_hash, psw_check) = derive_rar5_keys(pw, &crypt.salt, crypt.kdf_count)?;
             if let Some(expected_chk) = crypt.check_value
                 && !ct_eq(&psw_check, &expected_chk)
             {
@@ -2088,7 +2088,7 @@ mod tests {
     }
 
     fn rar5_header_crypt_body(password: &str, salt: &[u8; 16]) -> ([u8; 32], Vec<u8>) {
-        let (key, _, check_value) = derive_rar5_keys(password, salt, 0);
+        let (key, _, check_value) = derive_rar5_keys(password, salt, 0).unwrap();
         let mut body = vec![HDR_CRYPT as u8];
         push_vint(&mut body, 0); // header flags
         push_vint(&mut body, 0); // crypt version
@@ -2190,7 +2190,7 @@ mod tests {
         let payload = b"RAR5 keyed file checksum payload";
         let salt = [0x41; 16];
         let iv = [0x52; 16];
-        let (key, hash_key, check_value) = derive_rar5_keys(password, &salt, 0);
+        let (key, hash_key, check_value) = derive_rar5_keys(password, &salt, 0).unwrap();
         let padded = padded_aes_plaintext(payload);
         let ciphertext = encrypt_aes256_cbc_nopad(&key, &iv, &padded).unwrap();
         let crc_mac = rar5_hash_mac_crc32(&hash_key, crc32_hash(payload));
@@ -2270,7 +2270,7 @@ mod tests {
         let payload = b"encrypted RAR5 header data";
         let file_salt = [0x74; 16];
         let file_iv = [0x85; 16];
-        let (file_key, _, check_value) = derive_rar5_keys(password, &file_salt, 0);
+        let (file_key, _, check_value) = derive_rar5_keys(password, &file_salt, 0).unwrap();
         let ciphertext =
             encrypt_aes256_cbc_nopad(&file_key, &file_iv, &padded_aes_plaintext(payload)).unwrap();
         let extra = crypt_extra(
