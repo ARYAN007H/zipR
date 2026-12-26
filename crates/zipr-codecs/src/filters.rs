@@ -1,53 +1,155 @@
 use zipr_core::{Result, ZiprError};
 
-/// Reverse x86 BCJ (Branch/Call/Jump) relative-to-absolute address filter (7-Zip / XZ BCJ x86).
+/// Reverse x86 BCJ (Branch/Call/Jump) relative-to-absolute address filter
+/// (LZMA SDK `Bra86.c` `z7_BranchConvSt_X86`, `encoding = 0`).
 pub fn decode_bcj_x86(data: &mut [u8], ip_start: u32) {
     if data.len() < 5 {
         return;
     }
-    const MASK_TO_ALLOWED_STATUS: [bool; 8] = [true, true, true, false, true, false, false, false];
-    const MASK_TO_BIT_NUMBER: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
-    let mut prev_mask: u32 = 0;
-    let mut i = 0usize;
-    let limit = data.len() - 4;
-    while i < limit {
-        let b = data[i];
-        if b == 0xE8 || b == 0xE9 {
-            let msb = data[i + 4];
-            if (msb == 0x00 || msb == 0xFF) && MASK_TO_ALLOWED_STATUS[(prev_mask & 0x7) as usize] {
-                let mut src = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], msb]);
-                let ip = ip_start.wrapping_add(i as u32).wrapping_add(5);
-                let mut dest: u32;
-                loop {
-                    dest = src.wrapping_sub(ip);
-                    if prev_mask == 0 {
-                        break;
-                    }
-                    let bit = MASK_TO_BIT_NUMBER[(prev_mask & 0x7) as usize];
-                    let check_byte = (dest >> (24 - (bit * 8))) as u8;
-                    if check_byte != 0x00 && check_byte != 0xFF {
-                        break;
-                    }
-                    src = dest ^ ((1u32 << (32 - (bit * 8))).wrapping_sub(1));
+    #[inline]
+    fn need_conv_ms_byte(b: u8) -> bool {
+        b.wrapping_add(1) & 0xFE == 0
+    }
+    #[inline]
+    fn is_bcj_opcode(b: u8) -> bool {
+        (b & 0xFE) == 0xE8
+    }
+
+    let lim = data.len() - 4;
+    let pc = ip_start.wrapping_add(4);
+    let mut mask: u32 = 0;
+    let mut p: usize = 0;
+
+    #[derive(Clone, Copy)]
+    enum State {
+        Start,
+        CheckMask,
+        MainLoop,
+        Convert,
+    }
+    let mut state = State::Start;
+
+    loop {
+        match state {
+            State::Start => {
+                if p >= lim {
+                    break;
                 }
-                let out = dest.to_le_bytes();
-                data[i + 1..i + 5].copy_from_slice(&out);
-                prev_mask = 0;
-                i += 5;
-                continue;
+                p += 4;
+                if is_bcj_opcode(data[p - 4]) {
+                    p -= 3;
+                    state = State::CheckMask;
+                } else {
+                    mask >>= 1;
+                    if is_bcj_opcode(data[p - 3]) {
+                        p -= 2;
+                        state = State::CheckMask;
+                    } else {
+                        mask >>= 1;
+                        if is_bcj_opcode(data[p - 2]) {
+                            p -= 1;
+                            state = State::CheckMask;
+                        } else {
+                            mask = 0;
+                            if is_bcj_opcode(data[p - 1]) {
+                                state = State::Convert;
+                            } else {
+                                state = State::MainLoop;
+                            }
+                        }
+                    }
+                }
             }
-            prev_mask = (prev_mask << 1) | 1;
-            if prev_mask > 0xFF {
-                prev_mask &= 0xFF;
+            State::CheckMask => {
+                if mask == 0 {
+                    state = State::Convert;
+                    continue;
+                }
+                if p > lim {
+                    break;
+                }
+                if mask > 4 || mask == 3 {
+                    mask = (mask >> 1) | 4;
+                    state = State::Start;
+                    continue;
+                }
+                mask >>= 1;
+                if need_conv_ms_byte(data[p + mask as usize]) {
+                    mask |= 4;
+                    state = State::Start;
+                    continue;
+                }
+                let mut v = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+                v = v.wrapping_add(1 << 24);
+                if (v & 0xFE00_0000) != 0 {
+                    mask |= 4;
+                    state = State::Start;
+                    continue;
+                }
+                let c = pc.wrapping_add(p as u32);
+                v = v.wrapping_sub(c);
+                let shift = mask << 3;
+                if need_conv_ms_byte((v >> shift) as u8) {
+                    v ^= (0x100u32 << shift).wrapping_sub(1);
+                    v = v.wrapping_sub(c);
+                }
+                mask = 0;
+                v = (v & ((1 << 25) - 1)).wrapping_sub(1 << 24);
+                data[p..p + 4].copy_from_slice(&v.to_le_bytes());
+                p += 4;
+                state = State::MainLoop;
             }
-            i += 1;
-            continue;
+            State::MainLoop => {
+                if p >= lim {
+                    break;
+                }
+                let mut found = false;
+                while p < lim {
+                    p += 4;
+                    if is_bcj_opcode(data[p - 4]) {
+                        p -= 3;
+                        found = true;
+                        break;
+                    }
+                    if is_bcj_opcode(data[p - 3]) {
+                        p -= 2;
+                        found = true;
+                        break;
+                    }
+                    if is_bcj_opcode(data[p - 2]) {
+                        p -= 1;
+                        found = true;
+                        break;
+                    }
+                    if is_bcj_opcode(data[p - 1]) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    break;
+                }
+                state = State::Convert;
+            }
+            State::Convert => {
+                if p > lim {
+                    break;
+                }
+                let mut v = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+                v = v.wrapping_add(1 << 24);
+                if (v & 0xFE00_0000) != 0 {
+                    mask |= 4;
+                    state = State::Start;
+                    continue;
+                }
+                let c = pc.wrapping_add(p as u32);
+                v = v.wrapping_sub(c);
+                v = (v & ((1 << 25) - 1)).wrapping_sub(1 << 24);
+                data[p..p + 4].copy_from_slice(&v.to_le_bytes());
+                p += 4;
+                state = State::MainLoop;
+            }
         }
-        prev_mask = (prev_mask << 1) | 1;
-        if prev_mask > 0xFF {
-            prev_mask &= 0xFF;
-        }
-        i += 1;
     }
 }
 
@@ -240,7 +342,10 @@ pub fn decode_unix_compress_z(input: &[u8]) -> Result<Vec<u8>> {
     };
 
     let Some(first_code) = read_code(&mut bit_pos, n_bits) else {
-        return Ok(Vec::new());
+        return Err(ZiprError::Codec {
+            codec: "LZW(.Z)".into(),
+            message: "truncated first LZW code".into(),
+        });
     };
     if first_code >= 256 {
         return Err(ZiprError::Codec {
@@ -274,7 +379,10 @@ pub fn decode_unix_compress_z(input: &[u8]) -> Result<Vec<u8>> {
             };
             bits_consumed_in_block += n_bits as usize;
             if next >= 256 {
-                break;
+                return Err(ZiprError::Codec {
+                    codec: "LZW(.Z)".into(),
+                    message: format!("invalid LZW code {next} after CLEAR"),
+                });
             }
             old_code = next;
             fin_char = next as u8;
@@ -421,6 +529,93 @@ mod tests {
         let mut buf = orig;
         decode_bcj_x86(&mut buf, 0);
         assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn bcj_x86_terminates_and_matches_bra86_state_machine() {
+        // Issue #108 P0: previously hung forever in loop when prev_mask=1, src=6, ip=6.
+        let mut hang = [0x90u8, 0xE8, 0x06, 0x00, 0x00, 0x00];
+        decode_bcj_x86(&mut hang, 0);
+        assert_eq!(hang, [0x90, 0xE8, 0x00, 0x00, 0x00, 0x00]);
+
+        // Three non-branch bytes must not permanently disable BCJ conversion.
+        let mut after_nops = [0x90u8, 0x90, 0x90, 0xE8, 0x09, 0x00, 0x00, 0x00];
+        decode_bcj_x86(&mut after_nops, 0);
+        assert_eq!(after_nops, [0x90, 0x90, 0x90, 0xE8, 0x01, 0x00, 0x00, 0x00]);
+
+        // False-positive E8 (MSB 0x44) followed by 3 NOPs must still convert later valid E8.
+        let mut after_fp = [
+            0xE8u8, 0x11, 0x22, 0x33, 0x44, 0x90, 0x90, 0x90, 0xE8, 0x0D, 0x00, 0x00, 0x00,
+        ];
+        decode_bcj_x86(&mut after_fp, 0);
+        assert_eq!(&after_fp[0..5], &[0xE8, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&after_fp[9..13], &0u32.to_le_bytes());
+
+        // Adjacent false-positive E8 at 0 (data[4]=0x01) followed by valid E8 at 1 (c=6).
+        let mut adj = [0xE8u8, 0xE8, 0x3A, 0x12, 0x01, 0x00];
+        decode_bcj_x86(&mut adj, 0);
+        assert_eq!(adj, [0xE8, 0xE8, 0x34, 0x12, 0x01, 0x00]);
+
+        // CheckMask double-adjust case: false-positive E8 at 0 (data[4]=0x01), valid E8 at 1
+        // with src=0x0001_0005 (c=6 -> byte 2 becomes 0x00 -> XOR + second subtract).
+        let mut dbl = [0xE8u8, 0xE8, 0x05, 0x00, 0x01, 0x00];
+        decode_bcj_x86(&mut dbl, 0);
+        assert_eq!(dbl, [0xE8, 0xE8, 0xFA, 0xFF, 0xFE, 0x00]);
+
+        // Adjacent E8 at 0 (MSB 0x00 -> skipped only if mask blocks it; here mask=0 converts
+        // byte 0's operand [0xE8, 0x3A, 0x12, 0x00] - 5 = [0xE3, 0x3A, 0x12, 0x00]).
+        let mut first_wins = [0xE8u8, 0xE8, 0x3A, 0x12, 0x00, 0x00];
+        decode_bcj_x86(&mut first_wins, 0);
+        assert_eq!(first_wins, [0xE8, 0xE3, 0x3A, 0x12, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn unix_compress_z_handles_empty_and_rejects_truncated_and_bad_clear() {
+        fn pack_lzw_codes(codes: &[u16], bits: u32) -> Vec<u8> {
+            let mut out = vec![0x1F, 0x9D, 0x90]; // block_mode=1, max_bits=16
+            let mut acc: u64 = 0;
+            let mut acc_bits: u32 = 0;
+            for &c in codes {
+                acc |= (c as u64) << acc_bits;
+                acc_bits += bits;
+                while acc_bits >= 8 {
+                    out.push((acc & 0xFF) as u8);
+                    acc >>= 8;
+                    acc_bits -= 8;
+                }
+            }
+            if acc_bits > 0 {
+                out.push((acc & 0xFF) as u8);
+            }
+            out
+        }
+
+        // Genuinely empty 3-byte .Z header stays valid.
+        assert_eq!(decode_unix_compress_z(&[0x1F, 0x9D, 0x90]).unwrap(), Vec::<u8>::new());
+
+        // Truncated mid-first-code (8 bits < 9 bits) must error.
+        assert!(decode_unix_compress_z(&[0x1F, 0x9D, 0x90, 0x41]).is_err());
+
+        // Valid CLEAR followed by literal 'B' decodes to "AB" (9-bit group = 72 bits = 9 bytes).
+        let mut valid_clear = pack_lzw_codes(&[b'A' as u16, 256], 9);
+        while valid_clear.len() - 3 < 9 {
+            valid_clear.push(0);
+        }
+        // Append 9-bit code 'B' (0x42) aligned to byte boundary right after 9-byte group.
+        valid_clear.push(b'B');
+        valid_clear.push(0);
+        assert_eq!(decode_unix_compress_z(&valid_clear).unwrap(), b"AB");
+
+        // Invalid code >= 256 immediately after CLEAR must return Err instead of Ok.
+        for bad_next in [256u16, 257u16] {
+            let mut bad = pack_lzw_codes(&[b'A' as u16, 256], 9);
+            while bad.len() - 3 < 9 {
+                bad.push(0);
+            }
+            bad.push((bad_next & 0xFF) as u8);
+            bad.push(((bad_next >> 8) & 0x01) as u8);
+            assert!(decode_unix_compress_z(&bad).is_err());
+        }
     }
 
     #[test]

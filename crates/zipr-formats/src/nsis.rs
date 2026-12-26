@@ -481,11 +481,12 @@ fn read_i32_le(b: &[u8], off: usize) -> Result<i32> {
     Ok(read_u32_le(b, off)? as i32)
 }
 
-/// Incremental x86 BCJ (E8/E9) filter matching `zipr_codecs::decode_bcj_x86` across chunks.
+/// Incremental x86 BCJ (E8/E9) filter matching `zipr_codecs::decode_bcj_x86`
+/// (LZMA SDK `Bra86.c` `z7_BranchConvSt_X86`, `encoding = 0`) across chunks.
 struct BcjX86Reader<R> {
     inner: R,
     ip: u32,
-    prev_mask: u32,
+    mask: u32,
     buf: Vec<u8>,
     ready_pos: usize,
     ready_end: usize,
@@ -497,7 +498,7 @@ impl<R> BcjX86Reader<R> {
         Self {
             inner,
             ip: 0,
-            prev_mask: 0,
+            mask: 0,
             buf: Vec::new(),
             ready_pos: 0,
             ready_end: 0,
@@ -506,61 +507,193 @@ impl<R> BcjX86Reader<R> {
     }
 
     fn process_buf(&mut self, is_eof: bool) -> usize {
-        const MASK_TO_ALLOWED_STATUS: [bool; 8] =
-            [true, true, true, false, true, false, false, false];
-        const MASK_TO_BIT_NUMBER: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
+        #[inline]
+        fn need_conv_ms_byte(b: u8) -> bool {
+            b.wrapping_add(1) & 0xFE == 0
+        }
+        #[inline]
+        fn is_bcj_opcode(b: u8) -> bool {
+            (b & 0xFE) == 0xE8
+        }
+
         if self.buf.len() < 5 {
             if is_eof {
                 self.ip = self.ip.wrapping_add(self.buf.len() as u32);
+                self.mask = 0;
                 return self.buf.len();
             }
             return 0;
         }
-        let limit = self.buf.len() - 4;
-        let mut i = 0usize;
-        while i < limit {
-            let b = self.buf[i];
-            if b == 0xE8 || b == 0xE9 {
-                let msb = self.buf[i + 4];
-                if (msb == 0x00 || msb == 0xFF)
-                    && MASK_TO_ALLOWED_STATUS[(self.prev_mask & 0x7) as usize]
-                {
-                    let mut src = u32::from_le_bytes([
-                        self.buf[i + 1],
-                        self.buf[i + 2],
-                        self.buf[i + 3],
-                        msb,
-                    ]);
-                    let ip = self.ip.wrapping_add(i as u32).wrapping_add(5);
-                    let mut dest: u32;
-                    loop {
-                        dest = src.wrapping_sub(ip);
-                        if self.prev_mask == 0 {
-                            break;
-                        }
-                        let bit = MASK_TO_BIT_NUMBER[(self.prev_mask & 0x7) as usize];
-                        let check_byte = (dest >> (24 - (bit * 8))) as u8;
-                        if check_byte != 0x00 && check_byte != 0xFF {
-                            break;
-                        }
-                        src = dest ^ ((1u32 << (32 - (bit * 8))).wrapping_sub(1));
+
+        let lim = self.buf.len() - 4;
+        let pc = self.ip.wrapping_add(4);
+        let mut mask = self.mask;
+        let mut p: usize = 0;
+        let mut saved_p: usize = 0;
+        let mut saved_mask: u32 = mask;
+
+        #[derive(Clone, Copy)]
+        enum State {
+            Start,
+            CheckMask,
+            MainLoop,
+            Convert,
+        }
+        let mut state = State::Start;
+
+        loop {
+            match state {
+                State::Start => {
+                    if p >= lim {
+                        break;
                     }
-                    let out = dest.to_le_bytes();
-                    self.buf[i + 1..i + 5].copy_from_slice(&out);
-                    self.prev_mask = 0;
-                    i += 5;
-                    continue;
+                    saved_p = p;
+                    saved_mask = mask;
+                    p += 4;
+                    if is_bcj_opcode(self.buf[p - 4]) {
+                        p -= 3;
+                        state = State::CheckMask;
+                    } else {
+                        mask >>= 1;
+                        if is_bcj_opcode(self.buf[p - 3]) {
+                            p -= 2;
+                            state = State::CheckMask;
+                        } else {
+                            mask >>= 1;
+                            if is_bcj_opcode(self.buf[p - 2]) {
+                                p -= 1;
+                                state = State::CheckMask;
+                            } else {
+                                mask = 0;
+                                if is_bcj_opcode(self.buf[p - 1]) {
+                                    state = State::Convert;
+                                } else {
+                                    state = State::MainLoop;
+                                }
+                            }
+                        }
+                    }
+                }
+                State::CheckMask => {
+                    if mask == 0 {
+                        state = State::Convert;
+                        continue;
+                    }
+                    if p > lim {
+                        if !is_eof {
+                            p = saved_p;
+                            mask = saved_mask;
+                        }
+                        break;
+                    }
+                    if mask > 4 || mask == 3 {
+                        mask = (mask >> 1) | 4;
+                        state = State::Start;
+                        continue;
+                    }
+                    mask >>= 1;
+                    if need_conv_ms_byte(self.buf[p + mask as usize]) {
+                        mask |= 4;
+                        state = State::Start;
+                        continue;
+                    }
+                    let mut v = u32::from_le_bytes([
+                        self.buf[p],
+                        self.buf[p + 1],
+                        self.buf[p + 2],
+                        self.buf[p + 3],
+                    ]);
+                    v = v.wrapping_add(1 << 24);
+                    if (v & 0xFE00_0000) != 0 {
+                        mask |= 4;
+                        state = State::Start;
+                        continue;
+                    }
+                    let c = pc.wrapping_add(p as u32);
+                    v = v.wrapping_sub(c);
+                    let shift = mask << 3;
+                    if need_conv_ms_byte((v >> shift) as u8) {
+                        v ^= (0x100u32 << shift).wrapping_sub(1);
+                        v = v.wrapping_sub(c);
+                    }
+                    mask = 0;
+                    v = (v & ((1 << 25) - 1)).wrapping_sub(1 << 24);
+                    self.buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
+                    p += 4;
+                    state = State::MainLoop;
+                }
+                State::MainLoop => {
+                    if p >= lim {
+                        break;
+                    }
+                    let mut found = false;
+                    while p < lim {
+                        saved_p = p;
+                        saved_mask = 0;
+                        p += 4;
+                        if is_bcj_opcode(self.buf[p - 4]) {
+                            p -= 3;
+                            found = true;
+                            break;
+                        }
+                        if is_bcj_opcode(self.buf[p - 3]) {
+                            p -= 2;
+                            found = true;
+                            break;
+                        }
+                        if is_bcj_opcode(self.buf[p - 2]) {
+                            p -= 1;
+                            found = true;
+                            break;
+                        }
+                        if is_bcj_opcode(self.buf[p - 1]) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        break;
+                    }
+                    state = State::Convert;
+                }
+                State::Convert => {
+                    if p > lim {
+                        if !is_eof {
+                            p = saved_p;
+                            mask = saved_mask;
+                        }
+                        break;
+                    }
+                    let mut v = u32::from_le_bytes([
+                        self.buf[p],
+                        self.buf[p + 1],
+                        self.buf[p + 2],
+                        self.buf[p + 3],
+                    ]);
+                    v = v.wrapping_add(1 << 24);
+                    if (v & 0xFE00_0000) != 0 {
+                        mask |= 4;
+                        state = State::Start;
+                        continue;
+                    }
+                    let c = pc.wrapping_add(p as u32);
+                    v = v.wrapping_sub(c);
+                    v = (v & ((1 << 25) - 1)).wrapping_sub(1 << 24);
+                    self.buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
+                    p += 4;
+                    state = State::MainLoop;
                 }
             }
-            self.prev_mask = ((self.prev_mask << 1) | 1) & 0xFF;
-            i += 1;
         }
+
         if is_eof {
             self.ip = self.ip.wrapping_add(self.buf.len() as u32);
+            self.mask = 0;
             self.buf.len()
         } else {
-            self.ip = self.ip.wrapping_add(i as u32);
-            i
+            self.ip = self.ip.wrapping_add(p as u32);
+            self.mask = mask;
+            p
         }
     }
 }
@@ -585,8 +718,8 @@ impl<R: Read> Read for BcjX86Reader<R> {
             if self.eof {
                 return Ok(0);
             }
-            while !self.eof && self.buf.len() < 5 {
-                let want = dst.len().saturating_add(4).clamp(5, STREAM_CHUNK_BYTES);
+            while !self.eof && self.buf.len() < 8 {
+                let want = dst.len().saturating_add(7).clamp(8, STREAM_CHUNK_BYTES);
                 let start = self.buf.len();
                 self.buf.resize(start + want, 0);
                 match self.inner.read(&mut self.buf[start..]) {
@@ -1392,7 +1525,7 @@ mod tests {
     #[test]
     fn bcj_x86_reader_matches_decode_bcj_x86_across_chunks() {
         let mut input = vec![0x90u8; 128];
-        // Active E8/E9 chain (prev_mask stays 0 after each decode), crossing the 7-byte chunk boundary.
+        // Active E8/E9 chain plus an E8 after 107 NOP bytes, crossing the 7-byte chunk boundary.
         input[0] = 0xE8;
         input[1..5].copy_from_slice(&0x0000_0123u32.to_le_bytes());
         input[5] = 0xE9;
@@ -1417,5 +1550,54 @@ mod tests {
             actual.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn bcj_x86_reader_terminates_on_issue_108_and_splits_across_64k() {
+        let cases: &[&[u8]] = &[
+            &[0x90, 0xE8, 0x06, 0x00, 0x00, 0x00],
+            &[0x90, 0x90, 0x90, 0xE8, 0x09, 0x00, 0x00, 0x00],
+            &[0xE8, 0xE8, 0x3A, 0x12, 0x01, 0x00],
+            &[0xE8, 0xE8, 0x05, 0x00, 0x01, 0x00],
+            &[0xE8, 0xE8, 0x3A, 0x12, 0x00, 0x00],
+        ];
+        for &input in cases {
+            let mut expected = input.to_vec();
+            zipr_codecs::decode_bcj_x86(&mut expected, 0);
+            for chunk_size in [1usize, 2, 3, 4, 5, 6, 7, 8, 64] {
+                let mut reader = BcjX86Reader::new(io::Cursor::new(input));
+                let mut actual = Vec::new();
+                let mut chunk = vec![0u8; chunk_size];
+                loop {
+                    let n = reader.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    actual.extend_from_slice(&chunk[..n]);
+                }
+                assert_eq!(actual, expected, "chunk_size={chunk_size} input={input:?}");
+            }
+        }
+
+        // Verify a 5-byte E8 sequence straddling a 64 KiB read boundary.
+        let mut big = vec![0x90u8; 65_544];
+        big[65_534] = 0xE8;
+        big[65_535..65_539].copy_from_slice(&0x0001_0042u32.to_le_bytes());
+        big[65_539] = 0xE8;
+        big[65_540..65_544].copy_from_slice(&0x0001_0042u32.to_le_bytes());
+        let mut expected_big = big.clone();
+        zipr_codecs::decode_bcj_x86(&mut expected_big, 0);
+
+        let mut reader = BcjX86Reader::new(io::Cursor::new(big.as_slice()));
+        let mut actual_big = Vec::new();
+        let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = reader.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            actual_big.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(actual_big, expected_big);
     }
 }
