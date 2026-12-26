@@ -1582,6 +1582,13 @@ impl Rar29Decoder {
         self.last_filter = 0;
     }
 
+    /// Append uncompressed (method 0x30) bytes into the circular window without
+    /// modifying Huffman/PPMd tables or LRU distance state.
+    pub fn push_stored_bytes(&mut self, data: &[u8]) {
+        push_stored_bytes_to_window(&mut self.window, &mut self.unp_ptr, data);
+        self.wr_ptr = self.unp_ptr;
+    }
+
     fn read_tables(&mut self, br: &mut BitReader<'_>) -> Result<()> {
         br.align_byte();
         let first_byte = br.read_bits(8)? as u8;
@@ -2263,6 +2270,12 @@ impl Rar20Decoder {
         self.rd = None;
     }
 
+    /// Append uncompressed (method 0x30) bytes into the circular window without
+    /// modifying Huffman tables or LRU distance state.
+    pub fn push_stored_bytes(&mut self, data: &[u8]) {
+        push_stored_bytes_to_window(&mut self.window, &mut self.unp_ptr, data);
+    }
+
     fn read_tables(&mut self, br: &mut BitReader<'_>) -> Result<()> {
         br.align_byte();
         let audio = br.read_bits(1)? != 0;
@@ -2499,6 +2512,32 @@ impl Default for Rar20Decoder {
     }
 }
 
+fn push_stored_bytes_to_window(window: &mut [u8], unp_ptr: &mut usize, data: &[u8]) {
+    let win_len = window.len();
+    if data.is_empty() || win_len == 0 {
+        return;
+    }
+    debug_assert!(win_len.is_power_of_two());
+    let mask = win_len - 1;
+    if data.len() >= win_len {
+        let start = (*unp_ptr).wrapping_add(data.len() - win_len) & mask;
+        let tail = &data[data.len() - win_len..];
+        let first = win_len - start;
+        window[start..win_len].copy_from_slice(&tail[..first]);
+        if first < win_len {
+            window[..win_len - first].copy_from_slice(&tail[first..]);
+        }
+        *unp_ptr = start;
+        return;
+    }
+    let first = (win_len - *unp_ptr).min(data.len());
+    window[*unp_ptr..*unp_ptr + first].copy_from_slice(&data[..first]);
+    if data.len() > first {
+        window[..data.len() - first].copy_from_slice(&data[first..]);
+    }
+    *unp_ptr = (*unp_ptr + data.len()) & mask;
+}
+
 /// Persistent decoder state spanning one solid group of RAR4 entries.
 pub enum Rar4SolidState {
     V29(Box<Rar29Decoder>),
@@ -2516,6 +2555,20 @@ impl Rar4SolidState {
                     "unsupported legacy RAR decompression version {other} (supported: Store m0, RAR 2.0 v20/v26, RAR 2.9/3.x v29/v36)"
                 ),
             }),
+        }
+    }
+
+    pub fn reset_for_non_solid(&mut self) {
+        match self {
+            Self::V29(dec) => dec.reset_for_non_solid(),
+            Self::V20(dec) => dec.reset_for_non_solid(),
+        }
+    }
+
+    pub fn push_stored_bytes(&mut self, data: &[u8]) {
+        match self {
+            Self::V29(dec) => dec.push_stored_bytes(data),
+            Self::V20(dec) => dec.push_stored_bytes(data),
         }
     }
 

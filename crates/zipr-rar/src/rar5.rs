@@ -1203,9 +1203,6 @@ impl ArchiveContainer for Rar5Container {
             .collect();
 
         let write_buf = |entry: &VfsEntry, target_ref: &Path, data: &[u8]| -> Result<()> {
-            bomb_guard.record_file()?;
-            bomb_guard.record_bytes(data.len() as u64)?;
-            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
             let req_mode = if options.preserve_permissions {
                 entry.permissions
             } else {
@@ -1217,8 +1214,11 @@ impl ArchiveContainer for Rar5Container {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            let mut flusher = OutputCacheFlusher::new();
-            let write_res: std::io::Result<()> = (|| {
+            let write_res: Result<()> = (|| {
+                bomb_guard.record_file()?;
+                bomb_guard.record_bytes(data.len() as u64)?;
+                bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
+                let mut flusher = OutputCacheFlusher::new();
                 if (data.len() as u64) >= flusher.threshold() {
                     let step = flusher.window() as usize;
                     let mut pos = 0usize;
@@ -1241,7 +1241,7 @@ impl ArchiveContainer for Rar5Container {
                 if created_new {
                     let _ = std::fs::remove_file(&opened_path);
                 }
-                return Err(ZiprError::Io(err));
+                return Err(err);
             }
             let f = opened.file;
             #[cfg(unix)]
@@ -1825,6 +1825,7 @@ mod tests {
         blake2sp_hash, crc32_hash, derive_rar5_keys, encrypt_aes256_cbc_nopad,
         rar5_hash_mac_blake2sp, rar5_hash_mac_crc32,
     };
+    use zipr_core::ConflictPolicy;
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -2436,5 +2437,86 @@ mod tests {
             read_rar5_tables(&mut bit_reader),
             Err(ZiprError::CorruptHeader(_))
         ));
+    }
+
+    #[test]
+    fn rar5_conflict_skip_does_not_count_against_bomb_limits() {
+        let mut archive = RAR5_MAGIC.to_vec();
+        let items: [(&[u8], &[u8]); 2] = [(b"a.txt", b"aaaa"), (b"b.txt", b"bbbb")];
+        for (name, payload) in items {
+            let body = file_header_body(
+                name,
+                HFL_DATA,
+                payload.len(),
+                payload.len(),
+                crc32_hash(payload),
+                &[],
+            );
+            append_plain_header(&mut archive, &body);
+            archive.extend_from_slice(payload);
+        }
+
+        let container =
+            Rar5Container::open(ArchiveSource::from_bytes("skip_bomb.rar", archive)).unwrap();
+        let out = temp_extract_dir("skip_bomb");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("a.txt"), b"keep-a").unwrap();
+        std::fs::write(out.join("b.txt"), b"keep-b").unwrap();
+
+        // Tight max_total_files must not reject 2 conflict-skipped files.
+        let mut file_opts = ExtractOptions::new(&out);
+        file_opts.conflict = ConflictPolicy::Skip;
+        file_opts.bomb_limits.max_total_files = Some(1);
+        let sum_files = container.extract_to(&file_opts, None).unwrap();
+        assert_eq!(sum_files.files_extracted, 0);
+        assert_eq!(sum_files.skipped, 2);
+        assert_eq!(sum_files.bytes_written, 0);
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep-a");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"keep-b");
+
+        // Tight max_total_bytes must not charge conflict-skipped bytes.
+        let mut bytes_opts = ExtractOptions::new(&out);
+        bytes_opts.conflict = ConflictPolicy::Skip;
+        bytes_opts.bomb_limits.max_total_bytes = Some(4);
+        let sum_bytes = container.extract_to(&bytes_opts, None).unwrap();
+        assert_eq!(sum_bytes.files_extracted, 0);
+        assert_eq!(sum_bytes.skipped, 2);
+        assert_eq!(sum_bytes.bytes_written, 0);
+
+        // One skipped + one new 4-byte file fits within max_total_bytes = Some(4).
+        std::fs::remove_file(out.join("b.txt")).unwrap();
+        let sum_one = container.extract_to(&bytes_opts, None).unwrap();
+        assert_eq!(sum_one.files_extracted, 1);
+        assert_eq!(sum_one.skipped, 1);
+        assert_eq!(sum_one.bytes_written, 4);
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep-a");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"bbbb");
+
+        // Tight ratio limit must not reject skipped files, and must clean up a rejected new file.
+        let mut ratio_opts = ExtractOptions::new(&out);
+        ratio_opts.conflict = ConflictPolicy::Skip;
+        ratio_opts.bomb_limits.max_compression_ratio = Some(0.5);
+        ratio_opts.bomb_limits.ratio_check_min_bytes = 1;
+        let sum_ratio = container.extract_to(&ratio_opts, None).unwrap();
+        assert_eq!(sum_ratio.files_extracted, 0);
+        assert_eq!(sum_ratio.skipped, 2);
+
+        std::fs::remove_file(out.join("b.txt")).unwrap();
+        assert!(container.extract_to(&ratio_opts, None).is_err());
+        assert!(
+            !out.join("b.txt").exists(),
+            "rejected newly-created file must be removed on ratio error"
+        );
+
+        // Two new files exceed max_total_files = Some(1); rejected file must be removed.
+        std::fs::remove_file(out.join("a.txt")).unwrap();
+        assert!(container.extract_to(&file_opts, None).is_err());
+        let surviving: Vec<&str> = ["a.txt", "b.txt"]
+            .into_iter()
+            .filter(|name| out.join(name).exists())
+            .collect();
+        assert_eq!(surviving.len(), 1, "rejected newly-created file must be removed");
+        assert_eq!(std::fs::metadata(out.join(surviving[0])).unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

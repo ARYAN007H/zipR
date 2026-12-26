@@ -227,7 +227,7 @@ impl Rar4Container {
         let mut cur = idx;
         while cur > 0 {
             let prev = cur - 1;
-            if self.entries[prev].is_dir {
+            if self.entries[prev].is_dir || self.entries[prev].is_symlink {
                 cur = prev;
                 continue;
             }
@@ -240,6 +240,26 @@ impl Rar4Container {
             }
         }
         cur
+    }
+
+    /// Look ahead within the current solid chain for the first compressed entry's `unp_ver`.
+    /// Returns `None` if no solid compressed entry follows `idx` before the chain ends.
+    fn solid_chain_decoder_ver(&self, idx: usize) -> Option<u8> {
+        let mut probe = idx + 1;
+        while probe < self.metas.len() {
+            if self.entries[probe].is_dir || self.entries[probe].is_symlink {
+                probe += 1;
+                continue;
+            }
+            if !self.metas[probe].is_solid {
+                break;
+            }
+            if (0x31..=0x35).contains(&self.metas[probe].method) {
+                return Some(self.metas[probe].unp_ver);
+            }
+            probe += 1;
+        }
+        None
     }
 
     /// Partition non-directory file indices into standalone entries vs solid chain ranges.
@@ -321,8 +341,10 @@ impl Rar4Container {
         Ok(&bytes[meta.data_offset..end])
     }
 
-    /// Stream-decode a single RAR4 entry (updating `state` for `m1..=m5` streams).
+    /// Stream-decode a single RAR4 entry (updating `state` for `m1..=m5` streams and for
+    /// stored `0x30` entries when `update_solid_state` is true).
     /// Returns `(decoded_bytes, computed_crc32)`.
+    #[allow(clippy::too_many_arguments)]
     fn decode_entry_streaming(
         &self,
         idx: usize,
@@ -330,6 +352,7 @@ impl Rar4Container {
         state: &mut Option<Rar4SolidState>,
         cancel_flag: Option<&AtomicBool>,
         verify_crc: bool,
+        update_solid_state: bool,
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<(u64, u32)> {
         let meta = &self.metas[idx];
@@ -366,6 +389,27 @@ impl Rar4Container {
                     entry.path, take, meta.unpacked_size
                 )));
             }
+            let solid_ver = if update_solid_state {
+                self.solid_chain_decoder_ver(idx)
+            } else {
+                None
+            };
+            if let Some(target_ver) = solid_ver {
+                if !meta.is_solid {
+                    let need_new = !matches!(
+                        (state.as_ref(), target_ver),
+                        (Some(Rar4SolidState::V29(_)), 29 | 30 | 36)
+                            | (Some(Rar4SolidState::V20(_)), 20 | 26)
+                    );
+                    if need_new {
+                        *state = Some(Rar4SolidState::for_version(target_ver)?);
+                    } else if let Some(dec) = state.as_mut() {
+                        dec.reset_for_non_solid();
+                    }
+                } else if state.is_none() {
+                    *state = Some(Rar4SolidState::for_version(target_ver)?);
+                }
+            }
             let payload = &slice[..take];
             for (chunk_idx, chunk) in payload.chunks(STORE_CHUNK_SIZE).enumerate() {
                 if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -375,9 +419,15 @@ impl Rar4Container {
                     h.update(chunk);
                 }
                 sink(chunk)?;
+                if solid_ver.is_some()
+                    && let Some(dec) = state.as_mut()
+                {
+                    dec.push_stored_bytes(chunk);
+                }
                 total_out = total_out.saturating_add(chunk.len() as u64);
                 if drop_cache && (chunk_idx + 1).is_multiple_of(16) {
-                    let off = meta.data_offset + (chunk_idx + 1).saturating_sub(16) * STORE_CHUNK_SIZE;
+                    let off =
+                        meta.data_offset + (chunk_idx + 1).saturating_sub(16) * STORE_CHUNK_SIZE;
                     self.source.advise_dontneed(off, 16 * STORE_CHUNK_SIZE);
                 }
             }
@@ -494,9 +544,15 @@ impl ArchiveContainer for Rar4Container {
                 if self.entries[cur].is_dir || self.entries[cur].is_symlink {
                     continue;
                 }
-                self.decode_entry_streaming(cur, password, &mut state, None, false, &mut |_| {
-                    Ok(())
-                })?;
+                self.decode_entry_streaming(
+                    cur,
+                    password,
+                    &mut state,
+                    None,
+                    false,
+                    true,
+                    &mut |_| Ok(()),
+                )?;
             }
         }
 
@@ -507,6 +563,7 @@ impl ArchiveContainer for Rar4Container {
             &mut state,
             None,
             verify_crc,
+            false,
             &mut |chunk| {
                 let remaining = cap.saturating_sub(out.len());
                 if remaining == 0 {
@@ -579,6 +636,7 @@ impl ArchiveContainer for Rar4Container {
                     &mut state,
                     cancel_flag,
                     false,
+                    true,
                     &mut |_| Ok(()),
                 )?;
             }
@@ -591,6 +649,7 @@ impl ArchiveContainer for Rar4Container {
             &mut state,
             cancel_flag,
             true,
+            false,
             &mut |chunk| {
                 if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                     return Err(ZiprError::Cancelled);
@@ -624,6 +683,7 @@ impl ArchiveContainer for Rar4Container {
                         &mut state,
                         None,
                         true,
+                        false,
                         &mut |_| Ok(()),
                     )?;
                     Self::verify_crc(entry, meta, crc)?;
@@ -649,6 +709,7 @@ impl ArchiveContainer for Rar4Container {
                                 &mut state,
                                 None,
                                 true,
+                                cur < chain_end,
                                 &mut |_| Ok(()),
                             )?;
                             Self::verify_crc(entry, meta, crc)?;
@@ -709,7 +770,8 @@ impl ArchiveContainer for Rar4Container {
 
         let extract_one = |idx: usize,
                            paths: &[&Path],
-                           state: &mut Option<Rar4SolidState>|
+                           state: &mut Option<Rar4SolidState>,
+                           need_solid_after: bool|
          -> Result<()> {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
@@ -726,19 +788,20 @@ impl ArchiveContainer for Rar4Container {
             let Some((&first_path, rest_paths)) = paths.split_first() else {
                 return Ok(());
             };
-            bomb_guard.record_file()?;
             let Some(opened) =
                 open_target_for_policy_checked(first_path, options.conflict, req_mode)?
             else {
-                // Target skipped by conflict policy; still advance decoder state if inside solid chain.
+                // Target skipped by conflict policy; still advance decoder state
+                // if a later solid entry needs it.
                 skipped.fetch_add(1, Ordering::Relaxed);
-                if meta.is_solid || self.metas.get(idx + 1).is_some_and(|m| m.is_solid) {
+                if need_solid_after {
                     let (_, _) = self.decode_entry_streaming(
                         idx,
                         options.password.as_deref(),
                         state,
                         Some(&options.cancel_flag),
                         false,
+                        true,
                         &mut |_| Ok(()),
                     )?;
                 }
@@ -747,6 +810,13 @@ impl ArchiveContainer for Rar4Container {
 
             let created_new = opened.created_new;
             let opened_path = opened.path.clone();
+            if let Err(err) = bomb_guard.record_file() {
+                drop(opened.file);
+                if created_new {
+                    let _ = std::fs::remove_file(&opened_path);
+                }
+                return Err(err);
+            }
             let mut writer =
                 DropCacheBufWriter::new(BufWriter::with_capacity(STORE_CHUNK_SIZE, opened.file));
             let mut entry_bytes = 0u64;
@@ -757,6 +827,7 @@ impl ArchiveContainer for Rar4Container {
                 state,
                 Some(&options.cancel_flag),
                 options.verify_checksums,
+                need_solid_after,
                 &mut |chunk| {
                     if options.cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
@@ -811,7 +882,6 @@ impl ArchiveContainer for Rar4Container {
 
             // If entry mapped to multiple destination paths (rare alias), copy cleanly.
             for &dup_path in rest_paths {
-                bomb_guard.record_file()?;
                 let Some(dup_opened) =
                     open_target_for_policy_checked(dup_path, options.conflict, req_mode)?
                 else {
@@ -820,6 +890,13 @@ impl ArchiveContainer for Rar4Container {
                 };
                 let dup_created = dup_opened.created_new;
                 let dup_target = dup_opened.path.clone();
+                if let Err(err) = bomb_guard.record_file() {
+                    drop(dup_opened.file);
+                    if dup_created {
+                        let _ = std::fs::remove_file(&dup_target);
+                    }
+                    return Err(err);
+                }
                 let mut dup_writer = dup_opened.file;
                 let copy_res = std::fs::File::open(&opened_path).and_then(|mut src| {
                     std::io::copy(&mut src, &mut dup_writer)
@@ -866,7 +943,7 @@ impl ArchiveContainer for Rar4Container {
                 non_solid.par_iter().try_for_each(|&idx| -> Result<()> {
                     let mut state: Option<Rar4SolidState> = None;
                     let paths = target_map.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
-                    extract_one(idx, paths, &mut state)
+                    extract_one(idx, paths, &mut state, false)
                 })
             },
             || -> Result<()> {
@@ -887,7 +964,7 @@ impl ArchiveContainer for Rar4Container {
                                 continue;
                             }
                             if let Some(paths) = target_map.get(&cur) {
-                                extract_one(cur, paths.as_slice(), &mut state)?;
+                                extract_one(cur, paths.as_slice(), &mut state, cur < last_needed)?;
                             } else {
                                 self.decode_entry_streaming(
                                     cur,
@@ -895,6 +972,7 @@ impl ArchiveContainer for Rar4Container {
                                     &mut state,
                                     Some(&options.cancel_flag),
                                     false,
+                                    true,
                                     &mut |_| Ok(()),
                                 )?;
                             }
@@ -1715,5 +1793,350 @@ mod tests {
         let c = Rar4Container::open(ArchiveSource::from_bytes("wrongpw.rar", archive)).unwrap();
         assert!(c.read_entry_bytes(0, Some("wrong-password"), None).is_err());
         assert!(c.verify_all(Some("wrong-password")).is_err());
+    }
+
+    #[test]
+    fn rar4_conflict_skip_solid_anchor_separated_by_dir() {
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let dd = canonical_codes(&table[NC..NC + crate::rar29::DC]);
+
+        let file1 = b"SOLID_DICT_SEED!";
+        let mut bw1 = BitWriter::new();
+        write_rar29_table(&mut bw1, true, &table);
+        for &b in file1 {
+            write_ld(&mut bw1, &ld, b as usize);
+        }
+        write_ld(&mut bw1, &ld, 256);
+        bw1.write_bits(0b00, 2);
+        let packed1 = bw1.finish();
+
+        let mut bw2 = BitWriter::new();
+        write_ld(&mut bw2, &ld, b'-' as usize);
+        write_ld(&mut bw2, &ld, 274); // len=6
+        write_dd(&mut bw2, &dd, 8); // dist=17 -> copies "SOLID_" from file1
+        bw2.write_bits(0, 3);
+        for &b in b"OK" {
+            write_ld(&mut bw2, &ld, b as usize);
+        }
+        write_ld(&mut bw2, &ld, 256);
+        bw2.write_bits(0b00, 2);
+        let packed2 = bw2.finish();
+        let file2 = b"-SOLID_OK";
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"sub/first.txt",
+            &packed1,
+            file1.len() as u32,
+            crc32_hash(file1),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        // Intervening directory entry between non-solid anchor and LHD_SOLID child.
+        push_rar4_file(
+            &mut archive,
+            b"sub",
+            &[],
+            0,
+            0,
+            0x30,
+            29,
+            LHD_DIRECTORY_MASK,
+            0,
+            3,
+            0o040755,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"sub/second.txt",
+            &packed2,
+            file2.len() as u32,
+            crc32_hash(file2),
+            0x33,
+            29,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("dir_gap_solid.rar", archive))
+            .unwrap();
+        assert!(c.entries()[1].is_dir);
+        assert_eq!(c.entries()[2].solid_group, Some(1));
+
+        let out = unique_tmp_dir("dir_gap_solid");
+        let sub_dir = out.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let first_path = sub_dir.join("first.txt");
+        let second_path = sub_dir.join("second.txt");
+        std::fs::write(&first_path, b"KEEP_EXISTING").unwrap();
+
+        let mut opts = ExtractOptions::new(&out);
+        opts.conflict = ConflictPolicy::Skip;
+        let summary = c.extract_to(&opts, None).unwrap();
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.files_extracted, 1);
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"KEEP_EXISTING");
+        assert_eq!(std::fs::read(&second_path).unwrap(), file2);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn rar4_stored_anchor_populates_solid_window() {
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let dd = canonical_codes(&table[NC..NC + crate::rar29::DC]);
+
+        let file1 = b"SOLID_DICT_SEED!";
+        let mut bw2 = BitWriter::new();
+        // Stored anchor has no Huffman table, so solid child emits its own table header first.
+        write_rar29_table(&mut bw2, true, &table);
+        write_ld(&mut bw2, &ld, b'-' as usize);
+        write_ld(&mut bw2, &ld, 274); // len=6
+        write_dd(&mut bw2, &dd, 8); // dist=17 -> copies "SOLID_" from stored anchor
+        bw2.write_bits(0, 3);
+        for &b in b"OK" {
+            write_ld(&mut bw2, &ld, b as usize);
+        }
+        write_ld(&mut bw2, &ld, 256);
+        bw2.write_bits(0b00, 2);
+        let packed2 = bw2.finish();
+        let file2 = b"-SOLID_OK";
+
+        // Cover both unp_ver=29 and legacy unp_ver=20 on the stored anchor.
+        for anchor_ver in [29u8, 20u8] {
+            let mut archive = Vec::new();
+            archive.extend_from_slice(RAR4_MAGIC);
+            push_rar4_file(
+                &mut archive,
+                b"seed.txt",
+                file1,
+                file1.len() as u32,
+                crc32_hash(file1),
+                0x30,
+                anchor_ver,
+                0,
+                0,
+                3,
+                0o100644,
+            );
+            push_rar4_file(
+                &mut archive,
+                b"child.txt",
+                &packed2,
+                file2.len() as u32,
+                crc32_hash(file2),
+                0x33,
+                29,
+                LHD_SOLID,
+                0,
+                3,
+                0o100644,
+            );
+
+            let c = Rar4Container::open(ArchiveSource::from_bytes("stored_anchor.rar", archive))
+                .unwrap();
+            assert_eq!(c.read_entry_bytes(1, None, None).unwrap(), file2);
+            assert_eq!(
+                c.verify_all(None).unwrap(),
+                (2, (file1.len() + file2.len()) as u64)
+            );
+
+            let out = unique_tmp_dir(&format!("stored_anchor_v{anchor_ver}"));
+            let summary = c.extract_to(&ExtractOptions::new(&out), None).unwrap();
+            assert_eq!(summary.files_extracted, 2);
+            assert_eq!(std::fs::read(out.join("seed.txt")).unwrap(), file1);
+            assert_eq!(std::fs::read(out.join("child.txt")).unwrap(), file2);
+
+            // Skipping the stored anchor must still populate the solid window for child.txt.
+            std::fs::write(out.join("seed.txt"), b"KEEP_SEED").unwrap();
+            std::fs::remove_file(out.join("child.txt")).unwrap();
+            let mut skip_opts = ExtractOptions::new(&out);
+            skip_opts.conflict = ConflictPolicy::Skip;
+            let skip_sum = c.extract_to(&skip_opts, None).unwrap();
+            assert_eq!(skip_sum.skipped, 1);
+            assert_eq!(skip_sum.files_extracted, 1);
+            assert_eq!(std::fs::read(out.join("seed.txt")).unwrap(), b"KEEP_SEED");
+            assert_eq!(std::fs::read(out.join("child.txt")).unwrap(), file2);
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    }
+
+    #[test]
+    fn rar4_mid_chain_stored_entry_preserves_huffman_tables() {
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let dd = canonical_codes(&table[NC..NC + crate::rar29::DC]);
+
+        let file0 = b"AAAA";
+        let mut bw0 = BitWriter::new();
+        write_rar29_table(&mut bw0, true, &table);
+        for &b in file0 {
+            write_ld(&mut bw0, &ld, b as usize);
+        }
+        write_ld(&mut bw0, &ld, 256);
+        bw0.write_bits(0b00, 2); // keep table active across solid entries
+        let packed0 = bw0.finish();
+
+        let file1 = b"SOLID_DICT_SEED!";
+
+        // Reuses file0's Huffman table without emitting a new table header,
+        // while copying "SOLID_" from the mid-chain stored entry file1.
+        let mut bw2 = BitWriter::new();
+        write_ld(&mut bw2, &ld, b'-' as usize);
+        write_ld(&mut bw2, &ld, 274); // len=6
+        write_dd(&mut bw2, &dd, 8); // dist=17 -> copies "SOLID_" from file1
+        bw2.write_bits(0, 3);
+        for &b in b"OK" {
+            write_ld(&mut bw2, &ld, b as usize);
+        }
+        write_ld(&mut bw2, &ld, 256);
+        bw2.write_bits(0b00, 2);
+        let packed2 = bw2.finish();
+        let file2 = b"-SOLID_OK";
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"a.txt",
+            &packed0,
+            file0.len() as u32,
+            crc32_hash(file0),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"b_store.txt",
+            file1,
+            file1.len() as u32,
+            crc32_hash(file1),
+            0x30,
+            29,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"c.txt",
+            &packed2,
+            file2.len() as u32,
+            crc32_hash(file2),
+            0x33,
+            29,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("mid_store.rar", archive)).unwrap();
+        assert_eq!(c.read_entry_bytes(2, None, None).unwrap(), file2);
+        assert_eq!(
+            c.verify_all(None).unwrap(),
+            (3, (file0.len() + file1.len() + file2.len()) as u64)
+        );
+
+        let out = unique_tmp_dir("mid_store");
+        let summary = c.extract_to(&ExtractOptions::new(&out), None).unwrap();
+        assert_eq!(summary.files_extracted, 3);
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), file0);
+        assert_eq!(std::fs::read(out.join("b_store.txt")).unwrap(), file1);
+        assert_eq!(std::fs::read(out.join("c.txt")).unwrap(), file2);
+
+        // Skipping the mid-chain stored entry must still preserve tables and append window bytes.
+        std::fs::write(out.join("b_store.txt"), b"KEEP_MID").unwrap();
+        std::fs::remove_file(out.join("c.txt")).unwrap();
+        let mut skip_opts = ExtractOptions::new(&out);
+        skip_opts.conflict = ConflictPolicy::Skip;
+        let skip_sum = c.extract_to(&skip_opts, None).unwrap();
+        assert_eq!(skip_sum.skipped, 2);
+        assert_eq!(skip_sum.files_extracted, 1);
+        assert_eq!(std::fs::read(out.join("b_store.txt")).unwrap(), b"KEEP_MID");
+        assert_eq!(std::fs::read(out.join("c.txt")).unwrap(), file2);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn rar4_conflict_skip_does_not_count_against_max_total_files() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"a.txt",
+            b"aaaa",
+            4,
+            crc32_hash(b"aaaa"),
+            0x30,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"b.txt",
+            b"bbbb",
+            4,
+            crc32_hash(b"bbbb"),
+            0x30,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("skip_bomb.rar", archive)).unwrap();
+        let out = unique_tmp_dir("skip_bomb");
+        std::fs::write(out.join("a.txt"), b"keep-a").unwrap();
+        std::fs::write(out.join("b.txt"), b"keep-b").unwrap();
+
+        let mut opts = ExtractOptions::new(&out);
+        opts.conflict = ConflictPolicy::Skip;
+        opts.bomb_limits.max_total_files = Some(1);
+
+        let summary = c.extract_to(&opts, None).unwrap();
+        assert_eq!(summary.files_extracted, 0);
+        assert_eq!(summary.skipped, 2);
+        assert_eq!(summary.bytes_written, 0);
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep-a");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"keep-b");
+
+        // One skipped + one newly extracted file still fits within max_total_files = Some(1).
+        std::fs::remove_file(out.join("b.txt")).unwrap();
+        let summary2 = c.extract_to(&opts, None).unwrap();
+        assert_eq!(summary2.files_extracted, 1);
+        assert_eq!(summary2.skipped, 1);
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep-a");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"bbbb");
+
+        // Two new files exceed max_total_files = Some(1); rejected file must not remain on disk.
+        std::fs::remove_file(out.join("a.txt")).unwrap();
+        std::fs::remove_file(out.join("b.txt")).unwrap();
+        assert!(c.extract_to(&opts, None).is_err());
+        let surviving: Vec<&str> = ["a.txt", "b.txt"]
+            .into_iter()
+            .filter(|name| out.join(name).exists())
+            .collect();
+        assert_eq!(surviving.len(), 1, "rejected newly-created file must be removed");
+        assert_eq!(std::fs::metadata(out.join(surviving[0])).unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }
