@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bzip2::read::BzDecoder;
+use flate2::read::DeflateDecoder;
 use lzma_rust2::LzmaReader;
-use zipr_codecs::decompress_raw_deflate;
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
@@ -27,7 +27,6 @@ use zipr_core::{
 use crate::detect::find_nsis_offset;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SOLID_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 250_000;
 const NSIS_ENTRY_SIZE: usize = 28;
@@ -39,7 +38,37 @@ const EW_CREATEDIR: i32 = 17;
 const EW_EXTRACTFILE: i32 = 20;
 
 const FLAG_COMPRESSED: u32 = 0x8000_0000;
-const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NsisCodec {
+    Bzip2,
+    Bzip2Headerless,
+    Lzma {
+        skip: usize,
+        bcj: bool,
+        props: u8,
+        dict: u32,
+    },
+    Deflate,
+}
+
+impl NsisCodec {
+    fn codec_id(self) -> CodecId {
+        match self {
+            Self::Bzip2 | Self::Bzip2Headerless => CodecId::Bzip2,
+            Self::Lzma { .. } => CodecId::Lzma,
+            Self::Deflate => CodecId::Deflate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NsisSolidInfo {
+    payload_off: usize,
+    payload_end: usize,
+    codec_hint: NsisCodec,
+}
 
 #[derive(Debug, Clone)]
 enum NsisFileLoc {
@@ -54,7 +83,7 @@ pub struct NsisContainer {
     source: ArchiveSource,
     entries: Vec<VfsEntry>,
     locs: Vec<Option<NsisFileLoc>>,
-    solid_data: Option<Vec<u8>>,
+    solid: Option<NsisSolidInfo>,
     non_solid_base: usize,
     codec: CodecId,
 }
@@ -62,44 +91,165 @@ pub struct NsisContainer {
 impl NsisContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
         let bytes = source.as_bytes();
-        let (entries, locs, solid_data, non_solid_base, codec) = parse_nsis(bytes)?;
+        let (entries, locs, solid, non_solid_base, codec) = parse_nsis(bytes)?;
         Ok(Self {
             source,
             entries,
             locs,
-            solid_data,
+            solid,
             non_solid_base,
             codec,
         })
     }
 
-    fn read_entry_payload(&self, idx: usize) -> Result<Vec<u8>> {
-        let Some(loc) = self.locs.get(idx).and_then(|o| o.as_ref()) else {
-            return Ok(Vec::new());
+    #[allow(clippy::too_many_arguments)]
+    fn stream_solid_entry(
+        &self,
+        solid: NsisSolidInfo,
+        data_offset: usize,
+        entry_name: &str,
+        packed: u64,
+        max_output: Option<usize>,
+        out: &mut dyn Write,
+        guard: &BombGuard,
+        cancel: &AtomicBool,
+    ) -> Result<u64> {
+        if max_output == Some(0) {
+            return Ok(0);
+        }
+        let bytes = self.source.as_bytes();
+        let raw = bytes
+            .get(solid.payload_off..solid.payload_end)
+            .ok_or_else(|| ZiprError::CorruptHeader("NSIS solid payload out of bounds".into()))?;
+        let mut reader = open_nsis_reader(raw, solid.codec_hint)?;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut total_decoded = 0u64;
+
+        // Skip preceding bytes inside the solid stream without buffering the whole payload.
+        let mut to_skip = data_offset as u64;
+        while to_skip > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let want = to_skip.min(buf.len() as u64) as usize;
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => {
+                    return Err(ZiprError::CorruptHeader("NSIS solid entry truncated".into()));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ZiprError::Codec {
+                        codec: format!("NSIS/{:?}", solid.codec_hint.codec_id()),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            total_decoded = total_decoded.saturating_add(n as u64);
+            guard.check_ratio(entry_name, total_decoded, packed)?;
+            to_skip -= n as u64;
+        }
+
+        // Read 4-byte LE uncompressed entry length prefix.
+        let mut len_buf = [0u8; 4];
+        let mut len_pos = 0usize;
+        while len_pos < 4 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let n = match reader.read(&mut len_buf[len_pos..]) {
+                Ok(0) => {
+                    return Err(ZiprError::CorruptHeader("NSIS solid entry truncated".into()));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ZiprError::Codec {
+                        codec: format!("NSIS/{:?}", solid.codec_hint.codec_id()),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            len_pos += n;
+            total_decoded = total_decoded.saturating_add(n as u64);
+            guard.check_ratio(entry_name, total_decoded, packed)?;
+        }
+        let entry_len = u32::from_le_bytes(len_buf) as u64;
+        let target = match max_output {
+            Some(cap) => entry_len.min(cap as u64),
+            None => entry_len,
         };
+
+        let mut written = 0u64;
+        while written < target {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let want = (target - written).min(buf.len() as u64) as usize;
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => {
+                    return Err(ZiprError::CorruptHeader("NSIS solid entry truncated".into()));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ZiprError::Codec {
+                        codec: format!("NSIS/{:?}", solid.codec_hint.codec_id()),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            let n_u64 = n as u64;
+            written = written.saturating_add(n_u64);
+            total_decoded = total_decoded.saturating_add(n_u64);
+            guard.record_bytes(n_u64)?;
+            guard.check_ratio(entry_name, total_decoded, packed)?;
+            out.write_all(&buf[..n])?;
+        }
+        Ok(written)
+    }
+
+    fn stream_entry_bounded(
+        &self,
+        idx: usize,
+        out: &mut dyn Write,
+        max_output: Option<usize>,
+        guard: &BombGuard,
+        cancel: &AtomicBool,
+    ) -> Result<u64> {
+        let _ = self.codec;
+        let entry = &self.entries[idx];
+        let Some(loc) = self.locs.get(idx).and_then(|o| o.as_ref()) else {
+            return Ok(0);
+        };
+        if max_output == Some(0) {
+            return Ok(0);
+        }
         match loc {
             NsisFileLoc::Solid { data_offset } => {
-                let solid = self.solid_data.as_ref().ok_or_else(|| {
-                    ZiprError::CorruptHeader("NSIS missing solid payload buffer".into())
+                let solid = self.solid.ok_or_else(|| {
+                    ZiprError::CorruptHeader("NSIS missing solid payload descriptor".into())
                 })?;
-                let len = read_u32_le(solid, *data_offset)? as usize;
-                let start = data_offset
-                    .checked_add(4)
-                    .ok_or_else(|| ZiprError::CorruptHeader("NSIS solid entry offset overflow".into()))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| ZiprError::CorruptHeader("NSIS solid entry end overflow".into()))?;
-                let slice = solid
-                    .get(start..end)
-                    .ok_or_else(|| ZiprError::CorruptHeader("NSIS solid entry truncated".into()))?;
-                Ok(slice.to_vec())
+                let packed = (solid.payload_end.saturating_sub(solid.payload_off)) as u64;
+                self.stream_solid_entry(
+                    solid,
+                    *data_offset,
+                    &entry.path,
+                    packed,
+                    max_output,
+                    out,
+                    guard,
+                    cancel,
+                )
             }
             NsisFileLoc::NonSolid { datablock_offset } => {
                 let bytes = self.source.as_bytes();
                 let abs = self
                     .non_solid_base
                     .checked_add(*datablock_offset)
-                    .ok_or_else(|| ZiprError::CorruptHeader("NSIS datablock offset overflow".into()))?;
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader("NSIS datablock offset overflow".into())
+                    })?;
                 let raw_hdr = read_u32_le(bytes, abs)?;
                 let is_comp = (raw_hdr & FLAG_COMPRESSED) != 0;
                 let comp_len = (raw_hdr & !FLAG_COMPRESSED) as usize;
@@ -109,14 +259,36 @@ impl NsisContainer {
                 let end = start
                     .checked_add(comp_len)
                     .ok_or_else(|| ZiprError::CorruptHeader("NSIS entry end overflow".into()))?;
-                let raw = bytes
-                    .get(start..end)
-                    .ok_or_else(|| ZiprError::CorruptHeader("NSIS datablock entry truncated".into()))?;
+                let raw = bytes.get(start..end).ok_or_else(|| {
+                    ZiprError::CorruptHeader("NSIS datablock entry truncated".into())
+                })?;
                 if is_comp {
-                    let (decoded, _) = decode_nsis_stream(raw, MAX_IN_MEMORY_BYTES)?;
-                    Ok(decoded)
+                    stream_non_solid_compressed(
+                        raw,
+                        &entry.path,
+                        comp_len as u64,
+                        max_output,
+                        out,
+                        guard,
+                        cancel,
+                    )
                 } else {
-                    Ok(raw.to_vec())
+                    let slice = match max_output {
+                        Some(cap) => &raw[..raw.len().min(cap)],
+                        None => raw,
+                    };
+                    let mut written = 0u64;
+                    for chunk in slice.chunks(STREAM_CHUNK_BYTES) {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(ZiprError::Cancelled);
+                        }
+                        let n = chunk.len() as u64;
+                        written = written.saturating_add(n);
+                        guard.record_bytes(n)?;
+                        guard.check_ratio(&entry.path, written, comp_len as u64)?;
+                        out.write_all(chunk)?;
+                    }
+                    Ok(written)
                 }
             }
         }
@@ -129,22 +301,7 @@ impl NsisContainer {
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
-        let entry = &self.entries[idx];
-        let payload = self.read_entry_payload(idx)?;
-        let packed = entry.packed_size.max(1);
-        let mut written = 0u64;
-        for chunk in payload.chunks(STREAM_CHUNK_BYTES) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(ZiprError::Cancelled);
-            }
-            let n = chunk.len() as u64;
-            written = written.saturating_add(n);
-            guard.record_bytes(n)?;
-            guard.check_ratio(&entry.path, written, packed)?;
-            out.write_all(chunk)?;
-        }
-        let _ = self.codec;
-        Ok(written)
+        self.stream_entry_bounded(idx, out, None, guard, cancel)
     }
 }
 
@@ -167,7 +324,8 @@ impl ArchiveContainer for NsisContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -175,12 +333,12 @@ impl ArchiveContainer for NsisContainer {
         if entry.is_dir || entry.is_symlink {
             return Ok(Vec::new());
         }
-        let mut data = self.read_entry_payload(idx)?;
         let cap = max_bytes.unwrap_or(MAX_IN_MEMORY_BYTES).min(MAX_IN_MEMORY_BYTES);
-        if data.len() > cap {
-            data.truncate(cap);
-        }
-        Ok(data)
+        let mut out = Vec::new();
+        let guard = BombGuard::new(BombLimits::default());
+        let cancel = AtomicBool::new(false);
+        self.stream_entry_bounded(idx, &mut out, Some(cap), &guard, &cancel)?;
+        Ok(out)
     }
 
     fn write_entry_to(
@@ -323,48 +481,150 @@ fn read_i32_le(b: &[u8], off: usize) -> Result<i32> {
     Ok(read_u32_le(b, off)? as i32)
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize, codec: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut limited = (&mut reader).take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| ZiprError::Codec {
-            codec: codec.into(),
-            message: e.to_string(),
-        })?;
-    if out.len() > max_bytes {
-        return Err(ZiprError::Codec {
-            codec: codec.into(),
-            message: format!("NSIS {codec} output exceeds safety limit ({max_bytes} bytes)"),
-        });
-    }
-    Ok(out)
+/// Incremental x86 BCJ (E8/E9) filter matching `zipr_codecs::decode_bcj_x86` across chunks.
+struct BcjX86Reader<R> {
+    inner: R,
+    ip: u32,
+    prev_mask: u32,
+    buf: Vec<u8>,
+    ready_pos: usize,
+    ready_end: usize,
+    eof: bool,
 }
 
-/// Try decoding a compressed NSIS stream using LZMA, Bzip2 (standard or headerless), or Deflate.
-fn decode_nsis_stream(input: &[u8], max_bytes: usize) -> Result<(Vec<u8>, CodecId)> {
-    if input.is_empty() {
-        return Err(ZiprError::CorruptHeader("empty NSIS compressed stream".into()));
-    }
-
-    // 1. Standard Bzip2 (`BZh1`..`BZh9`).
-    if input.starts_with(b"BZh") && input.len() >= 4 && matches!(input[3], b'1'..=b'9') {
-        let dec = BzDecoder::new(input);
-        let data = read_bounded(dec, max_bytes, "NSIS/Bzip2")?;
-        return Ok((data, CodecId::Bzip2));
-    }
-
-    // 2. NSIS headerless Bzip2 block magic (`0x31 0x41 0x59 0x26 0x53 0x59` = "1AY&SY").
-    if input.starts_with(b"\x31\x41\x59\x26\x53\x59") {
-        let mut wrapped = Vec::with_capacity(input.len() + 4);
-        wrapped.extend_from_slice(b"BZh9");
-        wrapped.extend_from_slice(input);
-        let dec = BzDecoder::new(wrapped.as_slice());
-        if let Ok(data) = read_bounded(dec, max_bytes, "NSIS/Bzip2") {
-            return Ok((data, CodecId::Bzip2));
+impl<R> BcjX86Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            ip: 0,
+            prev_mask: 0,
+            buf: Vec::new(),
+            ready_pos: 0,
+            ready_end: 0,
+            eof: false,
         }
     }
 
+    fn process_buf(&mut self, is_eof: bool) -> usize {
+        const MASK_TO_ALLOWED_STATUS: [bool; 8] =
+            [true, true, true, false, true, false, false, false];
+        const MASK_TO_BIT_NUMBER: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
+        if self.buf.len() < 5 {
+            if is_eof {
+                self.ip = self.ip.wrapping_add(self.buf.len() as u32);
+                return self.buf.len();
+            }
+            return 0;
+        }
+        let limit = self.buf.len() - 4;
+        let mut i = 0usize;
+        while i < limit {
+            let b = self.buf[i];
+            if b == 0xE8 || b == 0xE9 {
+                let msb = self.buf[i + 4];
+                if (msb == 0x00 || msb == 0xFF)
+                    && MASK_TO_ALLOWED_STATUS[(self.prev_mask & 0x7) as usize]
+                {
+                    let mut src = u32::from_le_bytes([
+                        self.buf[i + 1],
+                        self.buf[i + 2],
+                        self.buf[i + 3],
+                        msb,
+                    ]);
+                    let ip = self.ip.wrapping_add(i as u32).wrapping_add(5);
+                    let mut dest: u32;
+                    loop {
+                        dest = src.wrapping_sub(ip);
+                        if self.prev_mask == 0 {
+                            break;
+                        }
+                        let bit = MASK_TO_BIT_NUMBER[(self.prev_mask & 0x7) as usize];
+                        let check_byte = (dest >> (24 - (bit * 8))) as u8;
+                        if check_byte != 0x00 && check_byte != 0xFF {
+                            break;
+                        }
+                        src = dest ^ ((1u32 << (32 - (bit * 8))).wrapping_sub(1));
+                    }
+                    let out = dest.to_le_bytes();
+                    self.buf[i + 1..i + 5].copy_from_slice(&out);
+                    self.prev_mask = 0;
+                    i += 5;
+                    continue;
+                }
+            }
+            self.prev_mask = ((self.prev_mask << 1) | 1) & 0xFF;
+            i += 1;
+        }
+        if is_eof {
+            self.ip = self.ip.wrapping_add(self.buf.len() as u32);
+            self.buf.len()
+        } else {
+            self.ip = self.ip.wrapping_add(i as u32);
+            i
+        }
+    }
+}
+
+impl<R: Read> Read for BcjX86Reader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.ready_pos < self.ready_end {
+                let n = dst.len().min(self.ready_end - self.ready_pos);
+                dst[..n].copy_from_slice(&self.buf[self.ready_pos..self.ready_pos + n]);
+                self.ready_pos += n;
+                return Ok(n);
+            }
+            if self.ready_end > 0 {
+                self.buf.drain(..self.ready_end);
+                self.ready_pos = 0;
+                self.ready_end = 0;
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            while !self.eof && self.buf.len() < 5 {
+                let want = dst.len().saturating_add(4).clamp(5, STREAM_CHUNK_BYTES);
+                let start = self.buf.len();
+                self.buf.resize(start + want, 0);
+                match self.inner.read(&mut self.buf[start..]) {
+                    Ok(0) => {
+                        self.buf.truncate(start);
+                        self.eof = true;
+                    }
+                    Ok(n) => {
+                        self.buf.truncate(start + n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.buf.truncate(start);
+                        continue;
+                    }
+                    Err(e) => {
+                        self.buf.truncate(start);
+                        return Err(e);
+                    }
+                }
+            }
+            self.ready_end = self.process_buf(self.eof);
+            if self.eof && self.ready_end == 0 {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+fn candidate_nsis_codecs(input: &[u8]) -> Vec<NsisCodec> {
+    // 1. Standard Bzip2 (`BZh1`..`BZh9`).
+    if input.starts_with(b"BZh") && input.len() >= 4 && matches!(input[3], b'1'..=b'9') {
+        return vec![NsisCodec::Bzip2];
+    }
+    let mut out = Vec::with_capacity(4);
+    // 2. NSIS headerless Bzip2 block magic (`0x31 0x41 0x59 0x26 0x53 0x59` = "1AY&SY").
+    if input.starts_with(b"\x31\x41\x59\x26\x53\x59") {
+        out.push(NsisCodec::Bzip2Headerless);
+    }
     // 3. Raw LZMA (optional 1-byte x86 BCJ filter flag + 5-byte LZMA properties + stream).
     for skip in [0usize, 1usize] {
         if input.len() >= skip + 6 {
@@ -377,24 +637,254 @@ fn decode_nsis_stream(input: &[u8], max_bytes: usize) -> Result<(Vec<u8>, CodecI
                     input[skip + 4],
                 ]);
                 if dict.is_power_of_two() && (4096..=64 * 1024 * 1024).contains(&dict) {
-                    let body = &input[skip + 5..];
-                    if let Ok(dec) = LzmaReader::new_with_props(body, u64::MAX, props, dict, None)
-                        && let Ok(mut data) = read_bounded(dec, max_bytes, "NSIS/LZMA")
-                        && !data.is_empty()
-                    {
-                        if skip == 1 && input[0] == 1 {
-                            zipr_codecs::decode_bcj_x86(&mut data, 0);
-                        }
-                        return Ok((data, CodecId::Lzma));
-                    }
+                    out.push(NsisCodec::Lzma {
+                        skip,
+                        bcj: skip == 1 && input[0] == 1,
+                        props,
+                        dict,
+                    });
                 }
             }
         }
     }
-
     // 4. Raw Deflate (RFC 1951).
-    let data = decompress_raw_deflate(input, Some(max_bytes))?;
-    Ok((data, CodecId::Deflate))
+    out.push(NsisCodec::Deflate);
+    out
+}
+
+fn open_nsis_reader<'a>(input: &'a [u8], kind: NsisCodec) -> Result<Box<dyn Read + 'a>> {
+    match kind {
+        NsisCodec::Bzip2 => Ok(Box::new(BzDecoder::new(input))),
+        NsisCodec::Bzip2Headerless => {
+            let chained = io::Cursor::new(b"BZh9".as_slice()).chain(io::Cursor::new(input));
+            Ok(Box::new(BzDecoder::new(chained)))
+        }
+        NsisCodec::Lzma {
+            skip,
+            bcj,
+            props,
+            dict,
+        } => {
+            let body = input
+                .get(skip + 5..)
+                .ok_or_else(|| ZiprError::CorruptHeader("truncated NSIS LZMA stream".into()))?;
+            let dec = LzmaReader::new_with_props(body, u64::MAX, props, dict, None).map_err(
+                |e| ZiprError::Codec {
+                    codec: "NSIS/LZMA".into(),
+                    message: e.to_string(),
+                },
+            )?;
+            if bcj {
+                Ok(Box::new(BcjX86Reader::new(dec)))
+            } else {
+                Ok(Box::new(dec))
+            }
+        }
+        NsisCodec::Deflate => Ok(Box::new(DeflateDecoder::new(input))),
+    }
+}
+
+enum PrefixReadError {
+    Codec(String),
+    Fatal(ZiprError),
+}
+
+fn read_prefix_guarded(
+    mut reader: Box<dyn Read + '_>,
+    max_bytes: usize,
+    label: &str,
+    packed: u64,
+    guard: &BombGuard,
+) -> std::result::Result<Vec<u8>, PrefixReadError> {
+    let mut out = Vec::with_capacity(max_bytes.min(STREAM_CHUNK_BYTES));
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut total = 0u64;
+    while total < max_bytes as u64 {
+        let want = (max_bytes as u64 - total).min(buf.len() as u64) as usize;
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PrefixReadError::Codec(e.to_string())),
+        };
+        total = total.saturating_add(n as u64);
+        if let Err(err) = guard.check_ratio(label, total, packed) {
+            return Err(PrefixReadError::Fatal(err));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Decode at most `max_bytes` from the front of a compressed NSIS stream (header probing).
+fn decode_nsis_prefix(
+    input: &[u8],
+    max_bytes: usize,
+    guard: &BombGuard,
+) -> Result<(Vec<u8>, NsisCodec, CodecId)> {
+    if input.is_empty() {
+        return Err(ZiprError::CorruptHeader("empty NSIS compressed stream".into()));
+    }
+    let packed = (input.len() as u64).max(1);
+    let mut last_err = None;
+    for kind in candidate_nsis_codecs(input) {
+        let label = format!("NSIS/{:?}", kind.codec_id());
+        let reader = match open_nsis_reader(input, kind) {
+            Ok(r) => r,
+            Err(err) => {
+                if matches!(kind, NsisCodec::Bzip2) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match read_prefix_guarded(reader, max_bytes, &label, packed, guard) {
+            Ok(data) => {
+                if matches!(kind, NsisCodec::Bzip2Headerless | NsisCodec::Lzma { .. })
+                    && data.is_empty()
+                {
+                    last_err = Some(ZiprError::Codec {
+                        codec: label,
+                        message: "empty probe output".into(),
+                    });
+                    continue;
+                }
+                return Ok((data, kind, kind.codec_id()));
+            }
+            Err(PrefixReadError::Fatal(err)) => return Err(err),
+            Err(PrefixReadError::Codec(msg)) => {
+                let err = ZiprError::Codec {
+                    codec: label,
+                    message: msg,
+                };
+                if matches!(kind, NsisCodec::Bzip2Headerless | NsisCodec::Lzma { .. }) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ZiprError::CorruptHeader("unable to decode NSIS compressed stream".into())
+    }))
+}
+
+fn stream_non_solid_compressed(
+    raw: &[u8],
+    entry_name: &str,
+    packed: u64,
+    max_output: Option<usize>,
+    out: &mut dyn Write,
+    guard: &BombGuard,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    if raw.is_empty() {
+        return Err(ZiprError::CorruptHeader("empty NSIS compressed stream".into()));
+    }
+    if max_output == Some(0) {
+        return Ok(0);
+    }
+    let mut last_err = None;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+
+    for kind in candidate_nsis_codecs(raw) {
+        let is_probe = matches!(kind, NsisCodec::Bzip2Headerless | NsisCodec::Lzma { .. });
+        let mut reader = match open_nsis_reader(raw, kind) {
+            Ok(r) => r,
+            Err(err) => {
+                if matches!(kind, NsisCodec::Bzip2) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let first_want = match max_output {
+            Some(cap) => cap.min(buf.len()),
+            None => buf.len(),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        // Probe the first chunk before writing to `out` so probe codecs can fall through cleanly.
+        let first_res = loop {
+            match reader.read(&mut buf[..first_want]) {
+                Ok(n) => break Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        let first_len = match first_res {
+            Ok(0) if is_probe => {
+                last_err = Some(ZiprError::Codec {
+                    codec: format!("NSIS/{:?}", kind.codec_id()),
+                    message: "empty probe output".into(),
+                });
+                continue;
+            }
+            Ok(n) => n,
+            Err(e) => {
+                let err = ZiprError::Codec {
+                    codec: format!("NSIS/{:?}", kind.codec_id()),
+                    message: e.to_string(),
+                };
+                if is_probe {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        let mut written = 0u64;
+        if first_len > 0 {
+            let n = first_len as u64;
+            written = written.saturating_add(n);
+            guard.record_bytes(n)?;
+            guard.check_ratio(entry_name, written, packed)?;
+            out.write_all(&buf[..first_len])?;
+        } else {
+            return Ok(0);
+        }
+
+        loop {
+            if let Some(cap) = max_output
+                && written >= cap as u64
+            {
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let want = match max_output {
+                Some(cap) => (cap as u64).saturating_sub(written).min(buf.len() as u64) as usize,
+                None => buf.len(),
+            };
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ZiprError::Codec {
+                        codec: format!("NSIS/{:?}", kind.codec_id()),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            let n_u64 = n as u64;
+            written = written.saturating_add(n_u64);
+            guard.record_bytes(n_u64)?;
+            guard.check_ratio(entry_name, written, packed)?;
+            out.write_all(&buf[..n])?;
+        }
+        return Ok(written);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ZiprError::CorruptHeader("unable to decode NSIS compressed stream".into())
+    }))
 }
 
 fn decode_nsis_string(str_block: &[u8], offset: i32) -> (String, bool) {
@@ -483,7 +973,7 @@ fn parse_nsis(
 ) -> Result<(
     Vec<VfsEntry>,
     Vec<Option<NsisFileLoc>>,
-    Option<Vec<u8>>,
+    Option<NsisSolidInfo>,
     usize,
     CodecId,
 )> {
@@ -513,13 +1003,18 @@ fn parse_nsis(
     let first_word = read_u32_le(payload, 0)?;
     let hdr_is_comp = (first_word & FLAG_COMPRESSED) != 0;
     let hdr_raw_len = (first_word & !FLAG_COMPRESSED) as usize;
+    let header_guard = BombGuard::new(BombLimits::default());
+    let solid_prefix_len = 4usize
+        .checked_add(header_len)
+        .ok_or_else(|| ZiprError::CorruptHeader("NSIS solid header length overflow".into()))?;
 
     // Try non-solid layout first when the 4-byte length prefix fits cleanly.
-    let (header_bytes, solid_data, non_solid_base, codec) =
+    let (header_bytes, solid_info, non_solid_base, codec) =
         if hdr_raw_len >= 4 && hdr_raw_len.saturating_add(4) <= payload.len() && (!hdr_is_comp || hdr_raw_len <= MAX_HEADER_BYTES) {
             let hdr_slice = &payload[4..4 + hdr_raw_len];
             let parsed_hdr = if hdr_is_comp {
-                decode_nsis_stream(hdr_slice, header_len.max(MAX_HEADER_BYTES))
+                decode_nsis_prefix(hdr_slice, header_len, &header_guard)
+                    .map(|(h, _kind, c)| (h, c))
             } else if hdr_slice.len() >= header_len {
                 Ok((hdr_slice[..header_len].to_vec(), CodecId::Store))
             } else {
@@ -530,22 +1025,42 @@ fn parse_nsis(
             {
                 (h, None, payload_off + 4 + hdr_raw_len, c)
             } else {
-                // Fall back to solid stream decoding across entire overlay payload.
-                let (solid, c) = decode_nsis_stream(payload, MAX_SOLID_BYTES)?;
-                if solid.len() < 4 + header_len {
+                // Fall back to solid layout, decoding only the header prefix during open().
+                let (prefix, solid_codec, c) =
+                    decode_nsis_prefix(payload, solid_prefix_len, &header_guard)?;
+                if prefix.len() < solid_prefix_len {
                     return Err(ZiprError::CorruptHeader("NSIS solid header truncated".into()));
                 }
-                let h = solid[4..4 + header_len].to_vec();
-                (h, Some(solid), 0, c)
+                let h = prefix[4..solid_prefix_len].to_vec();
+                (
+                    h,
+                    Some(NsisSolidInfo {
+                        payload_off,
+                        payload_end,
+                        codec_hint: solid_codec,
+                    }),
+                    0,
+                    c,
+                )
             }
         } else {
-            // Solid NSIS stream.
-            let (solid, c) = decode_nsis_stream(payload, MAX_SOLID_BYTES)?;
-            if solid.len() < 4 + header_len {
+            // Solid NSIS stream: decode only the header prefix during open().
+            let (prefix, solid_codec, c) =
+                decode_nsis_prefix(payload, solid_prefix_len, &header_guard)?;
+            if prefix.len() < solid_prefix_len {
                 return Err(ZiprError::CorruptHeader("NSIS solid header truncated".into()));
             }
-            let h = solid[4..4 + header_len].to_vec();
-            (h, Some(solid), 0, c)
+            let h = prefix[4..solid_prefix_len].to_vec();
+            (
+                h,
+                Some(NsisSolidInfo {
+                    payload_off,
+                    payload_end,
+                    codec_hint: solid_codec,
+                }),
+                0,
+                c,
+            )
         };
 
     // Parse NSIS block table (8 x (offset: u32, num: u32) starting at byte 4).
@@ -608,13 +1123,13 @@ fn parse_nsis(
                     continue;
                 }
                 let db_off = o2 as usize;
-                let (size, packed_size, loc) = if let Some(ref solid) = solid_data {
+                let (size, packed_size, loc) = if let Some(solid) = solid_info {
                     let abs = solid_data_base.saturating_add(db_off);
-                    if abs + 4 > solid.len() {
-                        continue;
-                    }
-                    let sz = read_u32_le(solid, abs)? as u64;
-                    (sz, sz, NsisFileLoc::Solid { data_offset: abs })
+                    (
+                        0u64,
+                        (solid.payload_end.saturating_sub(solid.payload_off)) as u64,
+                        NsisFileLoc::Solid { data_offset: abs },
+                    )
                 } else {
                     let abs = non_solid_base.saturating_add(db_off);
                     if abs + 4 > bytes.len() {
@@ -641,7 +1156,7 @@ fn parse_nsis(
         }
     }
 
-    Ok((entries, locs, solid_data, non_solid_base, codec))
+    Ok((entries, locs, solid_info, non_solid_base, codec))
 }
 
 #[cfg(test)]
@@ -789,5 +1304,118 @@ mod tests {
     #[test]
     fn nsis_rejects_corrupt_overlay() {
         assert!(NsisContainer::open(ArchiveSource::from_bytes("bad.exe", vec![0u8; 1024])).is_err());
+    }
+
+    #[test]
+    fn nsis_non_solid_and_solid_stream_enforce_guards_and_preview() {
+        let bomb_len = 40 * 1024 * 1024usize;
+        let bomb_raw = vec![0u8; bomb_len];
+
+        // Non-solid deflate bomb: preview reads only 16 bytes, tight/ratio guards fire while streaming.
+        let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&bomb_raw).unwrap();
+        let bomb_comp = z.finish().unwrap();
+
+        let mut db = Vec::new();
+        db.extend_from_slice(&((bomb_comp.len() as u32) | FLAG_COMPRESSED).to_le_bytes());
+        db.extend_from_slice(&bomb_comp);
+        let ns_hdr = build_nsis_header(&[("bomb.bin", 0)], &[]);
+        let mut ns_payload = Vec::new();
+        ns_payload.extend_from_slice(&(ns_hdr.len() as u32).to_le_bytes());
+        ns_payload.extend_from_slice(&ns_hdr);
+        ns_payload.extend_from_slice(&db);
+        let ns_exe = wrap_nsis_overlay(ns_hdr.len() as u32, &ns_payload);
+
+        let c_ns = NsisContainer::open(ArchiveSource::from_bytes("ns_bomb.exe", ns_exe)).unwrap();
+        assert_eq!(c_ns.read_entry_bytes(0, None, Some(16)).unwrap(), vec![0u8; 16]);
+        let tight = BombLimits {
+            max_total_bytes: Some(1024),
+            ..Default::default()
+        };
+        assert!(matches!(
+            c_ns.write_entry_to(0, None, &tight, None, &mut io::sink()),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            c_ns.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path().join("ns_out"));
+        opts.bomb_limits = tight;
+        assert!(matches!(
+            c_ns.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(!opts.dest_dir.join("bomb.bin").exists());
+
+        // Solid deflate bomb: open() decodes only the header prefix, preview stops at 16 bytes,
+        // and verify/write reject the bomb while streaming.
+        let s_hdr = build_nsis_header(&[("solid_bomb.bin", 0)], &[]);
+        let mut raw_solid = Vec::with_capacity(4 + s_hdr.len() + 4 + bomb_len);
+        raw_solid.extend_from_slice(&(s_hdr.len() as u32).to_le_bytes());
+        raw_solid.extend_from_slice(&s_hdr);
+        raw_solid.extend_from_slice(&(bomb_len as u32).to_le_bytes());
+        raw_solid.extend_from_slice(&bomb_raw);
+        let mut sz = DeflateEncoder::new(Vec::new(), Compression::default());
+        sz.write_all(&raw_solid).unwrap();
+        let s_exe = wrap_nsis_overlay(s_hdr.len() as u32, &sz.finish().unwrap());
+
+        let c_s = NsisContainer::open(ArchiveSource::from_bytes("s_bomb.exe", s_exe)).unwrap();
+        assert_eq!(c_s.read_entry_bytes(0, None, Some(16)).unwrap(), vec![0u8; 16]);
+        assert!(matches!(
+            c_s.write_entry_to(0, None, &tight, None, &mut io::sink()),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            c_s.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+
+        // Solid entry claiming more bytes than remain in the solid stream must error.
+        let t_hdr = build_nsis_header(&[("trunc.bin", 0)], &[]);
+        let mut raw_trunc = Vec::new();
+        raw_trunc.extend_from_slice(&(t_hdr.len() as u32).to_le_bytes());
+        raw_trunc.extend_from_slice(&t_hdr);
+        raw_trunc.extend_from_slice(&100u32.to_le_bytes());
+        raw_trunc.extend_from_slice(b"short");
+        let mut tz = DeflateEncoder::new(Vec::new(), Compression::default());
+        tz.write_all(&raw_trunc).unwrap();
+        let t_exe = wrap_nsis_overlay(t_hdr.len() as u32, &tz.finish().unwrap());
+        let c_t = NsisContainer::open(ArchiveSource::from_bytes("trunc.exe", t_exe)).unwrap();
+        assert!(matches!(
+            c_t.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("truncated")
+        ));
+    }
+
+    #[test]
+    fn bcj_x86_reader_matches_decode_bcj_x86_across_chunks() {
+        let mut input = vec![0x90u8; 128];
+        // Active E8/E9 chain (prev_mask stays 0 after each decode), crossing the 7-byte chunk boundary.
+        input[0] = 0xE8;
+        input[1..5].copy_from_slice(&0x0000_0123u32.to_le_bytes());
+        input[5] = 0xE9;
+        input[6..10].copy_from_slice(&0xFFFF_FE10u32.to_le_bytes());
+        input[10] = 0xE8;
+        input[11..15].copy_from_slice(&0x0000_0042u32.to_le_bytes());
+        input[122] = 0xE8;
+        input[123..127].copy_from_slice(&0x0000_0042u32.to_le_bytes());
+
+        let mut expected = input.clone();
+        zipr_codecs::decode_bcj_x86(&mut expected, 0);
+        assert_ne!(input, expected, "test input must trigger BCJ rewriting");
+
+        let mut reader = BcjX86Reader::new(io::Cursor::new(input.as_slice()));
+        let mut actual = Vec::new();
+        let mut chunk = [0u8; 7];
+        loop {
+            let n = reader.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            actual.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(actual, expected);
     }
 }

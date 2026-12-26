@@ -244,7 +244,22 @@ fn emit_file_frame(
                 frame.extracted_cksum_hex.as_deref(),
             ) {
                 (Some(style), Some(hex)) if !hex.trim().is_empty() => {
-                    Some((style.trim().to_ascii_lowercase(), hex.trim().to_ascii_lowercase()))
+                    let norm_style = style.trim().to_ascii_lowercase();
+                    match norm_style.as_str() {
+                        "sha1" | "sha-1" | "sha256" | "sha-256" => {
+                            Some((norm_style, hex.trim().to_ascii_lowercase()))
+                        }
+                        other => {
+                            return Err(ZiprError::UnsupportedFormat(format!(
+                                "unsupported XAR extracted-checksum style: {other}"
+                            )));
+                        }
+                    }
+                }
+                (None, Some(hex)) if !hex.trim().is_empty() => {
+                    return Err(ZiprError::CorruptHeader(
+                        "XAR <extracted-checksum> missing style attribute".into(),
+                    ));
                 }
                 _ => None,
             };
@@ -555,11 +570,18 @@ impl XarContainer {
         }
         let slice = &bytes[off..end];
         let mut hasher = if verify_checksum {
-            spec.extracted_cksum.as_ref().and_then(|(style, _)| match style.as_str() {
-                "sha1" | "sha-1" => Some(StreamingDigest::sha1()),
-                "sha256" | "sha-256" => Some(StreamingDigest::sha256()),
-                _ => None,
-            })
+            match spec.extracted_cksum.as_ref() {
+                Some((style, _)) => match style.as_str() {
+                    "sha1" | "sha-1" => Some(StreamingDigest::sha1()),
+                    "sha256" | "sha-256" => Some(StreamingDigest::sha256()),
+                    other => {
+                        return Err(ZiprError::UnsupportedFormat(format!(
+                            "unsupported XAR extracted-checksum style: {other}"
+                        )));
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
@@ -605,7 +627,7 @@ impl XarContainer {
                 break;
             }
             written = written.saturating_add(n as u64);
-            if spec.size > 0 && written > spec.size {
+            if written > spec.size {
                 return Err(ZiprError::CorruptHeader(format!(
                     "XAR entry '{entry_name}' decoded size ({written}) exceeds declared <size> ({})",
                     spec.size
@@ -617,6 +639,13 @@ impl XarContainer {
                 h.update(&buf[..n]);
             }
             writer.write_all(&buf[..n])?;
+        }
+
+        if written != spec.size {
+            return Err(ZiprError::CorruptHeader(format!(
+                "XAR entry '{entry_name}' decoded size ({written}) does not match declared <size> ({})",
+                spec.size
+            )));
         }
 
         if let Some(h) = hasher
@@ -692,7 +721,8 @@ impl ArchiveContainer for XarContainer {
                 Ok(())
             }
         }
-        let verify = max_bytes.is_none();
+        // Always verify checksums and declared size consistently across full and preview reads.
+        let verify = true;
         let mut sink = LimitedVec {
             buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
             cap: cap_u64 as usize,
@@ -1067,6 +1097,10 @@ mod tests {
             c.extract_to(&opts, None),
             Err(ZiprError::ChecksumMismatch { .. })
         ));
+        assert!(matches!(
+            c.read_entry_bytes(0, None, Some(2)),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
         assert!(!opts.dest_dir.join("a.txt").exists());
 
         let evil_toc = r#"<xar><toc><file><name>../escape</name><type>file</type><data><offset>0</offset><length>0</length><size>0</size></data></file></toc></xar>"#;
@@ -1080,5 +1114,111 @@ mod tests {
         let cc = XarContainer::open(ArchiveSource::from_bytes("c.xar", build_xar(cdata_toc, b"ok")))
             .unwrap();
         assert_eq!(cc.entries()[0].name, "a&amp;b.txt");
+    }
+
+    #[test]
+    fn xar_enforces_size_zero_exact_length_and_rejects_unknown_checksum_style() {
+        // Non-empty raw payload claiming <size>0</size> must fail across all APIs.
+        let raw_payload = b"hello";
+        let size0_toc = format!(
+            r#"<xar><toc><file><name>s0.bin</name><type>file</type><data>
+<offset>0</offset><length>{}</length><size>0</size>
+<encoding style="application/octet-stream"/>
+</data></file></toc></xar>"#,
+            raw_payload.len()
+        );
+        let c0 = XarContainer::open(ArchiveSource::from_bytes(
+            "s0.xar",
+            build_xar(&size0_toc, raw_payload),
+        ))
+        .unwrap();
+        assert!(matches!(
+            c0.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            c0.read_entry_bytes(0, None, Some(2)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            c0.write_entry_to(0, None, &BombLimits::default(), None, &mut Vec::new()),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(c0.verify_all(None), Err(ZiprError::CorruptHeader(_))));
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("s0_out");
+        assert!(matches!(
+            c0.extract_to(&ExtractOptions::new(&out_dir), None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(!out_dir.join("s0.bin").exists());
+
+        // Compressed payload expanding to non-empty bytes while claiming <size>0</size> must fail.
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(raw_payload).unwrap();
+        let z_enc = z.finish().unwrap();
+        let z0_toc = format!(
+            r#"<xar><toc><file><name>z0.bin</name><type>file</type><data>
+<offset>0</offset><length>{}</length><size>0</size>
+<encoding style="application/zlib"/>
+</data></file></toc></xar>"#,
+            z_enc.len()
+        );
+        let cz0 = XarContainer::open(ArchiveSource::from_bytes("z0.xar", build_xar(&z0_toc, &z_enc)))
+            .unwrap();
+        assert!(matches!(cz0.verify_all(None), Err(ZiprError::CorruptHeader(_))));
+        assert!(matches!(
+            cz0.read_entry_bytes(0, None, None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // Legitimate empty file (<length>0</length><size>0</size>) continues to succeed.
+        let empty_toc = r#"<xar><toc><file><name>empty.bin</name><type>file</type><data>
+<offset>0</offset><length>0</length><size>0</size>
+<encoding style="application/octet-stream"/>
+</data></file></toc></xar>"#;
+        let ce = XarContainer::open(ArchiveSource::from_bytes(
+            "empty.xar",
+            build_xar(empty_toc, b""),
+        ))
+        .unwrap();
+        assert_eq!(ce.read_entry_bytes(0, None, None).unwrap(), Vec::<u8>::new());
+        assert_eq!(ce.verify_all(None).unwrap(), (1, 0));
+
+        // Short payload (written < declared <size>) must fail.
+        let short_toc = r#"<xar><toc><file><name>short.bin</name><type>file</type><data>
+<offset>0</offset><length>3</length><size>10</size>
+<encoding style="application/octet-stream"/>
+</data></file></toc></xar>"#;
+        let cs = XarContainer::open(ArchiveSource::from_bytes(
+            "short.xar",
+            build_xar(short_toc, b"abc"),
+        ))
+        .unwrap();
+        assert!(matches!(cs.verify_all(None), Err(ZiprError::CorruptHeader(_))));
+
+        // Unknown checksum style (e.g. md5) and missing style attribute must be rejected.
+        let md5_toc = r#"<xar><toc><file><name>m.bin</name><type>file</type><data>
+<offset>0</offset><length>2</length><size>2</size>
+<encoding style="application/octet-stream"/>
+<extracted-checksum style="md5">00000000000000000000000000000000</extracted-checksum>
+</data></file></toc></xar>"#;
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes("md5.xar", build_xar(md5_toc, b"ok"))),
+            Err(ZiprError::UnsupportedFormat(_))
+        ));
+
+        let no_style_toc = r#"<xar><toc><file><name>ns.bin</name><type>file</type><data>
+<offset>0</offset><length>2</length><size>2</size>
+<encoding style="application/octet-stream"/>
+<extracted-checksum>deadbeef</extracted-checksum>
+</data></file></toc></xar>"#;
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes(
+                "ns.xar",
+                build_xar(no_style_toc, b"ok")
+            )),
+            Err(ZiprError::CorruptHeader(_))
+        ));
     }
 }

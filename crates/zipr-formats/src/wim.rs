@@ -114,10 +114,11 @@ impl WimContainer {
         entry_name: &str,
         out: &mut dyn Write,
         verify_hash: bool,
+        max_output: Option<usize>,
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
-        stream_wim_resource(
+        stream_wim_resource_inner(
             self.source.as_bytes(),
             self.compression,
             self.chunk_size,
@@ -126,6 +127,7 @@ impl WimContainer {
             entry_name,
             out,
             verify_hash,
+            max_output,
             guard,
             cancel,
         )
@@ -136,6 +138,7 @@ impl WimContainer {
         idx: usize,
         out: &mut dyn Write,
         verify_hash: bool,
+        max_output: Option<usize>,
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
@@ -159,6 +162,7 @@ impl WimContainer {
             &entry.path,
             out,
             verify_hash,
+            max_output,
             guard,
             cancel,
         )
@@ -226,12 +230,9 @@ impl ArchiveContainer for WimContainer {
             buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
             cap: cap_u64 as usize,
         };
-        let guard = BombGuard::new(BombLimits {
-            max_compression_ratio: None,
-            ..Default::default()
-        });
+        let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
-        self.stream_entry(idx, &mut sink, verify, &guard, &cancel)?;
+        self.stream_entry(idx, &mut sink, verify, max_bytes, &guard, &cancel)?;
         Ok(sink.buf)
     }
 
@@ -258,7 +259,7 @@ impl ArchiveContainer for WimContainer {
         }
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
-        self.stream_entry(idx, out, true, &guard, cancel)
+        self.stream_entry(idx, out, true, None, &guard, cancel)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -271,7 +272,7 @@ impl ArchiveContainer for WimContainer {
                 continue;
             }
             guard.record_file()?;
-            let n = self.stream_entry(idx, &mut io::sink(), true, &guard, &cancel)?;
+            let n = self.stream_entry(idx, &mut io::sink(), true, None, &guard, &cancel)?;
             files += 1;
             total = total.checked_add(n).ok_or_else(|| ZiprError::Codec {
                 codec: "WIM".into(),
@@ -328,6 +329,7 @@ impl ArchiveContainer for WimContainer {
                     idx,
                     &mut writer,
                     options.verify_checksums,
+                    None,
                     &bomb_guard,
                     &options.cancel_flag,
                 )
@@ -453,8 +455,40 @@ fn stream_wim_resource(
     guard: &BombGuard,
     cancel: &AtomicBool,
 ) -> Result<u64> {
+    stream_wim_resource_inner(
+        bytes,
+        compression,
+        chunk_size,
+        res,
+        expected_hash,
+        entry_name,
+        out,
+        verify_hash,
+        None,
+        guard,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_wim_resource_inner(
+    bytes: &[u8],
+    compression: WimCompression,
+    chunk_size: u32,
+    res: &ResHdr,
+    expected_hash: Option<[u8; 20]>,
+    entry_name: &str,
+    out: &mut dyn Write,
+    verify_hash: bool,
+    max_output: Option<usize>,
+    guard: &BombGuard,
+    cancel: &AtomicBool,
+) -> Result<u64> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ZiprError::Cancelled);
+    }
+    if !verify_hash && max_output == Some(0) {
+        return Ok(0);
     }
     if (res.flags & RESHDR_FLAG_SOLID) != 0 {
         let start = usize::try_from(res.offset)
@@ -470,13 +504,9 @@ fn stream_wim_resource(
             .get(start..end)
             .ok_or_else(|| ZiprError::CorruptHeader("WIM solid resource payload truncated".into()))?;
 
-        let mut hasher = verify_hash.then(StreamingDigest::sha1);
-        let mut written = 0u64;
-        let packed = res.compressed_size.max(1);
-
-        // Support both ESD chunked solid blocks (`u64 uncomp, u64 comp, u32 chunk_size, table, chunks`)
-        // and direct single-stream LZMS solid resources.
-        let decoded_solid: Vec<u8> = if raw.len() >= 20 {
+        // ESD chunked solid blocks (`u64 uncomp, u64 comp, u32 chunk_size, table, chunks`)
+        // stream directly to `out` chunk-by-chunk with no full-payload buffer.
+        if raw.len() >= 20 {
             let hdr_uncomp = read_u64_le(raw, 0)?;
             let hdr_comp = read_u64_le(raw, 8)?;
             let hdr_cs = read_u32_le(raw, 16)?;
@@ -486,41 +516,70 @@ fn stream_wim_resource(
                 && (512..=MAX_CHUNK_SIZE).contains(&hdr_cs)
                 && hdr_comp <= (raw.len() - 20) as u64
             {
-                let mut buf = Vec::with_capacity((hdr_uncomp as usize).min(STREAM_SCRATCH_BYTES));
                 let inner_res = ResHdr {
                     flags: RESHDR_FLAG_COMPRESSED,
                     compressed_size: (raw.len() - 20) as u64,
                     offset: (start + 20) as u64,
                     original_size: hdr_uncomp,
                 };
-                stream_wim_resource(
+                return stream_wim_resource_inner(
                     bytes,
                     WimCompression::Lzms,
                     hdr_cs,
                     &inner_res,
-                    None,
+                    expected_hash,
                     entry_name,
-                    &mut buf,
-                    false,
+                    out,
+                    verify_hash,
+                    max_output,
                     guard,
                     cancel,
-                )?;
-                buf
-            } else {
-                let target = usize::try_from(res.original_size)
-                    .map_err(|_| ZiprError::CorruptHeader("WIM solid size overflow".into()))?;
-                decompress_lzms(raw, target)?
+                );
             }
-        } else {
-            let target = usize::try_from(res.original_size)
-                .map_err(|_| ZiprError::CorruptHeader("WIM solid size overflow".into()))?;
-            decompress_lzms(raw, target)?
-        };
+        }
+
+        // Direct single-stream LZMS solid resource: enforce in-memory, total-byte, and
+        // compression-ratio guards BEFORE calling `decompress_lzms`.
+        let mut hasher = verify_hash.then(StreamingDigest::sha1);
+        let mut written = 0u64;
+        let packed = res.compressed_size.max(1);
+        let target_u64 = res.original_size;
+        if target_u64 > MAX_IN_MEMORY_BYTES as u64 {
+            return Err(ZiprError::Codec {
+                codec: "WIM/LZMS".into(),
+                message: format!(
+                    "non-chunked WIM solid LZMS resource ({target_u64} bytes) exceeds {} MiB in-memory limit",
+                    MAX_IN_MEMORY_BYTES / (1024 * 1024)
+                ),
+            });
+        }
+        if let Some(max_total) = guard.limits().max_total_bytes
+            && target_u64 > max_total
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: entry '{entry_name}' size {target_u64} > max {max_total}"
+            )));
+        }
+        guard.check_ratio(entry_name, target_u64, packed)?;
+        let target = usize::try_from(target_u64)
+            .map_err(|_| ZiprError::CorruptHeader("WIM solid size overflow".into()))?;
+        let decoded_solid = decompress_lzms(raw, target)?;
 
         for slice in decoded_solid.chunks(STREAM_SCRATCH_BYTES) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
+            let slice = if !verify_hash
+                && let Some(cap) = max_output
+            {
+                let rem = (cap as u64).saturating_sub(written);
+                if rem == 0 {
+                    break;
+                }
+                &slice[..slice.len().min(rem as usize)]
+            } else {
+                slice
+            };
             let n = slice.len() as u64;
             written = written.saturating_add(n);
             guard.record_bytes(n)?;
@@ -577,6 +636,17 @@ fn stream_wim_resource(
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
+            let slice = if !verify_hash
+                && let Some(cap) = max_output
+            {
+                let rem = (cap as u64).saturating_sub(written);
+                if rem == 0 {
+                    break;
+                }
+                &slice[..slice.len().min(rem as usize)]
+            } else {
+                slice
+            };
             let n = slice.len() as u64;
             written = written.saturating_add(n);
             guard.record_bytes(n)?;
@@ -623,6 +693,12 @@ fn stream_wim_resource(
         let mut remaining = res.original_size;
 
         for ci in 0..num_chunks {
+            if !verify_hash
+                && let Some(cap) = max_output
+                && written >= cap as u64
+            {
+                break;
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
@@ -647,14 +723,23 @@ fn stream_wim_resource(
                 &decoded_owned
             };
 
-            let n = chunk_out.len() as u64;
+            let emit = if !verify_hash
+                && let Some(cap) = max_output
+            {
+                let rem = (cap as u64).saturating_sub(written);
+                &chunk_out[..chunk_out.len().min(rem as usize)]
+            } else {
+                chunk_out
+            };
+
+            let n = emit.len() as u64;
             written = written.saturating_add(n);
             guard.record_bytes(n)?;
             guard.check_ratio(entry_name, written, packed)?;
             if let Some(ref mut h) = hasher {
-                h.update(chunk_out);
+                h.update(emit);
             }
-            out.write_all(chunk_out)?;
+            out.write_all(emit)?;
             remaining = remaining.saturating_sub(chunk_uncomp as u64);
         }
     }
@@ -1308,6 +1393,75 @@ mod tests {
         assert!(matches!(
             c_lzms.verify_all(None),
             Err(ZiprError::Codec { ref codec, .. }) if codec.contains("LZMS")
+        ));
+    }
+
+    #[test]
+    fn wim_solid_guards_fire_before_full_lzms_decode() {
+        // 1 GiB non-chunked solid LZMS resource is rejected by the in-memory cap before decode.
+        let huge_hash = sha1_hash(b"huge");
+        let mut meta_huge = vec![0u8; 8];
+        meta_huge.extend_from_slice(&make_direntry("huge.bin", 0, 0, huge_hash));
+        meta_huge.extend_from_slice(&[0u8; 8]);
+        let wim_huge = build_synthetic_wim(
+            FLAG_COMPRESSION | FLAG_COMPRESS_LZMS,
+            &[(b"bad!", RESHDR_FLAG_SOLID, huge_hash, 1024 * 1024 * 1024)],
+            &meta_huge,
+        );
+        let c_huge = WimContainer::open(ArchiveSource::from_bytes("huge.wim", wim_huge)).unwrap();
+        assert!(matches!(
+            c_huge.verify_all(None),
+            Err(ZiprError::Codec { ref codec, .. }) if codec.contains("LZMS")
+        ));
+
+        // 40 MiB non-chunked solid LZMS resource from 4 bytes is rejected before decompress_lzms.
+        let bomb_hash = sha1_hash(b"bomb");
+        let mut meta_bomb = vec![0u8; 8];
+        meta_bomb.extend_from_slice(&make_direntry("bomb.bin", 0, 0, bomb_hash));
+        meta_bomb.extend_from_slice(&[0u8; 8]);
+        let wim_bomb = build_synthetic_wim(
+            FLAG_COMPRESSION | FLAG_COMPRESS_LZMS,
+            &[(b"bad!", RESHDR_FLAG_SOLID, bomb_hash, 40 * 1024 * 1024)],
+            &meta_bomb,
+        );
+        let c_bomb = WimContainer::open(ArchiveSource::from_bytes("bomb.wim", wim_bomb)).unwrap();
+        assert!(matches!(
+            c_bomb.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(matches!(
+            c_bomb.read_entry_bytes(0, None, Some(16)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tight = BombLimits {
+            max_total_bytes: Some(1024),
+            ..Default::default()
+        };
+        assert!(matches!(
+            c_bomb.write_entry_to(0, None, &tight, None, &mut io::sink()),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("max 1024")
+        ));
+
+        // ESD chunked solid header with out-of-bounds offset table fails directly in streaming path.
+        let esd_orig = 40 * 1024 * 1024u64;
+        let mut esd_raw = Vec::new();
+        esd_raw.extend_from_slice(&esd_orig.to_le_bytes());
+        esd_raw.extend_from_slice(&4u64.to_le_bytes());
+        esd_raw.extend_from_slice(&32_768u32.to_le_bytes());
+        esd_raw.extend_from_slice(b"tiny");
+        let esd_hash = sha1_hash(&esd_raw);
+        let mut meta_esd = vec![0u8; 8];
+        meta_esd.extend_from_slice(&make_direntry("esd.bin", 0, 0, esd_hash));
+        meta_esd.extend_from_slice(&[0u8; 8]);
+        let wim_esd = build_synthetic_wim(
+            FLAG_COMPRESSION | FLAG_COMPRESS_LZMS,
+            &[(&esd_raw, RESHDR_FLAG_SOLID, esd_hash, esd_orig)],
+            &meta_esd,
+        );
+        let c_esd = WimContainer::open(ArchiveSource::from_bytes("chunked.esd", wim_esd)).unwrap();
+        assert!(matches!(
+            c_esd.verify_all(None),
+            Err(ZiprError::CorruptHeader(_))
         ));
     }
 }
