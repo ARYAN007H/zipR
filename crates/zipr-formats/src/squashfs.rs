@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -23,6 +23,10 @@ const SQUASHFS_MAX_DEPTH: usize = 64;
 const SQUASHFS_MAX_ENTRIES: usize = 250_000;
 const SQUASHFS_MAX_FRAGMENTS: usize = 250_000;
 const SQUASHFS_MAX_SYMLINK_LEN: usize = 65_536;
+const SQUASHFS_MAX_FILE_BLOCK_WORDS: usize = 4 * 1024 * 1024;
+const SQUASHFS_MAX_TOTAL_BLOCK_WORDS: usize = 8 * 1024 * 1024;
+const SQUASHFS_MAX_INODE_CURSOR_HOPS: usize = 4096;
+const SQUASHFS_MAX_DIR_CURSOR_HOPS: usize = 16_384;
 const SQUASHFS_NO_TABLE: u64 = u64::MAX;
 const SQUASHFS_NO_FRAGMENT: u32 = 0xFFFF_FFFF;
 const SQUASHFS_DATA_UNCOMPRESSED_BIT: u32 = 1 << 24;
@@ -251,7 +255,13 @@ impl<'a> MetaReader<'a> {
         Ok(out)
     }
 
-    fn cursor(&self, table_start: u64, block_off: u64, byte_off: u16) -> Result<MetaCursor<'_, 'a>> {
+    fn cursor(
+        &self,
+        table_start: u64,
+        block_off: u64,
+        byte_off: u16,
+        max_hops: usize,
+    ) -> Result<MetaCursor<'_, 'a>> {
         let cur_abs = table_start
             .checked_add(block_off)
             .ok_or_else(|| ZiprError::CorruptHeader("SquashFS cursor offset overflow".into()))?;
@@ -264,42 +274,54 @@ impl<'a> MetaReader<'a> {
         }
         Ok(MetaCursor {
             reader: self,
+            cur_abs,
             buf,
             pos,
             next_abs,
+            hops: 0,
+            max_hops,
         })
     }
 }
 
 struct MetaCursor<'r, 'a> {
     reader: &'r MetaReader<'a>,
+    cur_abs: u64,
     buf: Vec<u8>,
     pos: usize,
     next_abs: u64,
+    hops: usize,
+    max_hops: usize,
 }
 
 impl MetaCursor<'_, '_> {
+    fn advance_block(&mut self) -> Result<()> {
+        self.hops = self.hops.saturating_add(1);
+        if self.hops > self.max_hops {
+            return Err(ZiprError::CorruptHeader(
+                "SquashFS cursor spanned too many metadata blocks".into(),
+            ));
+        }
+        let target_abs = self.next_abs;
+        let (next_buf, next_abs) = self.reader.read_block(target_abs)?;
+        self.cur_abs = target_abs;
+        self.buf = next_buf;
+        self.next_abs = next_abs;
+        self.pos = 0;
+        if self.buf.is_empty() {
+            return Err(ZiprError::CorruptHeader(
+                "SquashFS unexpected empty metadata block".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn read_exact(&mut self, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len.min(SQUASHFS_META_BLOCK_CAP));
         let mut remaining = len;
-        let mut hops = 0usize;
         while remaining > 0 {
             if self.pos >= self.buf.len() {
-                hops += 1;
-                if hops > 1024 {
-                    return Err(ZiprError::CorruptHeader(
-                        "SquashFS cursor spanned too many metadata blocks".into(),
-                    ));
-                }
-                let (next_buf, next_abs) = self.reader.read_block(self.next_abs)?;
-                self.buf = next_buf;
-                self.next_abs = next_abs;
-                self.pos = 0;
-                if self.buf.is_empty() {
-                    return Err(ZiprError::CorruptHeader(
-                        "SquashFS unexpected empty metadata block".into(),
-                    ));
-                }
+                self.advance_block()?;
             }
             let take = remaining.min(self.buf.len() - self.pos);
             out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
@@ -309,24 +331,35 @@ impl MetaCursor<'_, '_> {
         Ok(out)
     }
 
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut out = [0u8; N];
+        let mut off = 0usize;
+        while off < N {
+            if self.pos >= self.buf.len() {
+                self.advance_block()?;
+            }
+            let take = (N - off).min(self.buf.len() - self.pos);
+            out[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            off += take;
+        }
+        Ok(out)
+    }
+
     fn read_u16(&mut self) -> Result<u16> {
-        let b = self.read_exact(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
     fn read_i16(&mut self) -> Result<i16> {
-        let b = self.read_exact(2)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
+        Ok(i16::from_le_bytes(self.read_array::<2>()?))
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        let b = self.read_exact(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        let b = self.read_exact(8)?;
-        Ok(u64::from_le_bytes(b[..8].try_into().expect("8")))
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 }
 
@@ -549,6 +582,24 @@ fn validate_entry_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct CachedFileInode {
+    inode_number: u32,
+    permissions: u32,
+    mtime: i64,
+    data_len: u64,
+    layout: Arc<SquashFileLayout>,
+}
+
+struct WalkState {
+    visited: HashSet<u32>,
+    file_cache: HashMap<(u64, u16), CachedFileInode>,
+    total_block_words: usize,
+    max_total_block_words: usize,
+    entries: Vec<VfsEntry>,
+    layouts: Vec<Option<Arc<SquashFileLayout>>>,
+}
+
 struct ParsedInode {
     inode_number: u32,
     permissions: u32,
@@ -562,19 +613,112 @@ enum InodeKind {
         dir_block_offset: u16,
         file_size: u32,
     },
-    File(SquashFileLayout),
+    File {
+        data_len: u64,
+        layout: Arc<SquashFileLayout>,
+    },
     Symlink(String),
     Other,
+}
+
+fn read_file_block_sizes(
+    cur: &mut MetaCursor<'_, '_>,
+    sb: &SquashSuperblock,
+    file_size: u64,
+    fragment_index: u32,
+    label: &str,
+    total_block_words: &mut usize,
+    max_total_block_words: usize,
+) -> Result<(Vec<u32>, u64)> {
+    let bs = sb.block_size as u64;
+    let num_blocks = if fragment_index == SQUASHFS_NO_FRAGMENT {
+        file_size.div_ceil(bs)
+    } else {
+        file_size / bs
+    };
+    let max_blocks = sb
+        .bytes_used
+        .saturating_add(1)
+        .min(SQUASHFS_MAX_FILE_BLOCK_WORDS as u64);
+    if num_blocks > max_blocks {
+        return Err(ZiprError::CorruptHeader(format!(
+            "SquashFS {label} file block count ({num_blocks}) exceeds safety bound"
+        )));
+    }
+    let num_blocks_usize = num_blocks as usize;
+    let next_total = total_block_words
+        .checked_add(num_blocks_usize)
+        .ok_or_else(|| {
+            ZiprError::CorruptHeader("SquashFS cumulative block_sizes word budget overflow".into())
+        })?;
+    if next_total > max_total_block_words {
+        return Err(ZiprError::CorruptHeader(format!(
+            "SquashFS cumulative block_sizes count ({next_total}) exceeds safety limit ({max_total_block_words})"
+        )));
+    }
+    *total_block_words = next_total;
+    let mut block_sizes = Vec::with_capacity(num_blocks_usize.min(4096));
+    let mut packed = 0u64;
+    for _ in 0..num_blocks_usize {
+        let word = cur.read_u32()?;
+        if word != 0 {
+            packed = packed.saturating_add((word & SQUASHFS_DATA_SIZE_MASK) as u64);
+        }
+        block_sizes.push(word);
+    }
+    Ok((block_sizes, packed))
 }
 
 fn read_inode(
     sb: &SquashSuperblock,
     meta: &MetaReader<'_>,
     inode_ref: u64,
+    file_cache: &mut HashMap<(u64, u16), CachedFileInode>,
+    total_block_words: &mut usize,
+    max_total_block_words: usize,
 ) -> Result<ParsedInode> {
     let block_off = inode_ref >> 16;
     let byte_off = (inode_ref & 0xFFFF) as u16;
-    let mut cur = meta.cursor(sb.inode_table_start, block_off, byte_off)?;
+    let raw_abs = sb
+        .inode_table_start
+        .checked_add(block_off)
+        .ok_or_else(|| ZiprError::CorruptHeader("SquashFS cursor offset overflow".into()))?;
+    let raw_key = (raw_abs, byte_off);
+    if let Some(cached) = file_cache.get(&raw_key) {
+        return Ok(ParsedInode {
+            inode_number: cached.inode_number,
+            permissions: cached.permissions,
+            mtime: cached.mtime,
+            kind: InodeKind::File {
+                data_len: cached.data_len,
+                layout: Arc::clone(&cached.layout),
+            },
+        });
+    }
+    let mut cur = meta.cursor(
+        sb.inode_table_start,
+        block_off,
+        byte_off,
+        SQUASHFS_MAX_INODE_CURSOR_HOPS,
+    )?;
+    if cur.pos >= cur.buf.len() {
+        cur.advance_block()?;
+    }
+    let canon_key = (cur.cur_abs, cur.pos as u16);
+    if canon_key != raw_key
+        && let Some(cached) = file_cache.get(&canon_key).cloned()
+    {
+        file_cache.insert(raw_key, cached.clone());
+        return Ok(ParsedInode {
+            inode_number: cached.inode_number,
+            permissions: cached.permissions,
+            mtime: cached.mtime,
+            kind: InodeKind::File {
+                data_len: cached.data_len,
+                layout: cached.layout,
+            },
+        });
+    }
     let inode_type = cur.read_u16()?;
     let permissions = cur.read_u16()? as u32;
     let _uid_idx = cur.read_u16()?;
@@ -614,29 +758,25 @@ fn read_inode(
             let fragment_index = cur.read_u32()?;
             let fragment_offset = cur.read_u32()?;
             let file_size = cur.read_u32()? as u64;
-            let bs = sb.block_size as u64;
-            let num_blocks = if fragment_index == SQUASHFS_NO_FRAGMENT {
-                file_size.div_ceil(bs)
-            } else {
-                file_size / bs
-            };
-            let max_blocks = (sb.bytes_used / 1).saturating_add(1).min(4 * 1024 * 1024);
-            if num_blocks > max_blocks {
-                return Err(ZiprError::CorruptHeader(format!(
-                    "SquashFS basic file block count ({num_blocks}) exceeds safety bound"
-                )));
-            }
-            let mut block_sizes = Vec::with_capacity((num_blocks as usize).min(4096));
-            for _ in 0..num_blocks {
-                block_sizes.push(cur.read_u32()?);
-            }
-            InodeKind::File(SquashFileLayout {
-                blocks_start,
+            let (block_sizes, data_len) = read_file_block_sizes(
+                &mut cur,
+                sb,
                 file_size,
                 fragment_index,
-                fragment_offset,
-                block_sizes,
-            })
+                "basic",
+                total_block_words,
+                max_total_block_words,
+            )?;
+            InodeKind::File {
+                data_len,
+                layout: Arc::new(SquashFileLayout {
+                    blocks_start,
+                    file_size,
+                    fragment_index,
+                    fragment_offset,
+                    block_sizes,
+                }),
+            }
         }
         INODE_EXT_FILE => {
             let blocks_start = cur.read_u64()?;
@@ -646,29 +786,25 @@ fn read_inode(
             let fragment_index = cur.read_u32()?;
             let fragment_offset = cur.read_u32()?;
             let _xattr = cur.read_u32()?;
-            let bs = sb.block_size as u64;
-            let num_blocks = if fragment_index == SQUASHFS_NO_FRAGMENT {
-                file_size.div_ceil(bs)
-            } else {
-                file_size / bs
-            };
-            let max_blocks = (sb.bytes_used).saturating_add(1).min(4 * 1024 * 1024);
-            if num_blocks > max_blocks {
-                return Err(ZiprError::CorruptHeader(format!(
-                    "SquashFS extended file block count ({num_blocks}) exceeds safety bound"
-                )));
-            }
-            let mut block_sizes = Vec::with_capacity((num_blocks as usize).min(4096));
-            for _ in 0..num_blocks {
-                block_sizes.push(cur.read_u32()?);
-            }
-            InodeKind::File(SquashFileLayout {
-                blocks_start,
+            let (block_sizes, data_len) = read_file_block_sizes(
+                &mut cur,
+                sb,
                 file_size,
                 fragment_index,
-                fragment_offset,
-                block_sizes,
-            })
+                "extended",
+                total_block_words,
+                max_total_block_words,
+            )?;
+            InodeKind::File {
+                data_len,
+                layout: Arc::new(SquashFileLayout {
+                    blocks_start,
+                    file_size,
+                    fragment_index,
+                    fragment_offset,
+                    block_sizes,
+                }),
+            }
         }
         INODE_BASIC_SYMLINK | INODE_EXT_SYMLINK => {
             let _nlink = cur.read_u32()?;
@@ -684,6 +820,24 @@ fn read_inode(
         _ => InodeKind::Other,
     };
 
+    if let InodeKind::File {
+        data_len,
+        ref layout,
+    } = kind
+    {
+        let cached = CachedFileInode {
+            inode_number,
+            permissions,
+            mtime,
+            data_len,
+            layout: Arc::clone(layout),
+        };
+        file_cache.insert(canon_key, cached.clone());
+        if canon_key != raw_key {
+            file_cache.insert(raw_key, cached);
+        }
+    }
+
     Ok(ParsedInode {
         inode_number,
         permissions,
@@ -698,17 +852,22 @@ fn walk_tree(
     inode_ref: u64,
     prefix: &str,
     depth: usize,
-    visited: &mut HashSet<u32>,
-    entries: &mut Vec<VfsEntry>,
-    layouts: &mut Vec<Option<SquashFileLayout>>,
+    state: &mut WalkState,
 ) -> Result<()> {
     if depth > SQUASHFS_MAX_DEPTH {
         return Err(ZiprError::CorruptHeader(format!(
             "SquashFS directory nesting exceeded max depth {SQUASHFS_MAX_DEPTH}"
         )));
     }
-    let inode = read_inode(sb, meta, inode_ref)?;
-    if !visited.insert(inode.inode_number) {
+    let inode = read_inode(
+        sb,
+        meta,
+        inode_ref,
+        &mut state.file_cache,
+        &mut state.total_block_words,
+        state.max_total_block_words,
+    )?;
+    if !state.visited.insert(inode.inode_number) {
         return Err(ZiprError::CorruptHeader(format!(
             "SquashFS inode cycle detected at inode {}",
             inode.inode_number
@@ -732,6 +891,7 @@ fn walk_tree(
         sb.directory_table_start,
         dir_block_start as u64,
         dir_block_offset,
+        SQUASHFS_MAX_DIR_CURSOR_HOPS,
     )?;
     let mut consumed = 0usize;
     let total = file_size as usize;
@@ -754,7 +914,7 @@ fn walk_tree(
         }
         let entry_count = (count_raw as usize) + 1;
         for _ in 0..entry_count {
-            if entries.len() >= SQUASHFS_MAX_ENTRIES {
+            if state.entries.len() >= SQUASHFS_MAX_ENTRIES {
                 return Err(ZiprError::CorruptHeader(format!(
                     "SquashFS entry count exceeded safety limit ({SQUASHFS_MAX_ENTRIES})"
                 )));
@@ -785,8 +945,15 @@ fn walk_tree(
                 format!("{prefix}/{name}")
             };
             let child_ref = ((start_block as u64) << 16) | (offset as u64);
-            let child_inode = read_inode(sb, meta, child_ref)?;
-            let id = entries.len() as u64;
+            let child_inode = read_inode(
+                sb,
+                meta,
+                child_ref,
+                &mut state.file_cache,
+                &mut state.total_block_words,
+                state.max_total_block_words,
+            )?;
+            let id = state.entries.len() as u64;
 
             match child_inode.kind {
                 InodeKind::Dir { .. } => {
@@ -794,36 +961,21 @@ fn walk_tree(
                     e.permissions = Some(child_inode.permissions);
                     e.modified_unix = Some(child_inode.mtime);
                     e.codec = CodecId::Filesystem;
-                    entries.push(e);
-                    layouts.push(None);
-                    walk_tree(
-                        sb,
-                        meta,
-                        child_ref,
-                        &full_path,
-                        depth + 1,
-                        visited,
-                        entries,
-                        layouts,
-                    )?;
+                    state.entries.push(e);
+                    state.layouts.push(None);
+                    walk_tree(sb, meta, child_ref, &full_path, depth + 1, state)?;
                 }
-                InodeKind::File(layout) => {
+                InodeKind::File { data_len, layout } => {
                     let mut e = VfsEntry::from_raw_path(id, &full_path, false);
-                    let mut packed = 0u64;
-                    for &bs in &layout.block_sizes {
-                        if bs != 0 {
-                            packed = packed.saturating_add((bs & SQUASHFS_DATA_SIZE_MASK) as u64);
-                        }
-                    }
                     e.size = layout.file_size;
-                    e.packed_size = packed.max(1);
+                    e.packed_size = data_len.max(1);
                     e.permissions = Some(child_inode.permissions);
                     e.modified_unix = Some(child_inode.mtime);
                     e.codec = sb.compression.codec_id();
                     e.data_offset = layout.blocks_start;
-                    e.data_len = packed;
-                    entries.push(e);
-                    layouts.push(Some(layout));
+                    e.data_len = data_len;
+                    state.entries.push(e);
+                    state.layouts.push(Some(layout));
                 }
                 InodeKind::Symlink(target) => {
                     let mut e = VfsEntry::from_raw_path(id, &full_path, false);
@@ -832,8 +984,8 @@ fn walk_tree(
                     e.permissions = Some(child_inode.permissions);
                     e.modified_unix = Some(child_inode.mtime);
                     e.codec = CodecId::Filesystem;
-                    entries.push(e);
-                    layouts.push(None);
+                    state.entries.push(e);
+                    state.layouts.push(None);
                 }
                 InodeKind::Other => {
                     // Device nodes / FIFOs / sockets are ignored cleanly.
@@ -849,35 +1001,38 @@ pub struct SquashFsContainer {
     sb: SquashSuperblock,
     fragments: Vec<FragmentEntry>,
     entries: Vec<VfsEntry>,
-    layouts: Vec<Option<SquashFileLayout>>,
+    layouts: Vec<Option<Arc<SquashFileLayout>>>,
 }
 
 impl SquashFsContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
+        Self::open_with_word_budget(source, SQUASHFS_MAX_TOTAL_BLOCK_WORDS)
+    }
+
+    fn open_with_word_budget(
+        source: ArchiveSource,
+        max_total_block_words: usize,
+    ) -> Result<Self> {
         let bytes = source.as_bytes();
         let sb = parse_superblock(bytes)?;
         let meta = MetaReader::new(bytes, sb.bytes_used as usize, sb.compression);
         let fragments = parse_fragment_table(bytes, &sb, &meta)?;
         let _ = sb.inode_count;
-        let mut visited = HashSet::new();
-        let mut entries = Vec::new();
-        let mut layouts = Vec::new();
-        walk_tree(
-            &sb,
-            &meta,
-            sb.root_inode_ref,
-            "",
-            0,
-            &mut visited,
-            &mut entries,
-            &mut layouts,
-        )?;
+        let mut state = WalkState {
+            visited: HashSet::new(),
+            file_cache: HashMap::new(),
+            total_block_words: 0,
+            max_total_block_words,
+            entries: Vec::new(),
+            layouts: Vec::new(),
+        };
+        walk_tree(&sb, &meta, sb.root_inode_ref, "", 0, &mut state)?;
         Ok(Self {
             source,
             sb,
             fragments,
-            entries,
-            layouts,
+            entries: state.entries,
+            layouts: state.layouts,
         })
     }
 
@@ -935,10 +1090,31 @@ impl SquashFsContainer {
         entry_name: &str,
         packed_size: u64,
         writer: &mut W,
+        max_output: Option<u64>,
+        mut archive_written: Option<&mut u64>,
         frag_cache: &mut Option<(u32, Vec<u8>)>,
         bomb_guard: &BombGuard,
         cancel_flag: &std::sync::atomic::AtomicBool,
     ) -> Result<u64> {
+        fn check_and_record_output(
+            bomb_guard: &BombGuard,
+            entry_name: &str,
+            entry_packed: u64,
+            archive_bytes: u64,
+            chunk_len: u64,
+            entry_written: &mut u64,
+            archive_written: &mut Option<&mut u64>,
+        ) -> Result<()> {
+            *entry_written = entry_written.saturating_add(chunk_len);
+            bomb_guard.record_bytes(chunk_len)?;
+            bomb_guard.check_ratio(entry_name, *entry_written, entry_packed)?;
+            if let Some(total) = archive_written.as_mut() {
+                **total = total.saturating_add(chunk_len);
+                bomb_guard.check_ratio(entry_name, **total, archive_bytes)?;
+            }
+            Ok(())
+        }
+
         let bytes = self.source.as_bytes();
         let bs = self.sb.block_size as u64;
         let limit = self.sb.bytes_used as usize;
@@ -948,19 +1124,35 @@ impl SquashFsContainer {
         let mut zero_buf: Option<Vec<u8>> = None;
 
         for &blk_word in &layout.block_sizes {
+            if let Some(lim) = max_output
+                && written >= lim
+            {
+                return Ok(written);
+            }
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
             let expected = remaining.min(bs) as usize;
             if blk_word == 0 {
-                let zb = zero_buf.get_or_insert_with(|| vec![0u8; expected.max(4096)]);
-                if zb.len() < expected {
-                    zb.resize(expected, 0);
+                let take = match max_output {
+                    Some(lim) => expected
+                        .min(usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX)),
+                    None => expected,
+                };
+                let zb = zero_buf.get_or_insert_with(|| vec![0u8; take.max(4096)]);
+                if zb.len() < take {
+                    zb.resize(take, 0);
                 }
-                written = written.saturating_add(expected as u64);
-                bomb_guard.record_bytes(expected as u64)?;
-                bomb_guard.check_ratio(entry_name, written, packed_size)?;
-                writer.write_all(&zb[..expected])?;
+                check_and_record_output(
+                    bomb_guard,
+                    entry_name,
+                    packed_size,
+                    self.sb.bytes_used,
+                    take as u64,
+                    &mut written,
+                    &mut archive_written,
+                )?;
+                writer.write_all(&zb[..take])?;
             } else {
                 let uncompressed = (blk_word & SQUASHFS_DATA_UNCOMPRESSED_BIT) != 0;
                 let on_disk_len = (blk_word & SQUASHFS_DATA_SIZE_MASK) as usize;
@@ -982,17 +1174,25 @@ impl SquashFsContainer {
                             "SquashFS uncompressed data block shorter than expected".into(),
                         ));
                     }
-                    written = written.saturating_add(expected as u64);
-                    bomb_guard.record_bytes(expected as u64)?;
-                    bomb_guard.check_ratio(entry_name, written, packed_size)?;
-                    writer.write_all(&payload[..expected])?;
-                } else {
-                    let dec = decompress_squashfs_block(
-                        self.sb.compression,
-                        payload,
-                        expected,
-                        false,
+                    let take = match max_output {
+                        Some(lim) => expected.min(
+                            usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX),
+                        ),
+                        None => expected,
+                    };
+                    check_and_record_output(
+                        bomb_guard,
+                        entry_name,
+                        packed_size,
+                        self.sb.bytes_used,
+                        take as u64,
+                        &mut written,
+                        &mut archive_written,
                     )?;
+                    writer.write_all(&payload[..take])?;
+                } else {
+                    let dec =
+                        decompress_squashfs_block(self.sb.compression, payload, expected, false)?;
                     if dec.len() != expected {
                         return Err(ZiprError::CorruptHeader(format!(
                             "SquashFS decoded block length {} != expected {}",
@@ -1000,19 +1200,31 @@ impl SquashFsContainer {
                             expected
                         )));
                     }
-                    written = written.saturating_add(dec.len() as u64);
-                    bomb_guard.record_bytes(dec.len() as u64)?;
-                    bomb_guard.check_ratio(entry_name, written, packed_size)?;
-                    writer.write_all(&dec)?;
+                    let take = match max_output {
+                        Some(lim) => dec.len().min(
+                            usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX),
+                        ),
+                        None => dec.len(),
+                    };
+                    check_and_record_output(
+                        bomb_guard,
+                        entry_name,
+                        packed_size,
+                        self.sb.bytes_used,
+                        take as u64,
+                        &mut written,
+                        &mut archive_written,
+                    )?;
+                    writer.write_all(&dec[..take])?;
                 }
-                cursor = cursor
-                    .checked_add(on_disk_len as u64)
-                    .ok_or_else(|| ZiprError::CorruptHeader("SquashFS block cursor overflow".into()))?;
+                cursor = cursor.checked_add(on_disk_len as u64).ok_or_else(|| {
+                    ZiprError::CorruptHeader("SquashFS block cursor overflow".into())
+                })?;
             }
             remaining -= expected as u64;
         }
 
-        if remaining > 0 {
+        if remaining > 0 && max_output.is_none_or(|lim| written < lim) {
             if layout.fragment_index == SQUASHFS_NO_FRAGMENT {
                 return Err(ZiprError::CorruptHeader(
                     "SquashFS file has trailing bytes without fragment reference".into(),
@@ -1029,10 +1241,22 @@ impl SquashFsContainer {
                 ));
             }
             let slice = &frag_data[frag_off..frag_end];
-            written = written.saturating_add(slice.len() as u64);
-            bomb_guard.record_bytes(slice.len() as u64)?;
-            bomb_guard.check_ratio(entry_name, written, packed_size)?;
-            writer.write_all(slice)?;
+            let take = match max_output {
+                Some(lim) => slice
+                    .len()
+                    .min(usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX)),
+                None => slice.len(),
+            };
+            check_and_record_output(
+                bomb_guard,
+                entry_name,
+                packed_size,
+                self.sb.bytes_used,
+                take as u64,
+                &mut written,
+                &mut archive_written,
+            )?;
+            writer.write_all(&slice[..take])?;
         }
 
         Ok(written)
@@ -1069,7 +1293,7 @@ impl ArchiveContainer for SquashFsContainer {
         let layout = self
             .layouts
             .get(idx)
-            .and_then(|o| o.as_ref())
+            .and_then(|o| o.as_deref())
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let cap_u64 = max_bytes.map_or(layout.file_size, |m| layout.file_size.min(m as u64));
         if cap_u64 > MAX_DISK_IN_MEMORY_BYTES as u64 {
@@ -1081,25 +1305,10 @@ impl ArchiveContainer for SquashFsContainer {
                 ),
             });
         }
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
         }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = data.len().min(rem);
-                self.buf.extend_from_slice(&data[..take]);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
-            cap: cap_u64 as usize,
-        };
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(64 * 1024));
         let mut frag_cache = None;
         let guard = BombGuard::new(zipr_core::BombLimits::default());
         let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -1107,12 +1316,14 @@ impl ArchiveContainer for SquashFsContainer {
             layout,
             &entry.path,
             entry.packed_size,
-            &mut sink,
+            &mut buf,
+            Some(cap_u64),
+            None,
             &mut frag_cache,
             &guard,
             &cancel,
         )?;
-        Ok(sink.buf)
+        Ok(buf)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -1121,17 +1332,20 @@ impl ArchiveContainer for SquashFsContainer {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut files = 0u64;
         let mut total_bytes = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
             }
-            if let Some(layout) = self.layouts.get(idx).and_then(|o| o.as_ref()) {
+            if let Some(layout) = self.layouts.get(idx).and_then(|o| o.as_deref()) {
                 guard.record_file()?;
                 let n = self.stream_layout(
                     layout,
                     &entry.path,
                     entry.packed_size,
                     &mut io::sink(),
+                    None,
+                    Some(&mut archive_written),
                     &mut frag_cache,
                     &guard,
                     &cancel,
@@ -1167,7 +1381,7 @@ impl ArchiveContainer for SquashFsContainer {
         let layout = self
             .layouts
             .get(idx)
-            .and_then(|o| o.as_ref())
+            .and_then(|o| o.as_deref())
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
@@ -1177,6 +1391,8 @@ impl ArchiveContainer for SquashFsContainer {
             &entry.path,
             entry.packed_size,
             out,
+            None,
+            None,
             &mut frag_cache,
             &guard,
             cancel,
@@ -1198,6 +1414,7 @@ impl ArchiveContainer for SquashFsContainer {
         let mut processed_bytes = 0u64;
         let mut skipped = 0u64;
         let mut files_extracted = 0u64;
+        let mut archive_written = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
         let mut frag_cache = None;
 
@@ -1209,7 +1426,7 @@ impl ArchiveContainer for SquashFsContainer {
             let layout = self
                 .layouts
                 .get(idx)
-                .and_then(|o| o.as_ref())
+                .and_then(|o| o.as_deref())
                 .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let req_mode = if options.preserve_permissions {
                 entry.permissions
@@ -1237,6 +1454,8 @@ impl ArchiveContainer for SquashFsContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut writer,
+                    None,
+                    Some(&mut archive_written),
                     &mut frag_cache,
                     &bomb_guard,
                     &options.cancel_flag,
@@ -1300,7 +1519,6 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use zipr_core::{BombLimits, ConflictPolicy};
 
@@ -1607,5 +1825,471 @@ mod tests {
         let c = SquashFsContainer::open(ArchiveSource::open_file(&img_path).unwrap()).unwrap();
         let (vf, _) = c.verify_all(None).unwrap();
         assert_eq!(vf, 1);
+    }
+
+    fn meta_blocks_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in raw.chunks(SQUASHFS_META_BLOCK_CAP) {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(chunk).unwrap();
+            let comp = enc.finish().unwrap();
+            let hdr = comp.len() as u16;
+            out.extend_from_slice(&hdr.to_le_bytes());
+            out.extend_from_slice(&comp);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_superblock_header(
+        img: &mut [u8],
+        inode_count: u32,
+        fragment_entry_count: u32,
+        root_inode_ref: u64,
+        bytes_used: u64,
+        inode_table_start: u64,
+        directory_table_start: u64,
+        fragment_table_start: u64,
+    ) {
+        let block_size = 4096u32;
+        img[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        img[4..8].copy_from_slice(&inode_count.to_le_bytes());
+        img[12..16].copy_from_slice(&block_size.to_le_bytes());
+        img[16..20].copy_from_slice(&fragment_entry_count.to_le_bytes());
+        img[20..22].copy_from_slice(&1u16.to_le_bytes()); // zlib
+        img[22..24].copy_from_slice(&(block_size.trailing_zeros() as u16).to_le_bytes());
+        img[28..30].copy_from_slice(&4u16.to_le_bytes());
+        img[30..32].copy_from_slice(&0u16.to_le_bytes());
+        img[32..40].copy_from_slice(&root_inode_ref.to_le_bytes());
+        img[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        img[48..56].copy_from_slice(&SQUASHFS_NO_TABLE.to_le_bytes());
+        img[56..64].copy_from_slice(&SQUASHFS_NO_TABLE.to_le_bytes());
+        img[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        img[72..80].copy_from_slice(&directory_table_start.to_le_bytes());
+        img[80..88].copy_from_slice(&fragment_table_start.to_le_bytes());
+        img[88..96].copy_from_slice(&SQUASHFS_NO_TABLE.to_le_bytes());
+    }
+
+    fn append_basic_dir_inode(
+        out: &mut Vec<u8>,
+        inode_number: u32,
+        dir_block_start: u32,
+        dir_len: u16,
+        dir_block_offset: u16,
+    ) {
+        out.extend_from_slice(&INODE_BASIC_DIR.to_le_bytes());
+        out.extend_from_slice(&0o755u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        out.extend_from_slice(&inode_number.to_le_bytes());
+        out.extend_from_slice(&dir_block_start.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(dir_len + 3).to_le_bytes());
+        out.extend_from_slice(&dir_block_offset.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+    }
+
+    fn append_basic_file_inode(
+        out: &mut Vec<u8>,
+        inode_number: u32,
+        blocks_start: u32,
+        fragment_index: u32,
+        file_size: u32,
+        block_sizes: &[u32],
+    ) {
+        out.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+        out.extend_from_slice(&0o644u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1_700_000_001u32.to_le_bytes());
+        out.extend_from_slice(&inode_number.to_le_bytes());
+        out.extend_from_slice(&blocks_start.to_le_bytes());
+        out.extend_from_slice(&fragment_index.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&file_size.to_le_bytes());
+        for &w in block_sizes {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn squashfs_deduplicates_shared_file_inode_and_enforces_word_budget() {
+        let entry_count = 20_000usize;
+        let num_blocks = 128_000usize;
+        let file_size = (num_blocks as u32) * 4096;
+
+        let mut dir_raw = Vec::new();
+        let mut idx = 0usize;
+        while idx < entry_count {
+            let batch = (entry_count - idx).min(256);
+            dir_raw.extend_from_slice(&((batch - 1) as u32).to_le_bytes());
+            dir_raw.extend_from_slice(&0u32.to_le_bytes());
+            dir_raw.extend_from_slice(&2u32.to_le_bytes());
+            for j in 0..batch {
+                let name = format!("f{}", idx + j);
+                dir_raw.extend_from_slice(&40u16.to_le_bytes()); // file inode starts right after 40-byte ext dir
+                dir_raw.extend_from_slice(&0i16.to_le_bytes());
+                dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+                dir_raw.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+                dir_raw.extend_from_slice(name.as_bytes());
+            }
+            idx += batch;
+        }
+
+        // Root directory uses INODE_EXT_DIR (40 bytes) because dir_raw exceeds u16::MAX.
+        let mut inode_raw = Vec::with_capacity(40 + 32 + num_blocks * 4);
+        inode_raw.extend_from_slice(&INODE_EXT_DIR.to_le_bytes());
+        inode_raw.extend_from_slice(&0o755u16.to_le_bytes());
+        inode_raw.extend_from_slice(&0u16.to_le_bytes());
+        inode_raw.extend_from_slice(&0u16.to_le_bytes());
+        inode_raw.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        inode_raw.extend_from_slice(&1u32.to_le_bytes()); // inode_number
+        inode_raw.extend_from_slice(&2u32.to_le_bytes()); // nlink
+        inode_raw.extend_from_slice(&(dir_raw.len() as u32 + 3).to_le_bytes()); // file_size
+        inode_raw.extend_from_slice(&0u32.to_le_bytes()); // dir_block_start
+        inode_raw.extend_from_slice(&1u32.to_le_bytes()); // parent
+        inode_raw.extend_from_slice(&0u16.to_le_bytes()); // index_count
+        inode_raw.extend_from_slice(&0u16.to_le_bytes()); // dir_block_offset
+        inode_raw.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // xattr
+        let sparse_words = vec![0u32; num_blocks];
+        append_basic_file_inode(
+            &mut inode_raw,
+            2,
+            96,
+            SQUASHFS_NO_FRAGMENT,
+            file_size,
+            &sparse_words,
+        );
+
+        // Pad image so sb.bytes_used >= num_blocks (per-file cap is bytes_used + 1).
+        let mut img = vec![0u8; num_blocks];
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_blocks_zlib(&inode_raw));
+        let directory_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_blocks_zlib(&dir_raw));
+        let bytes_used = img.len() as u64;
+        write_superblock_header(
+            &mut img,
+            2,
+            0,
+            0,
+            bytes_used,
+            inode_table_start,
+            directory_table_start,
+            SQUASHFS_NO_TABLE,
+        );
+
+        let c = SquashFsContainer::open(ArchiveSource::from_bytes("shared.sqfs", img.clone()))
+            .unwrap();
+        assert_eq!(c.entries().len(), entry_count);
+        let first = c.layouts[0].as_ref().unwrap();
+        let last = c.layouts[entry_count - 1].as_ref().unwrap();
+        assert!(Arc::ptr_eq(first, last));
+        assert_eq!(first.block_sizes.len(), num_blocks);
+
+        let err = SquashFsContainer::open_with_word_budget(
+            ArchiveSource::from_bytes("budget.sqfs", img),
+            num_blocks - 1,
+        )
+        .err()
+        .expect("cumulative block_sizes word budget overflow must fail");
+        assert!(err.to_string().contains("cumulative block_sizes"), "{err}");
+    }
+
+    #[test]
+    fn squashfs_deduplicates_block_boundary_alias_and_caps_distinct_inodes() {
+        let words = vec![0u32; 100];
+        let file_size = 100u32 * 4096;
+
+        let mut dir_raw = Vec::new();
+        // Header 1: "a" aliases (block 0, off 8192) -> advances to (blk1_off, 0).
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
+        dir_raw.extend_from_slice(&8192u16.to_le_bytes());
+        dir_raw.extend_from_slice(&0i16.to_le_bytes());
+        dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+        dir_raw.extend_from_slice(&0u16.to_le_bytes()); // name len = 1
+        dir_raw.extend_from_slice(b"a");
+
+        // Header 2: "b" directly references (blk1_off, 0); "c" references distinct inode at (blk1_off, 432).
+        let mut blk0_raw = Vec::with_capacity(SQUASHFS_META_BLOCK_CAP);
+        append_basic_dir_inode(&mut blk0_raw, 1, 0, 0, 0);
+        blk0_raw.resize(SQUASHFS_META_BLOCK_CAP, 0);
+        let blk1_off = (2 + SQUASHFS_META_BLOCK_CAP) as u32;
+
+        dir_raw.extend_from_slice(&1u32.to_le_bytes());
+        dir_raw.extend_from_slice(&blk1_off.to_le_bytes());
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
+        for (off, name) in [(0u16, &b"b"[..]), (432u16, &b"c"[..])] {
+            dir_raw.extend_from_slice(&off.to_le_bytes());
+            dir_raw.extend_from_slice(&0i16.to_le_bytes());
+            dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+            dir_raw.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+            dir_raw.extend_from_slice(name);
+        }
+
+        // Patch dir_raw len back into root dir inode inside blk0_raw before encoding.
+        let dir_file_size = (dir_raw.len() as u16) + 3;
+        blk0_raw[24..26].copy_from_slice(&dir_file_size.to_le_bytes());
+        let blk0_encoded = meta_block_uncompressed(&blk0_raw);
+        assert_eq!(blk0_encoded.len() as u32, blk1_off);
+
+        let mut blk1_raw = Vec::new();
+        append_basic_file_inode(&mut blk1_raw, 2, 96, SQUASHFS_NO_FRAGMENT, file_size, &words);
+        assert_eq!(blk1_raw.len(), 432);
+        append_basic_file_inode(&mut blk1_raw, 3, 96, SQUASHFS_NO_FRAGMENT, file_size, &words);
+        let blk1_comp = meta_blocks_zlib(&blk1_raw);
+
+        let mut img = vec![0u8; 4096];
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&blk0_encoded);
+        img.extend_from_slice(&blk1_comp);
+        let directory_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&dir_raw));
+        let bytes_used = img.len() as u64;
+        write_superblock_header(
+            &mut img,
+            3,
+            0,
+            0,
+            bytes_used,
+            inode_table_start,
+            directory_table_start,
+            SQUASHFS_NO_TABLE,
+        );
+
+        let c = SquashFsContainer::open_with_word_budget(
+            ArchiveSource::from_bytes("alias.sqfs", img.clone()),
+            200,
+        )
+        .unwrap();
+        assert_eq!(c.entries().len(), 3);
+        assert!(Arc::ptr_eq(
+            c.layouts[0].as_ref().unwrap(),
+            c.layouts[1].as_ref().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            c.layouts[0].as_ref().unwrap(),
+            c.layouts[2].as_ref().unwrap()
+        ));
+
+        let err = SquashFsContainer::open_with_word_budget(
+            ArchiveSource::from_bytes("alias-budget.sqfs", img),
+            150,
+        )
+        .err()
+        .expect("distinct file inodes exceeding word budget must fail");
+        assert!(err.to_string().contains("cumulative block_sizes"), "{err}");
+    }
+
+    #[test]
+    fn squashfs_meta_cursor_enforces_cumulative_hop_limit() {
+        let num_blocks = SQUASHFS_MAX_INODE_CURSOR_HOPS + 2;
+        let file_size = (num_blocks as u32) * 4096;
+
+        let mut dir_raw = Vec::new();
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&34u32.to_le_bytes()); // file inode block follows 2-byte hdr + 32-byte dir inode
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
+        dir_raw.extend_from_slice(&0u16.to_le_bytes());
+        dir_raw.extend_from_slice(&0i16.to_le_bytes());
+        dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+        dir_raw.extend_from_slice(&0u16.to_le_bytes());
+        dir_raw.extend_from_slice(b"h");
+
+        let mut root_raw = Vec::new();
+        append_basic_dir_inode(&mut root_raw, 1, 0, dir_raw.len() as u16, 0);
+        let root_blk = meta_block_uncompressed(&root_raw);
+        assert_eq!(root_blk.len(), 34);
+
+        // File inode header alone in one block, followed by one 4-byte metadata block per word.
+        let mut file_hdr = Vec::new();
+        append_basic_file_inode(&mut file_hdr, 2, 96, SQUASHFS_NO_FRAGMENT, file_size, &[]);
+        let file_hdr_blk = meta_block_uncompressed(&file_hdr);
+        let word_blk = meta_block_uncompressed(&0u32.to_le_bytes());
+
+        let mut img = vec![0u8; 96];
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&root_blk);
+        img.extend_from_slice(&file_hdr_blk);
+        for _ in 0..num_blocks {
+            img.extend_from_slice(&word_blk);
+        }
+        let directory_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&dir_raw));
+        let bytes_used = img.len() as u64;
+        write_superblock_header(
+            &mut img,
+            2,
+            0,
+            0,
+            bytes_used,
+            inode_table_start,
+            directory_table_start,
+            SQUASHFS_NO_TABLE,
+        );
+
+        let err = SquashFsContainer::open(ArchiveSource::from_bytes("hops.sqfs", img))
+            .err()
+            .expect("excessive cumulative metadata hops must fail");
+        assert!(err.to_string().contains("too many metadata blocks"), "{err}");
+    }
+
+    #[test]
+    fn squashfs_read_entry_bytes_stops_early_at_cap() {
+        let mut blk0 = vec![b'X'; 4096];
+        blk0[..16].copy_from_slice(b"0123456789abcdef");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&blk0).unwrap();
+        let valid_comp = enc.finish().unwrap();
+        let corrupt_comp = [0xFFu8, 0xFE, 0xFD, 0xFC];
+
+        let mut img = vec![0u8; 96];
+        let valid_start = img.len() as u32;
+        img.extend_from_slice(&valid_comp);
+        let corrupt_start = img.len() as u64;
+        img.extend_from_slice(&corrupt_comp);
+
+        let mut dir_raw = Vec::new();
+        dir_raw.extend_from_slice(&1u32.to_le_bytes()); // 2 entries
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
+        let mut inode_raw = Vec::new();
+        append_basic_dir_inode(&mut inode_raw, 1, 0, 0, 0);
+
+        let f0_off = inode_raw.len() as u16;
+        append_basic_file_inode(
+            &mut inode_raw,
+            2,
+            valid_start,
+            SQUASHFS_NO_FRAGMENT,
+            8192,
+            &[valid_comp.len() as u32, corrupt_comp.len() as u32],
+        );
+        let f1_off = inode_raw.len() as u16;
+        append_basic_file_inode(
+            &mut inode_raw,
+            3,
+            valid_start,
+            0,
+            4106,
+            &[valid_comp.len() as u32],
+        );
+
+        for (off, name) in [(f0_off, &b"preview.bin"[..]), (f1_off, &b"frag_preview.bin"[..])] {
+            dir_raw.extend_from_slice(&off.to_le_bytes());
+            dir_raw.extend_from_slice(&0i16.to_le_bytes());
+            dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+            dir_raw.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+            dir_raw.extend_from_slice(name);
+        }
+        let dir_file_size = (dir_raw.len() as u16) + 3;
+        inode_raw[24..26].copy_from_slice(&dir_file_size.to_le_bytes());
+
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&inode_raw));
+        let directory_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&dir_raw));
+
+        let mut frag_meta_raw = Vec::new();
+        frag_meta_raw.extend_from_slice(&corrupt_start.to_le_bytes());
+        frag_meta_raw.extend_from_slice(&(corrupt_comp.len() as u32).to_le_bytes());
+        frag_meta_raw.extend_from_slice(&0u32.to_le_bytes());
+        let frag_meta_ptr = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&frag_meta_raw));
+        let fragment_table_start = img.len() as u64;
+        img.extend_from_slice(&frag_meta_ptr.to_le_bytes());
+
+        let bytes_used = img.len() as u64;
+        write_superblock_header(
+            &mut img,
+            3,
+            1,
+            0,
+            bytes_used,
+            inode_table_start,
+            directory_table_start,
+            fragment_table_start,
+        );
+
+        let c = SquashFsContainer::open(ArchiveSource::from_bytes("preview.sqfs", img)).unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, Some(0)).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            c.read_entry_bytes(0, None, Some(16)).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(c.read_entry_bytes(0, None, None).is_err());
+
+        assert_eq!(
+            c.read_entry_bytes(1, None, Some(16)).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(c.read_entry_bytes(1, None, None).is_err());
+        assert!(c.verify_all(None).is_err());
+    }
+
+    #[test]
+    fn squashfs_verify_all_blocks_shared_block_ratio_bomb() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&vec![b'Z'; 4096]).unwrap();
+        let comp_z = enc.finish().unwrap();
+
+        let mut img = vec![0u8; 96];
+        let blocks_start = img.len() as u32;
+        let blocks_per_file = 100usize;
+        let block_sizes = vec![comp_z.len() as u32; blocks_per_file];
+        for _ in 0..blocks_per_file {
+            img.extend_from_slice(&comp_z);
+        }
+
+        let entry_count = 100usize;
+        let mut dir_raw = Vec::new();
+        dir_raw.extend_from_slice(&((entry_count - 1) as u32).to_le_bytes());
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
+        for i in 0..entry_count {
+            let name = format!("b{i}");
+            dir_raw.extend_from_slice(&32u16.to_le_bytes());
+            dir_raw.extend_from_slice(&0i16.to_le_bytes());
+            dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
+            dir_raw.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+            dir_raw.extend_from_slice(name.as_bytes());
+        }
+
+        let mut inode_raw = Vec::new();
+        append_basic_dir_inode(&mut inode_raw, 1, 0, dir_raw.len() as u16, 0);
+        append_basic_file_inode(
+            &mut inode_raw,
+            2,
+            blocks_start,
+            SQUASHFS_NO_FRAGMENT,
+            (blocks_per_file as u32) * 4096,
+            &block_sizes,
+        );
+
+        let inode_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&inode_raw));
+        let directory_table_start = img.len() as u64;
+        img.extend_from_slice(&meta_block_uncompressed(&dir_raw));
+        let bytes_used = img.len() as u64;
+        write_superblock_header(
+            &mut img,
+            2,
+            0,
+            0,
+            bytes_used,
+            inode_table_start,
+            directory_table_start,
+            SQUASHFS_NO_TABLE,
+        );
+
+        let c = SquashFsContainer::open(ArchiveSource::from_bytes("bomb.sqfs", img)).unwrap();
+        let err = c
+            .verify_all(None)
+            .err()
+            .expect("shared-block ratio bomb must fail verify_all");
+        assert!(err.to_string().contains("bomb"), "{err}");
     }
 }
