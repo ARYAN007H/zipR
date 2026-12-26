@@ -428,6 +428,97 @@ enum Commands {
 
 const MAX_LISTFILE_BYTES: u64 = 16 * 1024 * 1024;
 
+fn open_listfile(list_path: &str) -> Result<std::fs::File> {
+    #[cfg(all(
+        unix,
+        any(
+            all(
+                any(target_os = "linux", target_os = "android"),
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "riscv64",
+                    target_arch = "powerpc64",
+                    target_arch = "s390x",
+                )
+            ),
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+
+        // Pass O_NONBLOCK so FIFOs do not block inside open(2) before fstat(2) rejects them.
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(list_path)
+            .map_err(Into::into);
+    }
+
+    #[allow(unreachable_code)]
+    {
+        // Fallback without a platform-specific O_NONBLOCK constant: pre-check via stat(2)
+        // so pre-existing FIFOs/devices fail without blocking inside open().
+        let pre_meta = std::fs::metadata(list_path)?;
+        if !pre_meta.is_file() {
+            anyhow::bail!("listfile '{list_path}' is not a regular file");
+        }
+        std::fs::File::open(list_path).map_err(Into::into)
+    }
+}
+
+fn read_listfile_bounded(list_path: &str, max_bytes: u64) -> Result<String> {
+    use std::io::Read;
+
+    const MIB: u64 = 1024 * 1024;
+    let file = open_listfile(list_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("listfile '{list_path}' is not a regular file");
+    }
+    let len = meta.len();
+    if len > max_bytes {
+        if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+            anyhow::bail!(
+                "listfile '{list_path}' is {len} bytes, exceeding the {} MiB safety limit",
+                max_bytes / MIB
+            );
+        }
+        anyhow::bail!(
+            "listfile '{list_path}' is {len} bytes, exceeding the {max_bytes}-byte safety limit"
+        );
+    }
+    let cap = usize::try_from(len.min(max_bytes))
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+            anyhow::bail!(
+                "listfile '{list_path}' exceeds the {} MiB safety limit",
+                max_bytes / MIB
+            );
+        }
+        anyhow::bail!("listfile '{list_path}' exceeds the {max_bytes}-byte safety limit");
+    }
+    String::from_utf8(buf)
+        .map_err(|e| anyhow::anyhow!("listfile '{list_path}' is not valid UTF-8: {e}"))
+}
+
 fn expand_listfile_args(items: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -435,14 +526,7 @@ fn expand_listfile_args(items: &[String]) -> Result<Vec<String>> {
             if list_path.is_empty() {
                 anyhow::bail!("listfile path after '@' cannot be empty");
             }
-            let len = std::fs::metadata(list_path)?.len();
-            if len > MAX_LISTFILE_BYTES {
-                anyhow::bail!(
-                    "listfile '{list_path}' is {len} bytes, exceeding the {} MiB safety limit",
-                    MAX_LISTFILE_BYTES / (1024 * 1024)
-                );
-            }
-            let content = std::fs::read_to_string(list_path)?;
+            let content = read_listfile_bounded(list_path, MAX_LISTFILE_BYTES)?;
             for line in content.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -455,6 +539,100 @@ fn expand_listfile_args(items: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+fn remaining_bomb_limits(
+    base: zipr_core::BombLimits,
+    files_extracted: u64,
+    bytes_written: u64,
+    pass_has_files: bool,
+    pass_has_nonzero_file: bool,
+) -> Result<zipr_core::BombLimits> {
+    let mut rem = base;
+    if let Some(max_files) = base.max_total_files {
+        let remaining_files = max_files.checked_sub(files_extracted).ok_or_else(|| {
+            zipr_core::ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: file count {files_extracted} > max {max_files}"
+            ))
+        })?;
+        if pass_has_files && remaining_files == 0 {
+            return Err(zipr_core::ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: file count {} > max {max_files}",
+                files_extracted.saturating_add(1)
+            ))
+            .into());
+        }
+        rem.max_total_files = Some(remaining_files);
+    }
+    if let Some(max_bytes) = base.max_total_bytes {
+        let remaining_bytes = max_bytes.checked_sub(bytes_written).ok_or_else(|| {
+            zipr_core::ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: total bytes {bytes_written} > max {max_bytes}"
+            ))
+        })?;
+        if pass_has_nonzero_file && remaining_bytes == 0 {
+            return Err(zipr_core::ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: total bytes {} > max {max_bytes}",
+                bytes_written.saturating_add(1)
+            ))
+            .into());
+        }
+        rem.max_total_bytes = Some(remaining_bytes);
+    }
+    Ok(rem)
+}
+
+fn run_conflict_ask_passes(
+    container: &dyn zipr_core::ArchiveContainer,
+    base_opts: &ExtractOptions,
+    clean_ids: Vec<u64>,
+    overwrite_ids: Vec<u64>,
+    rename_ids: Vec<u64>,
+    initial_skipped: u64,
+) -> Result<zipr_core::ExtractSummary> {
+    let mut total = zipr_core::ExtractSummary {
+        skipped: initial_skipped,
+        ..Default::default()
+    };
+    let t_start = Instant::now();
+    for (policy, ids) in [
+        (ConflictPolicy::Skip, clean_ids),
+        (ConflictPolicy::Overwrite, overwrite_ids),
+        (ConflictPolicy::Rename, rename_ids),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
+        let id_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let mut pass_has_files = false;
+        let mut pass_has_nonzero_file = false;
+        for e in container.entries() {
+            if id_set.contains(&e.id) && !e.is_dir && !e.is_symlink {
+                pass_has_files = true;
+                if e.size > 0 {
+                    pass_has_nonzero_file = true;
+                    break;
+                }
+            }
+        }
+        let mut pass_opts = base_opts.clone();
+        pass_opts.bomb_limits = remaining_bomb_limits(
+            base_opts.bomb_limits,
+            total.files_extracted,
+            total.bytes_written,
+            pass_has_files,
+            pass_has_nonzero_file,
+        )?;
+        pass_opts.conflict = policy;
+        pass_opts.selected_ids = Some(ids);
+        let s = container.extract_to(&pass_opts, None)?;
+        total.files_extracted = total.files_extracted.saturating_add(s.files_extracted);
+        total.dirs_created = total.dirs_created.saturating_add(s.dirs_created);
+        total.bytes_written = total.bytes_written.saturating_add(s.bytes_written);
+        total.skipped = total.skipped.saturating_add(s.skipped);
+    }
+    total.elapsed_ms = t_start.elapsed().as_millis() as u64;
+    Ok(total)
 }
 
 fn collect_hash_files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -848,30 +1026,14 @@ fn main() -> Result<()> {
                         }
                     }
 
-                    let mut total = zipr_core::ExtractSummary {
-                        skipped: skip_ids.len() as u64,
-                        ..Default::default()
-                    };
-                    let t_start = Instant::now();
-                    for (policy, ids) in [
-                        (ConflictPolicy::Skip, clean_ids),
-                        (ConflictPolicy::Overwrite, overwrite_ids),
-                        (ConflictPolicy::Rename, rename_ids),
-                    ] {
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        let mut pass_opts = opts.clone();
-                        pass_opts.conflict = policy;
-                        pass_opts.selected_ids = Some(ids);
-                        let s = container.extract_to(&pass_opts, None)?;
-                        total.files_extracted += s.files_extracted;
-                        total.dirs_created += s.dirs_created;
-                        total.bytes_written += s.bytes_written;
-                        total.skipped += s.skipped;
-                    }
-                    total.elapsed_ms = t_start.elapsed().as_millis() as u64;
-                    total
+                    run_conflict_ask_passes(
+                        container.as_ref(),
+                        &opts,
+                        clean_ids,
+                        overwrite_ids,
+                        rename_ids,
+                        skip_ids.len() as u64,
+                    )?
                 } else {
                     container.extract_to(&opts, None)?
                 }
@@ -1513,6 +1675,351 @@ mod tests {
             ]
         );
         assert!(super::expand_listfile_args(&["@".into()]).is_err());
+    }
+
+    struct TestContainer {
+        entries: Vec<zipr_core::VfsEntry>,
+        payloads: Vec<Vec<u8>>,
+    }
+
+    impl zipr_core::ArchiveContainer for TestContainer {
+        fn format(&self) -> zipr_core::FormatId {
+            zipr_core::FormatId::Zip
+        }
+
+        fn source_name(&self) -> &str {
+            "test.zip"
+        }
+
+        fn entries(&self) -> &[zipr_core::VfsEntry] {
+            &self.entries
+        }
+
+        fn read_entry_bytes(
+            &self,
+            entry_id: u64,
+            _password: Option<&str>,
+            max_bytes: Option<usize>,
+        ) -> zipr_core::Result<Vec<u8>> {
+            let idx = usize::try_from(entry_id)
+                .map_err(|_| zipr_core::ZiprError::EntryNotFound(entry_id.to_string()))?;
+            let data = self
+                .payloads
+                .get(idx)
+                .ok_or_else(|| zipr_core::ZiprError::EntryNotFound(entry_id.to_string()))?;
+            let end = max_bytes.map_or(data.len(), |m| data.len().min(m));
+            Ok(data[..end].to_vec())
+        }
+    }
+
+    fn make_file_entry(id: u64, path: &str, size: usize) -> zipr_core::VfsEntry {
+        let mut e = zipr_core::VfsEntry::from_raw_path(id, path, false);
+        e.size = size as u64;
+        e.packed_size = size as u64;
+        e
+    }
+
+    #[test]
+    fn remaining_bomb_limits_handles_zero_and_exhaustion() {
+        let base = zipr_core::BombLimits {
+            max_total_files: Some(1),
+            max_total_bytes: Some(20),
+            max_compression_ratio: Some(42.0),
+            ratio_check_min_bytes: 1024,
+            reject_overlapping_entries: false,
+        };
+
+        // Remaining 0 files must reject a pass containing files, never act as unlimited.
+        let err = super::remaining_bomb_limits(base, 1, 10, true, true).unwrap_err();
+        assert!(err.to_string().contains("file count 2 > max 1"), "{err}");
+
+        // Remaining 0 files allows a directory-only pass and preserves Some(0) + other fields.
+        let rem = super::remaining_bomb_limits(base, 1, 10, false, false).unwrap();
+        assert_eq!(rem.max_total_files, Some(0));
+        assert_eq!(rem.max_total_bytes, Some(10));
+        assert_eq!(rem.max_compression_ratio, Some(42.0));
+        assert_eq!(rem.ratio_check_min_bytes, 1024);
+        assert!(!rem.reject_overlapping_entries);
+
+        // Remaining 0 bytes rejects non-zero file pass but allows zero-byte file pass.
+        let err = super::remaining_bomb_limits(base, 0, 20, true, true).unwrap_err();
+        assert!(err.to_string().contains("total bytes 21 > max 20"), "{err}");
+        let rem = super::remaining_bomb_limits(base, 0, 20, true, false).unwrap();
+        assert_eq!(rem.max_total_bytes, Some(0));
+
+        // Underflow protection when extracted count/bytes already exceed the configured cap.
+        assert!(super::remaining_bomb_limits(base, 2, 0, false, false).is_err());
+        assert!(super::remaining_bomb_limits(base, 0, 21, false, false).is_err());
+
+        // None remains unlimited.
+        let unlimited = zipr_core::BombLimits {
+            max_total_files: None,
+            max_total_bytes: None,
+            ..zipr_core::BombLimits::default()
+        };
+        let rem = super::remaining_bomb_limits(unlimited, 100, 100_000, true, true).unwrap();
+        assert_eq!(rem.max_total_files, None);
+        assert_eq!(rem.max_total_bytes, None);
+    }
+
+    #[test]
+    fn conflict_ask_enforces_aggregate_bomb_limits_across_passes() {
+        let container = TestContainer {
+            entries: vec![
+                make_file_entry(0, "clean.txt", 10),
+                make_file_entry(1, "exist.txt", 10),
+                make_file_entry(2, "rename.txt", 10),
+                zipr_core::VfsEntry::from_raw_path(3, "sub", true),
+                make_file_entry(4, "empty.txt", 0),
+                make_file_entry(5, "big15.txt", 15),
+                make_file_entry(6, "big20.txt", 20),
+            ],
+            payloads: vec![
+                b"0123456789".to_vec(),
+                b"abcdefghij".to_vec(),
+                b"klmnopqrst".to_vec(),
+                Vec::new(),
+                Vec::new(),
+                vec![b'x'; 15],
+                vec![b'y'; 20],
+            ],
+        };
+
+        // 1) max_total_files = 1 rejects Overwrite pass after Skip pass extracted 1 file
+        //    and leaves the pre-existing file untouched.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"ORIGINAL!!").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_files = Some(1);
+        let err = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![3, 0],
+            vec![1],
+            vec![],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("extraction bomb limit exceeded"),
+            "unexpected error: {err}"
+        );
+        assert!(err.to_string().contains("file count 2 > max 1"), "{err}");
+        assert_eq!(
+            std::fs::read(tmp.path().join("exist.txt")).unwrap(),
+            b"ORIGINAL!!"
+        );
+
+        // 2) max_total_files = 1 rejects Rename pass after Overwrite pass extracted 1 file.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"OLD1").unwrap();
+        std::fs::write(tmp.path().join("rename.txt"), b"OLD2").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_files = Some(1);
+        let err = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![],
+            vec![1],
+            vec![2],
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("file count 2 > max 1"), "{err}");
+        assert!(!tmp.path().join("rename (1).txt").exists());
+
+        // 3) max_total_files = 0 allows directory creation only, rejects any file pass.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"KEEP").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_files = Some(0);
+        let err = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![3],
+            vec![1],
+            vec![],
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("file count 1 > max 0"), "{err}");
+        assert!(tmp.path().join("sub").is_dir());
+        assert_eq!(std::fs::read(tmp.path().join("exist.txt")).unwrap(), b"KEEP");
+
+        // 4) max_total_bytes = 20 rejects partial-remaining Overwrite pass (15 + 10 > 20).
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"OLD").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_bytes = Some(20);
+        let err = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![5],
+            vec![1],
+            vec![],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("extraction bomb limit exceeded"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("total bytes"), "{err}");
+
+        // 5) max_total_bytes = 20 exhausted by pass 1 rejects non-zero pass 2 without truncating.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"KEEP-BYTES").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_bytes = Some(20);
+        let err = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![6],
+            vec![1],
+            vec![],
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("total bytes 21 > max 20"), "{err}");
+        assert_eq!(
+            std::fs::read(tmp.path().join("exist.txt")).unwrap(),
+            b"KEEP-BYTES"
+        );
+
+        // 6) max_total_bytes = 20 exhausted by pass 1 still allows a 0-byte file pass.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("empty.txt"), b"OLD").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_bytes = Some(20);
+        let sum = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![6],
+            vec![4],
+            vec![],
+            0,
+        )
+        .unwrap();
+        assert_eq!(sum.files_extracted, 2);
+        assert_eq!(sum.bytes_written, 20);
+        assert_eq!(std::fs::read(tmp.path().join("empty.txt")).unwrap(), b"");
+
+        // 7) All three passes succeed when aggregate fits inside both limits.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exist.txt"), b"OLD1").unwrap();
+        std::fs::write(tmp.path().join("rename.txt"), b"OLD2").unwrap();
+        let mut opts = zipr_core::ExtractOptions::new(tmp.path());
+        opts.verify_checksums = false;
+        opts.preserve_permissions = false;
+        opts.bomb_limits.max_total_files = Some(3);
+        opts.bomb_limits.max_total_bytes = Some(30);
+        let sum = super::run_conflict_ask_passes(
+            &container,
+            &opts,
+            vec![0],
+            vec![1],
+            vec![2],
+            2,
+        )
+        .unwrap();
+        assert_eq!(sum.files_extracted, 3);
+        assert_eq!(sum.bytes_written, 30);
+        assert_eq!(sum.skipped, 2);
+        assert_eq!(
+            std::fs::read(tmp.path().join("clean.txt")).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("exist.txt")).unwrap(),
+            b"abcdefghij"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("rename.txt")).unwrap(),
+            b"OLD2"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("rename (1).txt")).unwrap(),
+            b"klmnopqrst"
+        );
+    }
+
+    #[test]
+    fn listfile_rejects_directories_oversize_and_invalid_utf8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = super::expand_listfile_args(&[format!("@{}", tmp.path().display())]).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error for directory: {err}"
+        );
+
+        let exact = tmp.path().join("exact.txt");
+        std::fs::write(&exact, b"0123456789abcdef").unwrap();
+        assert_eq!(
+            super::read_listfile_bounded(exact.to_str().unwrap(), 16).unwrap(),
+            "0123456789abcdef"
+        );
+
+        let over = tmp.path().join("over.txt");
+        std::fs::write(&over, b"0123456789abcdefX").unwrap();
+        let err = super::read_listfile_bounded(over.to_str().unwrap(), 16).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        let bad_utf8 = tmp.path().join("bad_utf8.txt");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe]).unwrap();
+        let err = super::read_listfile_bounded(bad_utf8.to_str().unwrap(), 16).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listfile_rejects_fifo_and_dev_zero_without_blocking() {
+        let dev_zero = Path::new("/dev/zero");
+        if dev_zero.exists() {
+            let err =
+                super::expand_listfile_args(&[format!("@{}", dev_zero.display())]).unwrap_err();
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "unexpected error for /dev/zero: {err}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.list");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed with status {status}");
+        let err = super::expand_listfile_args(&[format!("@{}", fifo.display())]).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error for FIFO: {err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listfile_caps_zero_length_procfs_read() {
+        let proc_stat = Path::new("/proc/self/stat");
+        if proc_stat.exists() {
+            let err = super::read_listfile_bounded(proc_stat.to_str().unwrap(), 4).unwrap_err();
+            assert!(
+                err.to_string().contains("safety limit"),
+                "expected safety limit error for /proc/self/stat, got: {err}"
+            );
+        }
     }
 }
 
