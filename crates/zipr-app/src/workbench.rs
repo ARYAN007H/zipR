@@ -2,9 +2,11 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    uniform_list,
 };
 use gpui_component::resizable::{h_resizable, resizable_panel};
+use zeroize::Zeroize;
 use zipr_codecs::run_live_benchmark;
 use zipr_core::{
     ArchiveSource, ExtractOptions, FormatId, FormatSupport, PreviewKind, VfsEntry,
@@ -12,8 +14,10 @@ use zipr_core::{
 };
 use zipr_formats::ZiprRegistry;
 
-use crate::preview_pane::{SyntaxHighlightEngine, render_preview_panel};
-use crate::state::{SortColumn, WorkbenchModel};
+use crate::preview_pane::{
+    CachedHighlights, HighlightCacheKey, SyntaxHighlightEngine, render_preview_panel,
+};
+use crate::state::{ExtractSelection, SortColumn, WorkbenchModel};
 use crate::theme::ZiprPalette;
 
 pub struct ZiprWorkbench {
@@ -27,23 +31,39 @@ impl ZiprWorkbench {
         let mut model = WorkbenchModel::new();
         if let Some(p) = initial_path {
             match ArchiveSource::open_file(&p) {
-                Ok(src) => match model.open_source(src) {
-                    Ok(()) => {
-                        model.source_path = Some(p.clone());
-                        model.status_banner = format!("Mounted {}", p.display());
+                Ok(src) => {
+                    model.source_path = Some(p.clone());
+                    match model.open_source_no_preview(src) {
+                        Ok(()) => {
+                            model.status_banner = format!("Mounted {}", p.display());
+                        }
+                        Err(zipr_core::ZiprError::PasswordRequired) => {
+                            model.password_modal_open = true;
+                            model.status_banner =
+                                format!("Password required to unlock {}", p.display());
+                        }
+                        Err(zipr_core::ZiprError::InvalidPassword) => {
+                            model.password_modal_open = true;
+                            model.status_banner = format!("Invalid password for {}", p.display());
+                        }
+                        Err(e) => {
+                            model.source_path = None;
+                            model.status_banner = format!("Failed to mount {}: {e}", p.display());
+                        }
                     }
-                    Err(e) => {
-                        model.status_banner = format!("Failed to mount {}: {e}", p.display())
-                    }
-                },
+                }
                 Err(e) => model.status_banner = format!("Failed to open {}: {e}", p.display()),
             }
         }
-        Self {
+        let mut wb = Self {
             model,
             highlighter: SyntaxHighlightEngine::new(),
             focus_handle: cx.focus_handle(),
+        };
+        if wb.model.mount_stack.is_some() {
+            wb.select_first_visible_async(cx);
         }
+        wb
     }
 
     fn handle_key_down(
@@ -58,14 +78,13 @@ impl ZiprWorkbench {
 
         if self.model.password_modal_open {
             if key == "escape" {
-                self.model.password_draft.clear();
+                self.model.password_draft.zeroize();
                 self.model.password_modal_open = false;
                 cx.notify();
                 return;
             }
             if key == "enter" {
-                self.model.apply_password_draft();
-                cx.notify();
+                self.apply_password_async(cx);
                 return;
             }
             if key == "backspace" {
@@ -107,8 +126,12 @@ impl ZiprWorkbench {
             if self.model.command_palette_open {
                 self.model.command_palette_open = false;
                 cx.notify();
-            } else if self.model.is_busy {
+            } else if self.model.is_busy && self.model.is_cancellable {
                 self.model.request_cancel();
+                cx.notify();
+            } else if self.model.is_busy {
+                self.model.status_banner =
+                    "Current operation cannot be cancelled; please wait…".into();
                 cx.notify();
             } else if self.model.search_focused || !self.model.search_query.is_empty() {
                 self.model.search_focused = false;
@@ -130,8 +153,7 @@ impl ZiprWorkbench {
             }
             if key == "enter" {
                 self.model.search_focused = false;
-                self.model.select_first_visible();
-                cx.notify();
+                self.select_first_visible_async(cx);
                 return;
             }
             if let Some(ch) = event.keystroke.key_char.as_deref()
@@ -156,17 +178,114 @@ impl ZiprWorkbench {
                 .rsplit_once('/')
                 .map(|(p, _)| p.to_string())
                 .unwrap_or_default();
-            self.model.current_dir = parent;
-            self.model.refresh_rows();
-            self.model.select_first_visible();
+            self.model.enter_directory_no_preview(&parent);
+            self.select_first_visible_async(cx);
+        }
+    }
+
+    fn select_first_visible_async(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.model.filtered_entries.first().map(|e| e.id) {
+            self.select_entry_async(id, cx);
+        } else {
+            self.model.selected_entry_id = None;
+            self.model.preview = None;
+            self.model.cached_highlights = None;
+            self.model.preview_generation = self.model.preview_generation.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn apply_password_async(&mut self, cx: &mut Context<Self>) {
+        if self.model.mount_stack.is_none() && (self.model.is_busy || self.model.is_mounting) {
+            self.model.status_banner = "Wait for the current operation to finish".into();
+            cx.notify();
+            return;
+        }
+        let has_password = self.model.set_password_from_draft();
+        if self.model.mount_stack.is_some() {
+            if let Some(id) = self.model.selected_entry_id {
+                self.select_entry_async(id, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if !has_password {
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.model.source_path.clone() else {
+            cx.notify();
+            return;
+        };
+        let password = self.model.password.clone();
+        let mount_gen = self.model.mount_generation;
+        self.model.is_mounting = true;
+        self.model.status_banner = format!("Unlocking {}…", path.display());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let path_bg = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let src = ArchiveSource::open_file(&path_bg)?;
+                    let reg = ZiprRegistry::default();
+                    reg.open_source(src, password.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_mounting = false;
+                if wb.model.mount_generation != mount_gen {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(container) => {
+                        wb.model.mount_loaded_root_no_preview(container);
+                        wb.model.status_banner = format!("Mounted {}", path.display());
+                        wb.select_first_visible_async(cx);
+                    }
+                    Err(zipr_core::ZiprError::PasswordRequired) => {
+                        wb.model.password_modal_open = true;
+                        wb.model.status_banner =
+                            format!("Password required to unlock {}", path.display());
+                        cx.notify();
+                    }
+                    Err(zipr_core::ZiprError::InvalidPassword) => {
+                        wb.model.password_modal_open = true;
+                        wb.model.status_banner = format!("Invalid password for {}", path.display());
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        wb.model.status_banner = format!("Failed to mount {}: {e}", path.display());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_password_async(&mut self, cx: &mut Context<Self>) {
+        self.model.clear_password_state();
+        if self.model.mount_stack.is_some()
+            && let Some(id) = self.model.selected_entry_id
+        {
+            self.select_entry_async(id, cx);
+        } else {
             cx.notify();
         }
     }
 
     fn select_entry_async(&mut self, entry_id: u64, cx: &mut Context<Self>) {
         self.model.selected_entry_id = Some(entry_id);
+        self.model.preview = None;
+        self.model.cached_highlights = None;
+        self.model.preview_generation = self.model.preview_generation.wrapping_add(1);
+        let preview_gen = self.model.preview_generation;
+        let mount_gen = self.model.mount_generation;
         let Some(container) = self.model.active_container() else {
-            self.model.preview = None;
             cx.notify();
             return;
         };
@@ -177,7 +296,6 @@ impl ZiprWorkbench {
             .find(|e| e.id == entry_id)
             .cloned();
         let Some(entry) = entry else {
-            self.model.preview = None;
             cx.notify();
             return;
         };
@@ -205,7 +323,10 @@ impl ZiprWorkbench {
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
-                if wb.model.selected_entry_id == Some(entry_id) {
+                if wb.model.mount_generation == mount_gen
+                    && wb.model.preview_generation == preview_gen
+                    && wb.model.selected_entry_id == Some(entry_id)
+                {
                     match result {
                         Ok(preview) => wb.model.preview = Some(preview),
                         Err(msg) => {
@@ -222,9 +343,12 @@ impl ZiprWorkbench {
 
     fn dive_into_entry_async(&mut self, entry: VfsEntry, cx: &mut Context<Self>) {
         if entry.is_dir {
-            self.model.current_dir = entry.path.trim_end_matches('/').to_string();
-            self.model.refresh_rows();
-            self.model.select_first_visible();
+            self.model.enter_directory_no_preview(&entry.path);
+            self.select_first_visible_async(cx);
+            return;
+        }
+        if self.model.is_busy || self.model.is_mounting {
+            self.model.status_banner = "Wait for the current operation to finish".into();
             cx.notify();
             return;
         }
@@ -242,6 +366,8 @@ impl ZiprWorkbench {
             return;
         };
         let password = self.model.password.clone();
+        let mount_gen = self.model.mount_generation;
+        self.model.is_mounting = true;
         self.model.status_banner = format!("Opening nested archive {}…", entry.name);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -263,31 +389,47 @@ impl ZiprWorkbench {
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
+                wb.model.is_mounting = false;
+                if wb.model.mount_generation != mount_gen {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok((name, child)) => {
-                        wb.model.mount_loaded_child(child);
+                        wb.model.mount_loaded_child_no_preview(child);
                         wb.model.status_banner = format!("Mounted nested {name}");
+                        wb.select_first_visible_async(cx);
                     }
                     Err(e) => {
                         wb.model.status_banner = format!("Cannot open nested entry: {e}");
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn run_quick_extract(&mut self, cx: &mut Context<Self>) {
-        if self.model.is_busy {
+        if self.model.is_busy || self.model.is_mounting {
             return;
         }
         let Some(container) = self.model.active_container() else {
             return;
         };
+        let selected_ids = match self.model.selected_extract_ids() {
+            ExtractSelection::All => None,
+            ExtractSelection::Entries(ids) => Some(ids),
+            ExtractSelection::Empty => {
+                self.model.status_banner =
+                    "No extractable files in current selection (clear selection to extract all)"
+                        .into();
+                cx.notify();
+                return;
+            }
+        };
         let dest = self.model.default_extract_dir();
-        let selected_ids = self.model.selected_extract_ids();
-        let selected_count = selected_ids.as_ref().map(|v| v.len());
+        let selected_count = selected_ids.as_ref().map(Vec::len);
         let cancel_flag = self.model.begin_cancel_token();
         let mut opts = ExtractOptions::new(&dest);
         opts.conflict = self.model.conflict_policy;
@@ -295,6 +437,7 @@ impl ZiprWorkbench {
         opts.selected_ids = selected_ids;
         opts.cancel_flag = cancel_flag;
         self.model.is_busy = true;
+        self.model.is_cancellable = true;
         self.model.status_banner = match selected_count {
             Some(n) => format!("Extracting {n} selected entries to {}…", dest.display()),
             None => format!("Extracting to {}…", dest.display()),
@@ -308,6 +451,7 @@ impl ZiprWorkbench {
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 wb.model.is_busy = false;
+                wb.model.is_cancellable = false;
                 match result {
                     Ok((s, out_dir)) => {
                         wb.model.status_banner = format!(
@@ -330,7 +474,7 @@ impl ZiprWorkbench {
     }
 
     fn run_verify_panel(&mut self, cx: &mut Context<Self>) {
-        if self.model.is_busy {
+        if self.model.is_busy || self.model.is_mounting {
             return;
         }
         let Some(container) = self.model.active_container() else {
@@ -338,7 +482,9 @@ impl ZiprWorkbench {
         };
         let password = self.model.password.clone();
         self.model.is_busy = true;
-        self.model.status_banner = "Verifying archive integrity (zero-disk)…".into();
+        self.model.is_cancellable = false;
+        self.model.status_banner =
+            "Verifying archive integrity (zero-disk, cannot cancel)…".into();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -353,6 +499,7 @@ impl ZiprWorkbench {
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 wb.model.is_busy = false;
+                wb.model.is_cancellable = false;
                 match result {
                     Ok((files, bytes, ms)) => {
                         wb.model.status_banner = format!(
@@ -371,11 +518,13 @@ impl ZiprWorkbench {
     }
 
     fn run_benchmark_panel(&mut self, cx: &mut Context<Self>) {
-        if self.model.is_busy {
+        if self.model.is_busy || self.model.is_mounting {
             return;
         }
         self.model.is_busy = true;
-        self.model.status_banner = "Running 4 MiB SIMD codec benchmark…".into();
+        self.model.is_cancellable = false;
+        self.model.status_banner =
+            "Running 4 MiB SIMD codec benchmark (cannot cancel)…".into();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -385,6 +534,7 @@ impl ZiprWorkbench {
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 wb.model.is_busy = false;
+                wb.model.is_cancellable = false;
                 match result {
                     Ok(rows) => {
                         wb.model.benchmark_rows = rows;
@@ -581,8 +731,8 @@ impl Render for ZiprWorkbench {
                                             if ev.click_count() >= 2 {
                                                 wb.dive_into_entry_async(entry_click.clone(), cx);
                                             } else if multi {
-                                                wb.model.toggle_select_entry(ent_id);
-                                                cx.notify();
+                                                wb.model.toggle_select_id(ent_id);
+                                                wb.select_entry_async(ent_id, cx);
                                             } else {
                                                 wb.model.clear_selection();
                                                 wb.select_entry_async(ent_id, cx);
@@ -628,10 +778,40 @@ impl Render for ZiprWorkbench {
                 .size_full(),
             );
 
+        let cache_key = match (self.model.selected_entry_id, self.model.preview.as_ref()) {
+            (Some(entry_id), Some(PreviewKind::Code { text, .. })) => Some(HighlightCacheKey {
+                mount_generation: self.model.mount_generation,
+                entry_id,
+                preview_generation: self.model.preview_generation,
+                preview_len: text.len(),
+            }),
+            _ => None,
+        };
+        if let (Some(key), Some(PreviewKind::Code { language, text, .. })) =
+            (cache_key.as_ref(), self.model.preview.as_ref())
+        {
+            let cache_hit = self
+                .model
+                .cached_highlights
+                .as_ref()
+                .is_some_and(|c| &c.key == key);
+            if !cache_hit {
+                let (full, runs) = self.highlighter.highlight_runs(language, text);
+                self.model.cached_highlights = Some(CachedHighlights {
+                    key: key.clone(),
+                    text: SharedString::from(full),
+                    runs,
+                });
+            }
+        } else {
+            self.model.cached_highlights = None;
+        }
+
         let dive_entity = cx.entity().clone();
         let preview_panel = render_preview_panel(
             selected_entry.as_ref(),
             self.model.preview.as_ref(),
+            self.model.cached_highlights.as_ref(),
             &self.highlighter,
             move |entry, app| {
                 let cloned = entry.clone();
@@ -677,8 +857,8 @@ impl Render for ZiprWorkbench {
                                     .text_color(ZiprPalette::text_primary())
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.model.pop_breadcrumb(depth);
-                                        cx.notify();
+                                        this.model.pop_breadcrumb_no_preview(depth);
+                                        this.select_first_visible_async(cx);
                                     }))
                                     .child(format!("{name} [{}]", fmt.descriptor().name))
                             })),
@@ -722,7 +902,7 @@ impl Render for ZiprWorkbench {
                             .on_click(cx.listener(|this, _, _, cx| this.run_verify_panel(cx)))
                             .child("Verify"),
                     )
-                    .child(if self.model.is_busy {
+                    .child(if self.model.is_busy && self.model.is_cancellable {
                         div()
                             .id("btn-cancel")
                             .px_3()
@@ -739,6 +919,18 @@ impl Render for ZiprWorkbench {
                                 cx.notify();
                             }))
                             .child("Cancel")
+                    } else if self.model.is_busy {
+                        div()
+                            .id("btn-running")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(ZiprPalette::border_subtle())
+                            .text_xs()
+                            .text_color(ZiprPalette::text_muted())
+                            .child("Running…")
                     } else {
                         div()
                             .id("btn-extract")
@@ -943,7 +1135,7 @@ impl Render for ZiprWorkbench {
                         "Enter archive password…".into()
                     },
                     Box::new(|this, _cx| {
-                        this.model.password_draft.clear();
+                        this.model.password_draft.zeroize();
                         this.model.command_palette_open = false;
                         this.model.password_modal_open = true;
                         this.model.search_focused = false;
@@ -1028,8 +1220,7 @@ impl Render for ZiprWorkbench {
                                 .text_color(ZiprPalette::text_muted())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.model.clear_password();
-                                    cx.notify();
+                                    this.clear_password_async(cx);
                                 }))
                                 .child("Clear"),
                         )
@@ -1044,8 +1235,7 @@ impl Render for ZiprWorkbench {
                                 .text_color(ZiprPalette::canvas_bg())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.model.apply_password_draft();
-                                    cx.notify();
+                                    this.apply_password_async(cx);
                                 }))
                                 .child("Apply"),
                         ),
