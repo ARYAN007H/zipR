@@ -154,13 +154,19 @@ enum SparseRun {
     Zero { len: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtentRun {
+    Data { offset: usize, len: usize },
+    Sparse { len: u64 },
+}
+
 #[derive(Debug, Clone)]
 enum DiskSpan {
     Raw {
         offset: usize,
         len: usize,
     },
-    Extents(Vec<(usize, usize)>),
+    Extents(Vec<ExtentRun>),
     Synthetic(Vec<u8>),
     AndroidSparse {
         runs: Vec<SparseRun>,
@@ -248,6 +254,276 @@ impl DiskImageContainer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stream_extents<W: Write + ?Sized>(
+    bytes: &[u8],
+    runs: &[ExtentRun],
+    declared_size: u64,
+    writer: &mut W,
+    zero_buf: &[u8],
+    entry_name: &str,
+    packed_size: u64,
+    written: &mut u64,
+    bomb_guard: &BombGuard,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
+    let mut remaining = declared_size;
+    for run in runs {
+        if remaining == 0 {
+            break;
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        match *run {
+            ExtentRun::Data { offset, len } => {
+                let take_u64 = (len as u64).min(remaining);
+                let take = usize::try_from(take_u64).map_err(|_| {
+                    ZiprError::CorruptHeader("NTFS data extent length overflow".into())
+                })?;
+                let end = offset.checked_add(take).ok_or_else(|| {
+                    ZiprError::CorruptHeader("NTFS data extent offset overflow".into())
+                })?;
+                if end > bytes.len() {
+                    return Err(ZiprError::CorruptHeader(
+                        "NTFS data extent out of bounds".into(),
+                    ));
+                }
+                stream_write_slice(
+                    writer,
+                    &bytes[offset..end],
+                    entry_name,
+                    packed_size,
+                    written,
+                    bomb_guard,
+                    cancel_flag,
+                )?;
+                remaining -= take_u64;
+            }
+            ExtentRun::Sparse { len } => {
+                let take = len.min(remaining);
+                stream_write_zeros(
+                    writer,
+                    take,
+                    zero_buf,
+                    entry_name,
+                    packed_size,
+                    written,
+                    bomb_guard,
+                    cancel_flag,
+                )?;
+                remaining -= take;
+            }
+        }
+    }
+    if remaining > 0 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "NTFS extent list shorter than declared size ({declared_size} bytes, short by {remaining} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_disk_span<W: Write + ?Sized>(
+    bytes: &[u8],
+    entry: &VfsEntry,
+    span: &DiskSpan,
+    writer: &mut W,
+    zero_buf: &[u8],
+    fill_scratch: &mut Vec<u8>,
+    entry_written: &mut u64,
+    bomb_guard: &BombGuard,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
+    match span {
+        DiskSpan::Raw { offset, len } => {
+            if *offset > bytes.len() {
+                return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
+            }
+            let span_len = (*len as u64).min(entry.size);
+            let avail = (bytes.len() - *offset) as u64;
+            let take = usize::try_from(span_len.min(avail))
+                .map_err(|_| ZiprError::CorruptHeader("disk span length overflow".into()))?;
+            let end = offset
+                .checked_add(take)
+                .ok_or_else(|| ZiprError::CorruptHeader("disk span offset overflow".into()))?;
+            stream_write_slice(
+                writer,
+                &bytes[*offset..end],
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Extents(runs) => {
+            stream_extents(
+                bytes,
+                runs,
+                entry.size,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Synthetic(v) => {
+            stream_write_slice(
+                writer,
+                v,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::AndroidSparse { runs, total_bytes } => {
+            if fill_scratch.is_empty() {
+                fill_scratch.resize(STREAM_SCRATCH_BYTES, 0);
+            }
+            stream_android_sparse(
+                bytes,
+                runs,
+                *total_bytes,
+                writer,
+                zero_buf,
+                fill_scratch,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::DynamicVhd {
+            table_offset,
+            max_entries,
+            block_size,
+            bitmap_size,
+            virtual_size,
+        } => {
+            stream_dynamic_vhd(
+                bytes,
+                *table_offset,
+                *max_entries,
+                *block_size,
+                *bitmap_size,
+                *virtual_size,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Qcow2 {
+            cluster_bits,
+            cluster_size,
+            l1_offset,
+            l1_size,
+            compression_type,
+            virtual_size,
+        } => {
+            stream_qcow2(
+                bytes,
+                *cluster_bits,
+                *cluster_size,
+                *l1_offset,
+                *l1_size,
+                *compression_type,
+                *virtual_size,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Vdi {
+            image_type,
+            offset_blocks,
+            offset_data,
+            block_size,
+            blocks_in_hdd,
+            virtual_size,
+        } => {
+            stream_vdi(
+                bytes,
+                *image_type,
+                *offset_blocks,
+                *offset_data,
+                *block_size,
+                *blocks_in_hdd,
+                *virtual_size,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Vhdx {
+            bat_offset,
+            bat_len,
+            block_size,
+            logical_sector_size,
+            virtual_size,
+        } => {
+            stream_vhdx(
+                bytes,
+                *bat_offset,
+                *bat_len,
+                *block_size,
+                *logical_sector_size,
+                *virtual_size,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+        DiskSpan::Vmdk {
+            grains,
+            grain_bytes,
+            virtual_size,
+            compressed,
+            has_markers,
+        } => {
+            stream_vmdk(
+                bytes,
+                grains,
+                *grain_bytes,
+                *virtual_size,
+                *compressed,
+                *has_markers,
+                writer,
+                zero_buf,
+                &entry.path,
+                entry.packed_size,
+                entry_written,
+                bomb_guard,
+                cancel_flag,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl ArchiveContainer for DiskImageContainer {
     fn format(&self) -> FormatId {
         self.format
@@ -266,52 +542,36 @@ impl ArchiveContainer for DiskImageContainer {
         let mut total = 0u64;
         let bytes = self.source.as_bytes();
         let guard = BombGuard::new(Default::default());
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
         let mut sink = std::io::sink();
-        let zero_buf = vec![0; STREAM_SCRATCH_BYTES];
+        let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES];
+        let mut fill_scratch = Vec::new();
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
             }
-            if let Some(DiskSpan::Vmdk {
-                grains,
-                grain_bytes,
-                virtual_size,
-                compressed,
-                has_markers,
-            }) = self.spans.get(idx)
-            {
-                let mut written = 0;
-                stream_vmdk(
-                    bytes,
-                    grains,
-                    *grain_bytes,
-                    *virtual_size,
-                    *compressed,
-                    *has_markers,
-                    &mut sink,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut written,
-                    &guard,
-                    &cancel,
-                )?;
-                files += 1;
-                total = total.checked_add(written).ok_or_else(|| ZiprError::Codec {
-                    codec: "VMDK".into(),
-                    message: "verification byte count overflow".into(),
-                })?;
-            } else {
-                let data = self.read_entry_bytes(entry.id, None, None)?;
-                files += 1;
-                total = total
-                    .checked_add(data.len() as u64)
-                    .ok_or_else(|| ZiprError::Codec {
-                        codec: "disk image".into(),
-                        message: "verification byte count overflow".into(),
-                    })?;
-            }
+            let span = self
+                .spans
+                .get(idx)
+                .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
+            let mut written = 0u64;
+            guard.record_file()?;
+            stream_disk_span(
+                bytes,
+                entry,
+                span,
+                &mut sink,
+                &zero_buf,
+                &mut fill_scratch,
+                &mut written,
+                &guard,
+                &cancel,
+            )?;
+            files += 1;
+            total = total.checked_add(written).ok_or_else(|| ZiprError::Codec {
+                codec: "disk image".into(),
+                message: "verification byte count overflow".into(),
+            })?;
         }
         Ok((files, total))
     }
@@ -333,28 +593,74 @@ impl ArchiveContainer for DiskImageContainer {
         let bytes = self.source.as_bytes();
         let mut out = match span {
             DiskSpan::Raw { offset, len } => {
-                let end = offset.saturating_add(*len).min(bytes.len());
                 if *offset > bytes.len() {
                     return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
                 }
-                let take_end = max_bytes.map_or(end, |lim| offset.saturating_add(lim).min(end));
-                bytes[*offset..take_end].to_vec()
+                let entry_size = self.entries[idx].size;
+                let span_len = (*len as u64).min(entry_size);
+                let target_len = resolve_in_memory_target_len("disk raw", span_len, max_bytes)?;
+                let avail = bytes.len() - *offset;
+                let take = target_len.min(avail);
+                let end = offset
+                    .checked_add(take)
+                    .ok_or_else(|| ZiprError::CorruptHeader("disk span offset overflow".into()))?;
+                bytes[*offset..end].to_vec()
             }
             DiskSpan::Extents(runs) => {
+                let entry_size = self.entries[idx].size;
+                let summed = runs.iter().try_fold(0u64, |acc, r| {
+                    let rlen = match *r {
+                        ExtentRun::Data { len, .. } => len as u64,
+                        ExtentRun::Sparse { len } => len,
+                    };
+                    acc.checked_add(rlen).ok_or_else(|| {
+                        ZiprError::CorruptHeader("NTFS extent list total length overflow".into())
+                    })
+                })?;
+                if summed < entry_size {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "NTFS extent list shorter than declared size ({entry_size} bytes, got {summed} bytes)"
+                    )));
+                }
+                let effective_len = entry_size.min(summed);
+                let target_len = resolve_in_memory_target_len("NTFS", effective_len, max_bytes)?;
                 let mut acc = Vec::new();
-                for &(off, len) in runs {
-                    if let Some(lim) = max_bytes
-                        && acc.len() >= lim
-                    {
+                acc.try_reserve_exact(target_len)
+                    .map_err(|_| ZiprError::Codec {
+                        codec: "NTFS".into(),
+                        message: format!("cannot allocate {target_len} bytes for NTFS entry"),
+                    })?;
+                for run in runs {
+                    let rem = target_len.saturating_sub(acc.len());
+                    if rem == 0 {
                         break;
                     }
-                    let end = off.saturating_add(len).min(bytes.len());
-                    if off < bytes.len() {
-                        let avail = end - off;
-                        let take =
-                            max_bytes.map_or(avail, |lim| avail.min(lim.saturating_sub(acc.len())));
-                        acc.extend_from_slice(&bytes[off..off + take]);
+                    match *run {
+                        ExtentRun::Data { offset, len } => {
+                            let take = len.min(rem);
+                            let end = offset.checked_add(take).ok_or_else(|| {
+                                ZiprError::CorruptHeader("NTFS data extent offset overflow".into())
+                            })?;
+                            if end > bytes.len() {
+                                return Err(ZiprError::CorruptHeader(
+                                    "NTFS data extent out of bounds".into(),
+                                ));
+                            }
+                            acc.extend_from_slice(&bytes[offset..end]);
+                        }
+                        ExtentRun::Sparse { len } => {
+                            let take = usize::try_from(len.min(rem as u64)).map_err(|_| {
+                                ZiprError::CorruptHeader("NTFS sparse extent overflow".into())
+                            })?;
+                            acc.resize(acc.len() + take, 0);
+                        }
                     }
+                }
+                if acc.len() < target_len {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "NTFS extent list shorter than declared size ({target_len} bytes, got {} bytes)",
+                        acc.len()
+                    )));
                 }
                 acc
             }
@@ -522,187 +828,20 @@ impl ArchiveContainer for DiskImageContainer {
         bomb_guard.record_file()?;
         let bytes = self.source.as_bytes();
         let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES];
-        let mut fill_scratch = vec![0u8; STREAM_SCRATCH_BYTES];
+        let mut fill_scratch = Vec::new();
         let mut entry_written = 0u64;
 
-        match span {
-            DiskSpan::Raw { offset, len } => {
-                if *offset > bytes.len() {
-                    return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
-                }
-                let end = offset.saturating_add(*len).min(bytes.len());
-                stream_write_slice(
-                    out,
-                    &bytes[*offset..end],
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::Extents(runs) => {
-                for &(off, len) in runs {
-                    if off < bytes.len() {
-                        let end = off.saturating_add(len).min(bytes.len());
-                        stream_write_slice(
-                            out,
-                            &bytes[off..end],
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            cancel,
-                        )?;
-                    }
-                }
-            }
-            DiskSpan::Synthetic(v) => {
-                stream_write_slice(
-                    out,
-                    v,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::AndroidSparse { runs, total_bytes } => {
-                stream_android_sparse(
-                    bytes,
-                    runs,
-                    *total_bytes,
-                    out,
-                    &zero_buf,
-                    &mut fill_scratch,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::DynamicVhd {
-                table_offset,
-                max_entries,
-                block_size,
-                bitmap_size,
-                virtual_size,
-            } => {
-                stream_dynamic_vhd(
-                    bytes,
-                    *table_offset,
-                    *max_entries,
-                    *block_size,
-                    *bitmap_size,
-                    *virtual_size,
-                    out,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::Qcow2 {
-                cluster_bits,
-                cluster_size,
-                l1_offset,
-                l1_size,
-                compression_type,
-                virtual_size,
-            } => {
-                stream_qcow2(
-                    bytes,
-                    *cluster_bits,
-                    *cluster_size,
-                    *l1_offset,
-                    *l1_size,
-                    *compression_type,
-                    *virtual_size,
-                    out,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::Vdi {
-                image_type,
-                offset_blocks,
-                offset_data,
-                block_size,
-                blocks_in_hdd,
-                virtual_size,
-            } => {
-                stream_vdi(
-                    bytes,
-                    *image_type,
-                    *offset_blocks,
-                    *offset_data,
-                    *block_size,
-                    *blocks_in_hdd,
-                    *virtual_size,
-                    out,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::Vhdx {
-                bat_offset,
-                bat_len,
-                block_size,
-                logical_sector_size,
-                virtual_size,
-            } => {
-                stream_vhdx(
-                    bytes,
-                    *bat_offset,
-                    *bat_len,
-                    *block_size,
-                    *logical_sector_size,
-                    *virtual_size,
-                    out,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-            DiskSpan::Vmdk {
-                grains,
-                grain_bytes,
-                virtual_size,
-                compressed,
-                has_markers,
-            } => {
-                stream_vmdk(
-                    bytes,
-                    grains,
-                    *grain_bytes,
-                    *virtual_size,
-                    *compressed,
-                    *has_markers,
-                    out,
-                    &zero_buf,
-                    &entry.path,
-                    entry.packed_size,
-                    &mut entry_written,
-                    &bomb_guard,
-                    cancel,
-                )?;
-            }
-        }
+        stream_disk_span(
+            bytes,
+            entry,
+            span,
+            out,
+            &zero_buf,
+            &mut fill_scratch,
+            &mut entry_written,
+            &bomb_guard,
+            cancel,
+        )?;
         Ok(entry_written)
     }
 
@@ -725,7 +864,7 @@ impl ArchiveContainer for DiskImageContainer {
         let bomb_guard = BombGuard::new(options.bomb_limits);
         let bytes = self.source.as_bytes();
         let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES];
-        let mut fill_scratch = vec![0u8; STREAM_SCRATCH_BYTES];
+        let mut fill_scratch = Vec::new();
 
         for (entry, target_ref) in &file_targets {
             if options.cancel_flag.load(Ordering::Relaxed) {
@@ -758,185 +897,17 @@ impl ArchiveContainer for DiskImageContainer {
             let mut entry_written = 0u64;
             let stream_res = (|| -> Result<()> {
                 bomb_guard.record_file()?;
-                match span {
-                    DiskSpan::Raw { offset, len } => {
-                        if *offset > bytes.len() {
-                            return Err(ZiprError::CorruptHeader("disk span out of bounds".into()));
-                        }
-                        let end = offset.saturating_add(*len).min(bytes.len());
-                        stream_write_slice(
-                            &mut writer,
-                            &bytes[*offset..end],
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::Extents(runs) => {
-                        for &(off, len) in runs {
-                            if off < bytes.len() {
-                                let end = off.saturating_add(len).min(bytes.len());
-                                stream_write_slice(
-                                    &mut writer,
-                                    &bytes[off..end],
-                                    &entry.path,
-                                    entry.packed_size,
-                                    &mut entry_written,
-                                    &bomb_guard,
-                                    &options.cancel_flag,
-                                )?;
-                            }
-                        }
-                    }
-                    DiskSpan::Synthetic(v) => {
-                        stream_write_slice(
-                            &mut writer,
-                            v,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::AndroidSparse { runs, total_bytes } => {
-                        stream_android_sparse(
-                            bytes,
-                            runs,
-                            *total_bytes,
-                            &mut writer,
-                            &zero_buf,
-                            &mut fill_scratch,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::DynamicVhd {
-                        table_offset,
-                        max_entries,
-                        block_size,
-                        bitmap_size,
-                        virtual_size,
-                    } => {
-                        stream_dynamic_vhd(
-                            bytes,
-                            *table_offset,
-                            *max_entries,
-                            *block_size,
-                            *bitmap_size,
-                            *virtual_size,
-                            &mut writer,
-                            &zero_buf,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::Qcow2 {
-                        cluster_bits,
-                        cluster_size,
-                        l1_offset,
-                        l1_size,
-                        compression_type,
-                        virtual_size,
-                    } => {
-                        stream_qcow2(
-                            bytes,
-                            *cluster_bits,
-                            *cluster_size,
-                            *l1_offset,
-                            *l1_size,
-                            *compression_type,
-                            *virtual_size,
-                            &mut writer,
-                            &zero_buf,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::Vdi {
-                        image_type,
-                        offset_blocks,
-                        offset_data,
-                        block_size,
-                        blocks_in_hdd,
-                        virtual_size,
-                    } => {
-                        stream_vdi(
-                            bytes,
-                            *image_type,
-                            *offset_blocks,
-                            *offset_data,
-                            *block_size,
-                            *blocks_in_hdd,
-                            *virtual_size,
-                            &mut writer,
-                            &zero_buf,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::Vhdx {
-                        bat_offset,
-                        bat_len,
-                        block_size,
-                        logical_sector_size,
-                        virtual_size,
-                    } => {
-                        stream_vhdx(
-                            bytes,
-                            *bat_offset,
-                            *bat_len,
-                            *block_size,
-                            *logical_sector_size,
-                            *virtual_size,
-                            &mut writer,
-                            &zero_buf,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                    DiskSpan::Vmdk {
-                        grains,
-                        grain_bytes,
-                        virtual_size,
-                        compressed,
-                        has_markers,
-                    } => {
-                        stream_vmdk(
-                            bytes,
-                            grains,
-                            *grain_bytes,
-                            *virtual_size,
-                            *compressed,
-                            *has_markers,
-                            &mut writer,
-                            &zero_buf,
-                            &entry.path,
-                            entry.packed_size,
-                            &mut entry_written,
-                            &bomb_guard,
-                            &options.cancel_flag,
-                        )?;
-                    }
-                }
-                Ok(())
+                stream_disk_span(
+                    bytes,
+                    entry,
+                    span,
+                    &mut writer,
+                    &zero_buf,
+                    &mut fill_scratch,
+                    &mut entry_written,
+                    &bomb_guard,
+                    &options.cancel_flag,
+                )
             })();
 
             if let Err(err) = stream_res {
@@ -1445,8 +1416,8 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
         let mut filename: Option<String> = None;
         let mut filename_is_dos = true;
         let mut resident_data: Option<Vec<u8>> = None;
-        let mut non_resident_runs: Vec<(usize, usize)> = Vec::new();
-        let mut real_size = 0usize;
+        let mut non_resident_runs: Vec<ExtentRun> = Vec::new();
+        let mut real_size = 0u64;
 
         while apos + 8 <= record_size {
             let atype = u32::from_le_bytes(rec[apos..apos + 4].try_into().expect("4"));
@@ -1487,22 +1458,37 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                         u32::from_le_bytes(rec[apos + 16..apos + 20].try_into().expect("4"))
                             as usize;
                     let val_off = u16::from_le_bytes([rec[apos + 20], rec[apos + 21]]) as usize;
-                    let dstart = apos.saturating_add(val_off);
-                    let dend = dstart.saturating_add(val_len).min(apos + alen);
-                    if dstart <= dend {
-                        real_size = val_len;
-                        resident_data = Some(rec[dstart..dend].to_vec());
+                    let dstart = apos.checked_add(val_off).ok_or_else(|| {
+                        ZiprError::CorruptHeader("NTFS resident $DATA offset overflow".into())
+                    })?;
+                    let dend = dstart.checked_add(val_len).ok_or_else(|| {
+                        ZiprError::CorruptHeader("NTFS resident $DATA length overflow".into())
+                    })?;
+                    if dend > apos + alen {
+                        return Err(ZiprError::CorruptHeader(
+                            "NTFS resident $DATA out of bounds".into(),
+                        ));
                     }
-                } else if apos + 56 <= apos + alen {
+                    real_size = val_len as u64;
+                    resident_data = Some(rec[dstart..dend].to_vec());
+                } else {
+                    if alen < 56 {
+                        return Err(ZiprError::CorruptHeader(
+                            "truncated NTFS non-resident $DATA header".into(),
+                        ));
+                    }
                     let run_off = u16::from_le_bytes([rec[apos + 32], rec[apos + 33]]) as usize;
-                    if run_off <= alen {
-                        real_size = usize::try_from(u64::from_le_bytes(
-                            rec[apos + 48..apos + 56].try_into().expect("8"),
-                        ))
-                        .unwrap_or(0);
-                        non_resident_runs =
-                            decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size);
+                    if run_off < 56 || run_off > alen {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "invalid NTFS data run offset {run_off} (attr len {alen})"
+                        )));
                     }
+                    real_size = u64::from_le_bytes(
+                        rec[apos + 48..apos + 56].try_into().expect("8"),
+                    );
+                    validate_virtual_disk_size("NTFS", real_size)?;
+                    non_resident_runs =
+                        decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size)?;
                 }
             }
             apos += alen;
@@ -1510,13 +1496,19 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
 
         if let Some(name) = filename {
             let mut e = VfsEntry::from_raw_path(entries.len() as u64, &name, is_dir);
-            e.size = if is_dir { 0 } else { real_size as u64 };
-            e.packed_size = e.size;
+            e.size = if is_dir { 0 } else { real_size };
             e.codec = CodecId::Filesystem;
-            entries.push(e);
             if let Some(data) = resident_data {
+                e.packed_size = if is_dir { 0 } else { data.len() as u64 };
+                entries.push(e);
                 spans.push(DiskSpan::Synthetic(data));
             } else {
+                e.packed_size = if is_dir {
+                    0
+                } else {
+                    extent_on_disk_bytes(&non_resident_runs, real_size, bytes.len())
+                };
+                entries.push(e);
                 spans.push(DiskSpan::Extents(non_resident_runs));
             }
         }
@@ -1567,46 +1559,111 @@ fn apply_ntfs_usa_fixups(rec: &mut [u8]) -> bool {
     true
 }
 
-fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Vec<(usize, usize)> {
+fn extent_on_disk_bytes(runs: &[ExtentRun], real_size: u64, image_len: usize) -> u64 {
+    let mut remaining = real_size;
+    let mut on_disk = 0u64;
+    for run in runs {
+        if remaining == 0 {
+            break;
+        }
+        match *run {
+            ExtentRun::Data { offset, len } => {
+                let take = (len as u64).min(remaining);
+                if offset < image_len {
+                    let avail = (image_len - offset) as u64;
+                    on_disk = on_disk.saturating_add(take.min(avail));
+                }
+                remaining -= take;
+            }
+            ExtentRun::Sparse { len } => {
+                let take = len.min(remaining);
+                remaining -= take;
+            }
+        }
+    }
+    on_disk.min(image_len as u64)
+}
+
+fn decode_ntfs_data_runs(runs: &[u8], cluster_size: usize) -> Result<Vec<ExtentRun>> {
     let mut pos = 0usize;
     let mut cur_lcn: i64 = 0;
     let mut out = Vec::new();
+    let mut saw_terminator = false;
     while pos < runs.len() {
         let hdr = runs[pos];
         pos += 1;
         if hdr == 0 {
+            saw_terminator = true;
             break;
         }
         let len_bytes = (hdr & 0x0F) as usize;
         let off_bytes = (hdr >> 4) as usize;
-        if len_bytes > 8
-            || off_bytes > 8
-            || pos.saturating_add(len_bytes).saturating_add(off_bytes) > runs.len()
-        {
-            break;
+        if len_bytes == 0 || len_bytes > 8 || off_bytes > 8 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "invalid NTFS data run header 0x{hdr:02x}"
+            )));
+        }
+        let end = pos
+            .checked_add(len_bytes)
+            .and_then(|p| p.checked_add(off_bytes))
+            .ok_or_else(|| ZiprError::CorruptHeader("NTFS data run length overflow".into()))?;
+        if end > runs.len() {
+            return Err(ZiprError::CorruptHeader(
+                "truncated NTFS data runlist".into(),
+            ));
         }
         let mut run_len = 0u64;
         for i in 0..len_bytes {
             run_len |= (runs[pos + i] as u64) << (i * 8);
         }
         pos += len_bytes;
-        let mut delta = 0i64;
-        for i in 0..off_bytes {
-            delta |= (runs[pos + i] as i64) << (i * 8);
-        }
-        if off_bytes > 0 && (runs[pos + off_bytes - 1] & 0x80) != 0 && off_bytes < 8 {
-            delta |= -1i64 << (off_bytes * 8);
-        }
-        pos += off_bytes;
-        cur_lcn = cur_lcn.saturating_add(delta);
-        if cur_lcn >= 0 {
-            out.push((
-                (cur_lcn as usize).saturating_mul(cluster_size),
-                (run_len as usize).saturating_mul(cluster_size),
+        if run_len == 0 {
+            return Err(ZiprError::CorruptHeader(
+                "NTFS data run has zero cluster length".into(),
             ));
         }
+        let byte_len = run_len
+            .checked_mul(cluster_size as u64)
+            .ok_or_else(|| ZiprError::CorruptHeader("NTFS data run byte length overflow".into()))?;
+        if off_bytes == 0 {
+            // NTFS sparse run: emits zero-filled bytes without moving cur_lcn.
+            out.push(ExtentRun::Sparse { len: byte_len });
+            continue;
+        }
+        let mut delta_u = 0u64;
+        for i in 0..off_bytes {
+            delta_u |= (runs[pos + i] as u64) << (i * 8);
+        }
+        if off_bytes < 8 && (runs[pos + off_bytes - 1] & 0x80) != 0 {
+            delta_u |= !0u64 << (off_bytes * 8);
+        }
+        pos += off_bytes;
+        let delta = delta_u as i64;
+        cur_lcn = cur_lcn
+            .checked_add(delta)
+            .ok_or_else(|| ZiprError::CorruptHeader("NTFS LCN offset overflow".into()))?;
+        if cur_lcn < 0 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "NTFS data run resolves to negative LCN {cur_lcn}"
+            )));
+        }
+        let byte_off = (cur_lcn as u64)
+            .checked_mul(cluster_size as u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| ZiprError::CorruptHeader("NTFS data run byte offset overflow".into()))?;
+        let data_len = usize::try_from(byte_len)
+            .map_err(|_| ZiprError::CorruptHeader("NTFS data run length overflow".into()))?;
+        out.push(ExtentRun::Data {
+            offset: byte_off,
+            len: data_len,
+        });
     }
-    out
+    if !runs.is_empty() && !saw_terminator {
+        return Err(ZiprError::CorruptHeader(
+            "unterminated NTFS data runlist".into(),
+        ));
+    }
+    Ok(out)
 }
 
 fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
@@ -4173,5 +4230,238 @@ mod tests {
                 .err()
                 .expect("oversized VMDK must be rejected");
         assert!(err.to_string().contains("safety limit"), "{err}");
+    }
+
+    fn build_ntfs_nonresident_image(real_size: u64, data_runs: &[u8]) -> Vec<u8> {
+        let cluster_size = 512usize;
+        let mut img = vec![0u8; cluster_size * 6];
+        // Boot sector (cluster 0) contains non-zero data so sparse runs must never read it.
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 1; // 1 sector/cluster = 512 bytes/cluster
+        img[48..56].copy_from_slice(&1u64.to_le_bytes()); // MFT at LCN 1 (offset 512)
+        img[64] = (-10i8) as u8; // MFT record size = 1024 bytes
+
+        // Cluster 3 (offset 1536): 0xAA; Cluster 5 (offset 2560): 12 bytes of 0xBB + 500 bytes of 0xDD slack.
+        img[1536..2048].fill(0xAA);
+        img[2560..2572].fill(0xBB);
+        img[2572..3072].fill(0xDD);
+
+        let rec = &mut img[512..1536];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // USA offset
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // USN + 2 sector tails
+        rec[20..22].copy_from_slice(&64u16.to_le_bytes()); // first attribute offset
+        rec[22..24].copy_from_slice(&0x01u16.to_le_bytes()); // in-use file
+        rec[48..50].copy_from_slice(&0x5678u16.to_le_bytes()); // USN
+        rec[510..512].copy_from_slice(&0x5678u16.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&0x5678u16.to_le_bytes());
+
+        // Attr 1: $FILE_NAME ("sparse.bin", Win32 namespace = 1) at offset 64, len 112.
+        let a1 = 64usize;
+        rec[a1..a1 + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[a1 + 4..a1 + 8].copy_from_slice(&112u32.to_le_bytes());
+        rec[a1 + 8] = 0;
+        rec[a1 + 20..a1 + 22].copy_from_slice(&24u16.to_le_bytes());
+        let fn1 = a1 + 24;
+        rec[fn1 + 64] = 10;
+        rec[fn1 + 65] = 1;
+        for (i, ch) in "sparse.bin".encode_utf16().enumerate() {
+            rec[fn1 + 66 + i * 2..fn1 + 68 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        // Attr 2: Non-resident $DATA at offset 176, runlist starts at +64.
+        let a2 = 176usize;
+        let alen = (64 + data_runs.len()).div_ceil(8) * 8;
+        rec[a2..a2 + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[a2 + 4..a2 + 8].copy_from_slice(&(alen as u32).to_le_bytes());
+        rec[a2 + 8] = 1; // non-resident
+        rec[a2 + 32..a2 + 34].copy_from_slice(&64u16.to_le_bytes());
+        rec[a2 + 48..a2 + 56].copy_from_slice(&real_size.to_le_bytes());
+        rec[a2 + 64..a2 + 64 + data_runs.len()].copy_from_slice(data_runs);
+
+        // Attribute terminator.
+        let end_off = a2 + alen;
+        rec[end_off..end_off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn ntfs_sparse_runs_emit_zeros_and_clip_cluster_slack() {
+        // [Sparse(1), Data(delta=+3 -> LCN 3, 1), Sparse(1), Data(delta=+2 -> LCN 5, 1)]
+        let runs = [0x01u8, 0x01, 0x11, 0x01, 0x03, 0x01, 0x01, 0x11, 0x01, 0x02, 0x00];
+        let real_size = 512 * 3 + 12u64; // 1548 bytes (clips 500 bytes of 0xDD slack in LCN 5)
+        let img = build_ntfs_nonresident_image(real_size, &runs);
+
+        let c = DiskImageContainer::open(
+            FormatId::Ntfs,
+            ArchiveSource::from_bytes("sparse.ntfs", img),
+        )
+        .unwrap();
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].size, real_size);
+        assert_eq!(c.entries()[0].packed_size, 512 + 12);
+
+        let data = c.read_entry_bytes(0, None, None).unwrap();
+        assert_eq!(data.len(), real_size as usize);
+        assert!(data[0..512].iter().all(|&b| b == 0));
+        assert!(data[512..1024].iter().all(|&b| b == 0xAA));
+        assert!(data[1024..1536].iter().all(|&b| b == 0));
+        assert!(data[1536..1548].iter().all(|&b| b == 0xBB));
+
+        let preview = c.read_entry_bytes(0, None, Some(600)).unwrap();
+        assert_eq!(preview, &data[..600]);
+
+        let mut streamed = Vec::new();
+        let written = c
+            .write_entry_to(0, None, &BombLimits::default(), None, &mut streamed)
+            .unwrap();
+        assert_eq!(written, real_size);
+        assert_eq!(streamed, data);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path());
+        opts.conflict = zipr_core::ConflictPolicy::Overwrite;
+        let sum = c.extract_to(&opts, None).unwrap();
+        assert_eq!(sum.bytes_written, real_size);
+        assert_eq!(fs::read(tmp.path().join("sparse.bin")).unwrap(), data);
+        assert_eq!(c.verify_all(None).unwrap(), (1, real_size));
+    }
+
+    #[test]
+    fn ntfs_rejects_malformed_runs_short_extents_and_sparse_bombs() {
+        assert_eq!(decode_ntfs_data_runs(&[0x00], 512).unwrap(), vec![]);
+        assert!(decode_ntfs_data_runs(&[0x11, 0x01, 0xFF, 0x00], 512).is_err()); // negative LCN
+        assert!(decode_ntfs_data_runs(&[0x11, 0x01], 512).is_err()); // truncated
+        assert!(decode_ntfs_data_runs(&[0x10, 0x01, 0x00], 512).is_err()); // zero len_bytes
+        assert!(decode_ntfs_data_runs(&[0x11, 0x00, 0x01, 0x00], 512).is_err()); // zero run_len
+        assert!(decode_ntfs_data_runs(&[0x11, 0x01, 0x01], 512).is_err()); // missing terminator
+
+        // Short extent list (declared 1024 bytes, only 512 bytes sparse run).
+        let short_img = build_ntfs_nonresident_image(1024, &[0x01, 0x01, 0x00]);
+        let short_c = DiskImageContainer::open(
+            FormatId::Ntfs,
+            ArchiveSource::from_bytes("short.ntfs", short_img),
+        )
+        .unwrap();
+        assert!(short_c.read_entry_bytes(0, None, None).is_err());
+        assert!(
+            short_c
+                .write_entry_to(0, None, &BombLimits::default(), None, &mut Vec::new())
+                .is_err()
+        );
+        assert!(short_c.verify_all(None).is_err());
+
+        // Sparse bomb: 40 MiB sparse run (81_920 clusters of 512 bytes = 0x0001_4000).
+        let bomb_runs = [0x03u8, 0x00, 0x40, 0x01, 0x00];
+        let bomb_img = build_ntfs_nonresident_image(40 * 1024 * 1024, &bomb_runs);
+        let bomb_c = DiskImageContainer::open(
+            FormatId::Ntfs,
+            ArchiveSource::from_bytes("bomb.ntfs", bomb_img),
+        )
+        .unwrap();
+        assert_eq!(bomb_c.entries()[0].packed_size, 0);
+        let err = bomb_c.verify_all(None).unwrap_err();
+        assert!(
+            err.to_string().contains("decompression bomb"),
+            "expected bomb error, got: {err}"
+        );
+        assert_eq!(bomb_c.read_entry_bytes(0, None, Some(64)).unwrap(), vec![0u8; 64]);
+    }
+
+    #[test]
+    fn verify_all_streams_large_non_vmdk_and_caps_raw_and_extents() {
+        // Android sparse: 2 MiB RAW + 256 MiB DONT_CARE = 258 MiB (> 256 MiB in-memory cap, ratio ~129x).
+        let blk_sz = 4096u32;
+        let raw_blocks = 512u32; // 2 MiB
+        let zero_blocks = 65_536u32; // 256 MiB
+        let raw_bytes = (raw_blocks as usize) * (blk_sz as usize);
+        let total_bytes = ((raw_blocks + zero_blocks) as u64) * (blk_sz as u64);
+        let mut s = Vec::with_capacity(52 + raw_bytes);
+        s.extend_from_slice(b"\x3A\xFF\x26\xED");
+        s.extend_from_slice(&1u16.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        s.extend_from_slice(&28u16.to_le_bytes());
+        s.extend_from_slice(&12u16.to_le_bytes());
+        s.extend_from_slice(&blk_sz.to_le_bytes());
+        s.extend_from_slice(&(raw_blocks + zero_blocks).to_le_bytes());
+        s.extend_from_slice(&2u32.to_le_bytes());
+        s.extend_from_slice(&0u32.to_le_bytes());
+        // RAW chunk
+        s.extend_from_slice(&0xCAC1u16.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        s.extend_from_slice(&raw_blocks.to_le_bytes());
+        s.extend_from_slice(&(12 + raw_bytes as u32).to_le_bytes());
+        s.resize(s.len() + raw_bytes, 0x42);
+        // DONT_CARE chunk
+        s.extend_from_slice(&0xCAC3u16.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        s.extend_from_slice(&zero_blocks.to_le_bytes());
+        s.extend_from_slice(&12u32.to_le_bytes());
+
+        let sparse =
+            DiskImageContainer::open(FormatId::Sparse, ArchiveSource::from_bytes("big.simg", s))
+                .unwrap();
+        let mem_err = sparse.read_entry_bytes(0, None, None).unwrap_err();
+        assert!(mem_err.to_string().contains("256 MiB"), "{mem_err}");
+        assert_eq!(sparse.verify_all(None).unwrap(), (1, total_bytes));
+
+        // Raw span enforces 256 MiB in-memory cap and clips to entry.size.
+        let mut raw_entry = VfsEntry::from_raw_path(0, "big.img", false);
+        let big = 257 * 1024 * 1024usize;
+        raw_entry.size = big as u64;
+        raw_entry.packed_size = big as u64;
+        let raw_c = DiskImageContainer {
+            format: FormatId::Mbr,
+            source: ArchiveSource::from_bytes("big.mbr", vec![0xAB; 16]),
+            entries: vec![raw_entry],
+            spans: vec![DiskSpan::Raw {
+                offset: 0,
+                len: big,
+            }],
+        };
+        assert!(
+            raw_c
+                .read_entry_bytes(0, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("256 MiB")
+        );
+        assert_eq!(raw_c.read_entry_bytes(0, None, Some(8)).unwrap(), [0xAB; 8]);
+
+        let mut clip_entry = VfsEntry::from_raw_path(0, "clip.img", false);
+        clip_entry.size = 4;
+        clip_entry.packed_size = 4;
+        let clip_c = DiskImageContainer {
+            format: FormatId::Mbr,
+            source: ArchiveSource::from_bytes("clip.mbr", vec![0xCD; 16]),
+            entries: vec![clip_entry],
+            spans: vec![DiskSpan::Raw {
+                offset: 0,
+                len: 16,
+            }],
+        };
+        assert_eq!(clip_c.read_entry_bytes(0, None, None).unwrap(), [0xCD; 4]);
+        assert_eq!(clip_c.verify_all(None).unwrap(), (1, 4));
+
+        // Extents span enforces 256 MiB in-memory cap.
+        let mut ext_entry = VfsEntry::from_raw_path(0, "big_ext.bin", false);
+        ext_entry.size = big as u64;
+        ext_entry.packed_size = 0;
+        let ext_c = DiskImageContainer {
+            format: FormatId::Ntfs,
+            source: ArchiveSource::from_bytes("big.ntfs", Vec::new()),
+            entries: vec![ext_entry],
+            spans: vec![DiskSpan::Extents(vec![ExtentRun::Sparse {
+                len: big as u64,
+            }])],
+        };
+        assert!(
+            ext_c
+                .read_entry_bytes(0, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("256 MiB")
+        );
     }
 }

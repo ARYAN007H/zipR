@@ -1,12 +1,68 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::{Decompress, FlushDecompress, Status};
-use zipr_codecs::{decode_ms_szdd, decompress_bytes, decompress_zlib};
+use zipr_codecs::{decode_ms_szdd, decompress_bytes, decompress_zlib_bounded};
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, CodecId, FormatId, FormatSupport, Result, VfsEntry, ZiprError,
-    inspect_executable,
+    ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, FormatId, FormatSupport,
+    Result, VfsEntry, ZiprError, inspect_executable,
 };
+
+/// Maximum bytes allowed when materializing a raw/CFB installer entry completely into RAM via `read_entry_bytes`.
+const MAX_INSTALLER_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum uncompressed size allowed for MS-DOS SZDD files (decoded in full by `decode_ms_szdd`).
+const MAX_SZDD_BYTES: usize = 64 * 1024 * 1024;
+/// Skip full SZDD decompression when a caller requests a smaller `max_bytes` preview above this threshold.
+const MAX_SZDD_PREVIEW_DECODE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum uncompressed body size allowed when opening SWF (`FWS`/`CWS`/`ZWS`) files.
+const MAX_SWF_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum zero-filled gap allowed between consecutive Intel HEX records.
+const MAX_IHEX_GAP_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum total output span allowed for an Intel HEX image relative to its base address.
+const MAX_IHEX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Streaming chunk size for `InstallerContainer::write_entry_to`.
+const INSTALLER_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn stream_write_slice<W: Write + ?Sized>(
+    writer: &mut W,
+    data: &[u8],
+    entry_name: &str,
+    packed_size: u64,
+    written: &mut u64,
+    bomb_guard: &BombGuard,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
+    for chunk in data.chunks(INSTALLER_STREAM_CHUNK_BYTES) {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let n = chunk.len() as u64;
+        *written = written.saturating_add(n);
+        bomb_guard.record_bytes(n)?;
+        bomb_guard.check_ratio(entry_name, *written, packed_size)?;
+        writer.write_all(chunk)?;
+    }
+    Ok(())
+}
+
+fn read_szdd_expected_len(bytes: &[u8]) -> Result<usize> {
+    if bytes.len() < 14 || &bytes[0..8] != b"SZDD\x88\xF0\x27\x33" {
+        return Err(ZiprError::CorruptHeader("missing SZDD header".into()));
+    }
+    if bytes[8] != b'A' {
+        return Err(ZiprError::Codec {
+            codec: "SZDD".into(),
+            message: format!("unsupported SZDD mode 0x{:02x}", bytes[8]),
+        });
+    }
+    let unp_len = u32::from_le_bytes(bytes[10..14].try_into().expect("4"));
+    usize::try_from(unp_len).map_err(|_| ZiprError::Codec {
+        codec: "SZDD".into(),
+        message: "SZDD declared output size exceeds addressable memory".into(),
+    })
+}
 
 #[derive(Debug, Clone)]
 enum SpanKind {
@@ -122,7 +178,18 @@ impl ArchiveContainer for InstallerContainer {
                     .checked_add(*len)
                     .filter(|&e| e <= bytes.len())
                     .ok_or_else(|| ZiprError::CorruptHeader("span out of bounds".into()))?;
-                bytes[*offset..end].to_vec()
+                let take = max_bytes.map_or(*len, |lim| (*len).min(lim));
+                if take > MAX_INSTALLER_IN_MEMORY_BYTES {
+                    return Err(ZiprError::Codec {
+                        codec: "installer raw".into(),
+                        message: format!(
+                            "entry size ({take} bytes) exceeds {} MiB in-memory limit; use streaming extraction (write_entry_to)",
+                            MAX_INSTALLER_IN_MEMORY_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                debug_assert!(*offset + take <= end);
+                bytes[*offset..*offset + take].to_vec()
             }
             SpanKind::CabStore {
                 chunks,
@@ -139,15 +206,35 @@ impl ArchiveContainer for InstallerContainer {
                 size,
                 sector_size,
             } => {
-                let mut acc = Vec::with_capacity((*size).min(32 * 1024 * 1024));
-                for &sec in sectors {
-                    let off = (sec as usize).saturating_add(1).saturating_mul(*sector_size);
-                    let end = off.saturating_add(*sector_size).min(bytes.len());
-                    if off < bytes.len() {
-                        acc.extend_from_slice(&bytes[off..end]);
-                    }
+                let target = max_bytes.map_or(*size, |lim| (*size).min(lim));
+                if target > MAX_INSTALLER_IN_MEMORY_BYTES {
+                    return Err(ZiprError::Codec {
+                        codec: "MSI/CFB".into(),
+                        message: format!(
+                            "stream size ({target} bytes) exceeds {} MiB in-memory limit; use streaming extraction (write_entry_to)",
+                            MAX_INSTALLER_IN_MEMORY_BYTES / (1024 * 1024)
+                        ),
+                    });
                 }
-                acc.truncate(*size);
+                let mut acc = Vec::with_capacity(target.min(32 * 1024 * 1024));
+                for &sec in sectors {
+                    let rem = target.saturating_sub(acc.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    let Some(off) = (sec as usize)
+                        .checked_add(1)
+                        .and_then(|s| s.checked_mul(*sector_size))
+                    else {
+                        break;
+                    };
+                    if off >= bytes.len() {
+                        break;
+                    }
+                    let end = off.saturating_add(*sector_size).min(bytes.len());
+                    let take = (end - off).min(rem);
+                    acc.extend_from_slice(&bytes[off..off + take]);
+                }
                 acc
             }
             SpanKind::MsiMiniChain {
@@ -157,29 +244,78 @@ impl ArchiveContainer for InstallerContainer {
                 sector_size,
                 mini_sector_size,
             } => {
-                let mut acc = Vec::with_capacity((*size).min(16 * 1024 * 1024));
+                let target = max_bytes.map_or(*size, |lim| (*size).min(lim));
+                if target > MAX_INSTALLER_IN_MEMORY_BYTES {
+                    return Err(ZiprError::Codec {
+                        codec: "MSI/CFB".into(),
+                        message: format!(
+                            "mini-stream size ({target} bytes) exceeds {} MiB in-memory limit; use streaming extraction (write_entry_to)",
+                            MAX_INSTALLER_IN_MEMORY_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                let mut acc = Vec::with_capacity(target.min(16 * 1024 * 1024));
                 let minis_per_sec = (*sector_size / (*mini_sector_size).max(1)).max(1);
                 for &msec in mini_sectors {
+                    let rem = target.saturating_sub(acc.len());
+                    if rem == 0 {
+                        break;
+                    }
                     let m = msec as usize;
                     let root_idx = m / minis_per_sec;
                     let intra = (m % minis_per_sec) * (*mini_sector_size);
                     let Some(&rsec) = root_sectors.get(root_idx) else {
                         break;
                     };
-                    let off = (rsec as usize)
-                        .saturating_add(1)
-                        .saturating_mul(*sector_size)
-                        .saturating_add(intra);
-                    let end = off.saturating_add(*mini_sector_size).min(bytes.len());
-                    if off < bytes.len() {
-                        acc.extend_from_slice(&bytes[off..end]);
+                    let Some(off) = (rsec as usize)
+                        .checked_add(1)
+                        .and_then(|s| s.checked_mul(*sector_size))
+                        .and_then(|base| base.checked_add(intra))
+                    else {
+                        break;
+                    };
+                    if off >= bytes.len() {
+                        break;
                     }
+                    let end = off.saturating_add(*mini_sector_size).min(bytes.len());
+                    let take = (end - off).min(rem);
+                    acc.extend_from_slice(&bytes[off..off + take]);
                 }
-                acc.truncate(*size);
                 acc
             }
-            SpanKind::SyntheticText(v) => v.clone(),
-            SpanKind::Szdd => decode_ms_szdd(bytes)?,
+            SpanKind::SyntheticText(v) => {
+                let take = max_bytes.map_or(v.len(), |lim| v.len().min(lim));
+                v[..take].to_vec()
+            }
+            SpanKind::Szdd => {
+                let expected_len = read_szdd_expected_len(bytes)?;
+                if expected_len > MAX_SZDD_BYTES {
+                    return Err(ZiprError::Codec {
+                        codec: "SZDD".into(),
+                        message: format!(
+                            "declared output size {expected_len} exceeds {} MiB safety limit",
+                            MAX_SZDD_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                if let Some(lim) = max_bytes
+                    && expected_len > lim
+                    && expected_len > MAX_SZDD_PREVIEW_DECODE_BYTES
+                {
+                    return Err(ZiprError::Codec {
+                        codec: "SZDD".into(),
+                        message: format!(
+                            "SZDD output size ({expected_len} bytes) exceeds requested cap ({lim} bytes)"
+                        ),
+                    });
+                }
+                BombGuard::new(BombLimits::default()).check_ratio(
+                    &self.entries[idx].path,
+                    expected_len as u64,
+                    bytes.len() as u64,
+                )?;
+                decode_ms_szdd(bytes)?
+            }
             SpanKind::Unsupported(msg) => {
                 return Err(ZiprError::UnsupportedFormat(msg.clone()));
             }
@@ -188,6 +324,260 @@ impl ArchiveContainer for InstallerContainer {
             out.truncate(limit);
         }
         Ok(out)
+    }
+
+    fn write_entry_to(
+        &self,
+        entry_id: u64,
+        _password: Option<&str>,
+        limits: &BombLimits,
+        cancel_flag: Option<&AtomicBool>,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        let idx = entry_id as usize;
+        let span = self
+            .spans
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = &self.entries[idx];
+        if entry.is_dir {
+            return Ok(0);
+        }
+        let default_cancel = AtomicBool::new(false);
+        let cancel = cancel_flag.unwrap_or(&default_cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let guard = BombGuard::new(*limits);
+        guard.record_file()?;
+        let bytes = self.source.as_bytes();
+        let mut written = 0u64;
+        match span {
+            SpanKind::Raw { offset, len } => {
+                let end = offset
+                    .checked_add(*len)
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| ZiprError::CorruptHeader("span out of bounds".into()))?;
+                stream_write_slice(
+                    out,
+                    &bytes[*offset..end],
+                    &entry.path,
+                    entry.packed_size,
+                    &mut written,
+                    &guard,
+                    cancel,
+                )?;
+            }
+            SpanKind::CabStore {
+                chunks,
+                uoff,
+                cb_file,
+            } => {
+                let cap = limits
+                    .max_total_bytes
+                    .map(|m| usize::try_from(m.saturating_add(1)).unwrap_or(usize::MAX));
+                let data = read_cab_store_entry(bytes, chunks, *uoff, *cb_file, cap)?;
+                stream_write_slice(
+                    out,
+                    &data,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut written,
+                    &guard,
+                    cancel,
+                )?;
+            }
+            SpanKind::CabMsZip {
+                chunks,
+                uoff,
+                cb_file,
+            } => {
+                let cap = limits
+                    .max_total_bytes
+                    .map(|m| usize::try_from(m.saturating_add(1)).unwrap_or(usize::MAX));
+                let data = read_cab_mszip_entry(bytes, chunks, *uoff, *cb_file, cap)?;
+                let packed_for_ratio = if entry.packed_size > 0 {
+                    entry.packed_size
+                } else {
+                    bytes.len() as u64
+                };
+                stream_write_slice(
+                    out,
+                    &data,
+                    &entry.path,
+                    packed_for_ratio,
+                    &mut written,
+                    &guard,
+                    cancel,
+                )?;
+            }
+            SpanKind::MsiFatChain {
+                sectors,
+                size,
+                sector_size,
+            } => {
+                let mut rem = *size;
+                for &sec in sectors {
+                    if rem == 0 {
+                        break;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    let Some(off) = (sec as usize)
+                        .checked_add(1)
+                        .and_then(|s| s.checked_mul(*sector_size))
+                    else {
+                        break;
+                    };
+                    if off >= bytes.len() {
+                        break;
+                    }
+                    let end = off.saturating_add(*sector_size).min(bytes.len());
+                    let take = (end - off).min(rem);
+                    stream_write_slice(
+                        out,
+                        &bytes[off..off + take],
+                        &entry.path,
+                        entry.packed_size,
+                        &mut written,
+                        &guard,
+                        cancel,
+                    )?;
+                    rem -= take;
+                }
+            }
+            SpanKind::MsiMiniChain {
+                mini_sectors,
+                root_sectors,
+                size,
+                sector_size,
+                mini_sector_size,
+            } => {
+                let mut rem = *size;
+                let minis_per_sec = (*sector_size / (*mini_sector_size).max(1)).max(1);
+                for &msec in mini_sectors {
+                    if rem == 0 {
+                        break;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ZiprError::Cancelled);
+                    }
+                    let m = msec as usize;
+                    let root_idx = m / minis_per_sec;
+                    let intra = (m % minis_per_sec) * (*mini_sector_size);
+                    let Some(&rsec) = root_sectors.get(root_idx) else {
+                        break;
+                    };
+                    let Some(off) = (rsec as usize)
+                        .checked_add(1)
+                        .and_then(|s| s.checked_mul(*sector_size))
+                        .and_then(|base| base.checked_add(intra))
+                    else {
+                        break;
+                    };
+                    if off >= bytes.len() {
+                        break;
+                    }
+                    let end = off.saturating_add(*mini_sector_size).min(bytes.len());
+                    let take = (end - off).min(rem);
+                    stream_write_slice(
+                        out,
+                        &bytes[off..off + take],
+                        &entry.path,
+                        entry.packed_size,
+                        &mut written,
+                        &guard,
+                        cancel,
+                    )?;
+                    rem -= take;
+                }
+            }
+            SpanKind::SyntheticText(v) => {
+                stream_write_slice(
+                    out,
+                    v,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut written,
+                    &guard,
+                    cancel,
+                )?;
+            }
+            SpanKind::Szdd => {
+                let expected_len = read_szdd_expected_len(bytes)?;
+                if expected_len > MAX_SZDD_BYTES {
+                    return Err(ZiprError::Codec {
+                        codec: "SZDD".into(),
+                        message: format!(
+                            "declared output size {expected_len} exceeds {} MiB safety limit",
+                            MAX_SZDD_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                if let Some(max_total) = limits.max_total_bytes
+                    && (expected_len as u64) > max_total
+                {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "extraction bomb limit exceeded: SZDD size {expected_len} > max {max_total}"
+                    )));
+                }
+                guard.check_ratio(&entry.path, expected_len as u64, bytes.len() as u64)?;
+                let data = decode_ms_szdd(bytes)?;
+                stream_write_slice(
+                    out,
+                    &data,
+                    &entry.path,
+                    entry.packed_size,
+                    &mut written,
+                    &guard,
+                    cancel,
+                )?;
+            }
+            SpanKind::Unsupported(msg) => {
+                return Err(ZiprError::UnsupportedFormat(msg.clone()));
+            }
+        }
+        Ok(written)
+    }
+
+    fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        struct CrcSink(Option<crc32fast::Hasher>);
+        impl Write for CrcSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(h) = self.0.as_mut() {
+                    h.update(buf);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let limits = BombLimits::default();
+        let mut verified_files = 0u64;
+        let mut verified_bytes = 0u64;
+        for entry in &self.entries {
+            if entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            let mut sink = CrcSink(entry.crc32.map(|_| crc32fast::Hasher::new()));
+            let len = self.write_entry_to(entry.id, password, &limits, None, &mut sink)?;
+            if let Some(expected_crc) = entry.crc32 {
+                let actual_crc = sink.0.expect("crc hasher initialized").finalize();
+                if actual_crc != expected_crc {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: format!("{actual_crc:08x}"),
+                    });
+                }
+            }
+            verified_files += 1;
+            verified_bytes = verified_bytes.saturating_add(len);
+        }
+        Ok((verified_files, verified_bytes))
     }
 }
 
@@ -1341,10 +1731,16 @@ fn parse_lzh(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
 }
 
 fn parse_szdd(name: &str, bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
-    if bytes.len() < 14 || &bytes[0..8] != b"SZDD\x88\xF0\x27\x33" {
-        return Err(ZiprError::CorruptHeader("missing SZDD header".into()));
+    let unp_len = read_szdd_expected_len(bytes)?;
+    if unp_len > MAX_SZDD_BYTES {
+        return Err(ZiprError::Codec {
+            codec: "SZDD".into(),
+            message: format!(
+                "declared output size {unp_len} exceeds {} MiB safety limit",
+                MAX_SZDD_BYTES / (1024 * 1024)
+            ),
+        });
     }
-    let unp_len = u32::from_le_bytes(bytes[10..14].try_into().expect("4")) as u64;
     let last_char = bytes[9] as char;
     let out_name = if let Some(prefix) = name.strip_suffix('_') {
         format!("{prefix}{last_char}")
@@ -1352,14 +1748,15 @@ fn parse_szdd(name: &str, bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)
         format!("{name}.expanded")
     };
     let mut e = VfsEntry::from_raw_path(0, &out_name, false);
-    e.size = unp_len;
+    e.size = unp_len as u64;
     e.packed_size = bytes.len() as u64;
     Ok((vec![e], vec![SpanKind::Szdd]))
 }
 
 fn parse_ihex(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     let text = String::from_utf8_lossy(bytes);
-    let mut bin = Vec::new();
+    let mut base_addr = 0u64;
+    let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
     for line in text.lines() {
         let l = line.trim();
         if !l.is_ascii()
@@ -1373,7 +1770,7 @@ fn parse_ihex(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
             continue;
         };
         let expected_len = 11 + count * 2;
-        if l.len() < expected_len {
+        if l.len() != expected_len {
             continue;
         }
         // Verify Intel HEX two's-complement checksum across all bytes in record.
@@ -1390,20 +1787,131 @@ fn parse_ihex(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
         if !valid || sum != 0 {
             continue;
         }
+        let Ok(addr) = u16::from_str_radix(&l[3..7], 16) else {
+            continue;
+        };
         let Ok(rec_type) = u8::from_str_radix(&l[7..9], 16) else {
             continue;
         };
-        if rec_type == 0 {
-            for i in 0..count {
-                if let Ok(b) = u8::from_str_radix(&l[9 + i * 2..11 + i * 2], 16) {
-                    bin.push(b);
+        match rec_type {
+            0x00 => {
+                if count == 0 {
+                    continue;
                 }
+                let full_addr = base_addr.checked_add(u64::from(addr)).ok_or_else(|| {
+                    ZiprError::CorruptHeader("IHEX record address overflow".into())
+                })?;
+                let _ = full_addr.checked_add(count as u64).ok_or_else(|| {
+                    ZiprError::CorruptHeader("IHEX record end address overflow".into())
+                })?;
+                let mut data = Vec::with_capacity(count);
+                for i in 0..count {
+                    let b = u8::from_str_radix(&l[9 + i * 2..11 + i * 2], 16).map_err(|_| {
+                        ZiprError::CorruptHeader("invalid hex in IHEX data record".into())
+                    })?;
+                    data.push(b);
+                }
+                segments.push((full_addr, data));
+            }
+            0x01 => {
+                if count != 0 {
+                    return Err(ZiprError::CorruptHeader(
+                        "invalid IHEX EOF record length".into(),
+                    ));
+                }
+                break;
+            }
+            0x02 => {
+                if count != 2 || addr != 0 {
+                    return Err(ZiprError::CorruptHeader(
+                        "invalid IHEX extended segment address record".into(),
+                    ));
+                }
+                let seg = u16::from_str_radix(&l[9..13], 16).map_err(|_| {
+                    ZiprError::CorruptHeader("invalid hex in IHEX extended segment address".into())
+                })?;
+                base_addr = u64::from(seg) << 4;
+            }
+            0x03 | 0x05 => {
+                if count != 4 || addr != 0 {
+                    return Err(ZiprError::CorruptHeader(
+                        "invalid IHEX start address record".into(),
+                    ));
+                }
+            }
+            0x04 => {
+                if count != 2 || addr != 0 {
+                    return Err(ZiprError::CorruptHeader(
+                        "invalid IHEX extended linear address record".into(),
+                    ));
+                }
+                let upper = u16::from_str_radix(&l[9..13], 16).map_err(|_| {
+                    ZiprError::CorruptHeader("invalid hex in IHEX extended linear address".into())
+                })?;
+                base_addr = u64::from(upper) << 16;
+            }
+            other => {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "unsupported IHEX record type 0x{other:02x}"
+                )));
             }
         }
     }
+    let (min_addr, bin) = if segments.is_empty() {
+        (0u64, Vec::new())
+    } else {
+        segments.sort_by_key(|(start, _)| *start);
+        let min_addr = segments[0].0;
+        let mut max_end = min_addr;
+        let mut prev_end = min_addr;
+        for (idx, (start, data)) in segments.iter().enumerate() {
+            let end = start
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| ZiprError::CorruptHeader("IHEX record address overflow".into()))?;
+            if idx > 0 {
+                if *start < prev_end {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "overlapping IHEX records at address 0x{start:x} (previous ended at 0x{prev_end:x})"
+                    )));
+                }
+                let gap = *start - prev_end;
+                if gap > MAX_IHEX_GAP_BYTES {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "IHEX address gap ({gap} bytes) exceeds {} MiB safety limit",
+                        MAX_IHEX_GAP_BYTES / (1024 * 1024)
+                    )));
+                }
+            }
+            let span = end - min_addr;
+            if span > MAX_IHEX_OUTPUT_BYTES as u64 {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "IHEX output span ({span} bytes) exceeds {} MiB safety limit",
+                    MAX_IHEX_OUTPUT_BYTES / (1024 * 1024)
+                )));
+            }
+            prev_end = end;
+            max_end = max_end.max(end);
+        }
+        let total_len = usize::try_from(max_end - min_addr).map_err(|_| {
+            ZiprError::CorruptHeader("IHEX output span exceeds addressable memory".into())
+        })?;
+        let mut bin = Vec::new();
+        bin.try_reserve_exact(total_len)
+            .map_err(|_| ZiprError::Codec {
+                codec: "IHEX".into(),
+                message: format!("cannot allocate {total_len} bytes for IHEX image"),
+            })?;
+        bin.resize(total_len, 0);
+        for (start, data) in segments {
+            let off = (start - min_addr) as usize;
+            bin[off..off + data.len()].copy_from_slice(&data);
+        }
+        (min_addr, bin)
+    };
     let mut e = VfsEntry::from_raw_path(0, "firmware.bin", false);
     e.size = bin.len() as u64;
     e.packed_size = bytes.len() as u64;
+    e.data_offset = min_addr;
     Ok((vec![e], vec![SpanKind::SyntheticText(bin)]))
 }
 
@@ -1411,14 +1919,67 @@ fn parse_swf(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     if bytes.len() < 8 {
         return Err(ZiprError::CorruptHeader("SWF truncated".into()));
     }
+    let file_length = u32::from_le_bytes(bytes[4..8].try_into().expect("4")) as usize;
+    if file_length < 8 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "SWF FileLength ({file_length}) smaller than 8-byte header"
+        )));
+    }
+    let expected_body_len = file_length - 8;
+    if expected_body_len > MAX_SWF_UNCOMPRESSED_BYTES {
+        return Err(ZiprError::CorruptHeader(format!(
+            "SWF uncompressed size ({file_length} bytes) exceeds {} MiB open-time safety limit",
+            MAX_SWF_UNCOMPRESSED_BYTES / (1024 * 1024)
+        )));
+    }
     let body = match &bytes[0..3] {
-        b"FWS" => bytes[8..].to_vec(),
-        b"CWS" => decompress_zlib(&bytes[8..])?,
+        b"FWS" => {
+            if bytes[8..].len() < expected_body_len {
+                return Err(ZiprError::CorruptHeader("SWF FWS body truncated".into()));
+            }
+            bytes[8..8 + expected_body_len].to_vec()
+        }
+        b"CWS" => {
+            BombGuard::new(BombLimits::default()).check_ratio(
+                "swf_body.bin",
+                expected_body_len as u64,
+                bytes.len() as u64,
+            )?;
+            let decoded = decompress_zlib_bounded(&bytes[8..], expected_body_len)?;
+            if decoded.len() != expected_body_len {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "SWF CWS body size mismatch: expected {expected_body_len}, got {}",
+                    decoded.len()
+                )));
+            }
+            decoded
+        }
         b"ZWS" => {
             if bytes.len() < 17 {
-                return Err(ZiprError::CorruptHeader("SWF ZWS LZMA header truncated".into()));
+                return Err(ZiprError::CorruptHeader(
+                    "SWF ZWS LZMA header truncated".into(),
+                ));
             }
-            decompress_bytes(CodecId::Lzma, &bytes[12..], None)?
+            let dict_size = u32::from_le_bytes(bytes[13..17].try_into().expect("4"));
+            if dict_size > MAX_SWF_UNCOMPRESSED_BYTES as u32 {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "SWF ZWS LZMA dictionary ({dict_size} bytes) exceeds {} MiB open-time safety limit",
+                    MAX_SWF_UNCOMPRESSED_BYTES / (1024 * 1024)
+                )));
+            }
+            BombGuard::new(BombLimits::default()).check_ratio(
+                "swf_body.bin",
+                expected_body_len as u64,
+                bytes.len() as u64,
+            )?;
+            let decoded = decompress_bytes(CodecId::Lzma, &bytes[12..], Some(expected_body_len))?;
+            if decoded.len() != expected_body_len {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "SWF ZWS body size mismatch: expected {expected_body_len}, got {}",
+                    decoded.len()
+                )));
+            }
+            decoded
         }
         _ => return Err(ZiprError::CorruptHeader("invalid SWF magic".into())),
     };
@@ -1432,7 +1993,21 @@ fn parse_flv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
     if bytes.len() < 13 || &bytes[0..3] != b"FLV" {
         return Err(ZiprError::CorruptHeader("invalid FLV header".into()));
     }
-    let mut pos = 13usize;
+    let data_offset = u32::from_be_bytes(bytes[5..9].try_into().expect("4")) as usize;
+    if data_offset < 9 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "invalid FLV DataOffset {data_offset} (must be >= 9)"
+        )));
+    }
+    let mut pos = data_offset
+        .checked_add(4)
+        .ok_or_else(|| ZiprError::CorruptHeader("FLV DataOffset overflow".into()))?;
+    if pos > bytes.len() {
+        return Err(ZiprError::CorruptHeader(format!(
+            "FLV header DataOffset ({data_offset}) + PreviousTagSize0 out of bounds (len {})",
+            bytes.len()
+        )));
+    }
     let mut video = Vec::new();
     let mut audio = Vec::new();
     while pos + 11 <= bytes.len() {
@@ -1452,7 +2027,9 @@ fn parse_flv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<SpanKind>)> {
             9 => video.extend_from_slice(&bytes[payload_start..payload_end]),
             _ => {}
         }
-        let next_pos = payload_end.saturating_add(4);
+        let Some(next_pos) = payload_end.checked_add(4) else {
+            break;
+        };
         if next_pos <= pos {
             break;
         }
@@ -1932,5 +2509,268 @@ mod tests {
             container.read_entry_bytes(0, None, None).unwrap(),
             payload
         );
+    }
+
+    fn ihex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
+        let mut bytes = Vec::with_capacity(4 + data.len());
+        bytes.push(data.len() as u8);
+        bytes.extend_from_slice(&addr.to_be_bytes());
+        bytes.push(rec_type);
+        bytes.extend_from_slice(data);
+        let sum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        let checksum = (!sum).wrapping_add(1);
+        let mut line = String::from(":");
+        for b in bytes {
+            line.push_str(&format!("{b:02X}"));
+        }
+        line.push_str(&format!("{checksum:02X}\n"));
+        line
+    }
+
+    #[test]
+    fn ihex_tracks_extended_addresses_gaps_out_of_order_and_eof() {
+        let mut seg_hex = String::new();
+        seg_hex.push_str(&ihex_record(0, 0x02, &0x1000u16.to_be_bytes())); // base 0x10000
+        seg_hex.push_str(&ihex_record(0x0010, 0x00, b"AB"));
+        seg_hex.push_str(&ihex_record(0x0014, 0x00, b"CD"));
+        seg_hex.push_str(&ihex_record(0, 0x01, &[])); // EOF
+        seg_hex.push_str(&ihex_record(0x0016, 0x00, b"ZZ")); // ignored after EOF
+
+        let c = InstallerContainer::open(
+            FormatId::Ihex,
+            ArchiveSource::from_bytes("seg.hex", seg_hex.into_bytes()),
+        )
+        .unwrap();
+        assert_eq!(c.entries()[0].data_offset, 0x10010);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), b"AB\0\0CD");
+
+        let mut lin_hex = String::new();
+        lin_hex.push_str(&ihex_record(0, 0x04, &0x0800u16.to_be_bytes())); // base 0x0800_0000
+        lin_hex.push_str(&ihex_record(0x0004, 0x00, &[0x03, 0x04])); // out of order
+        lin_hex.push_str(&ihex_record(0x0000, 0x00, &[0x01, 0x02]));
+        lin_hex.push_str(&ihex_record(0, 0x01, &[]));
+
+        let lc = InstallerContainer::open(
+            FormatId::Ihex,
+            ArchiveSource::from_bytes("lin.hex", lin_hex.into_bytes()),
+        )
+        .unwrap();
+        assert_eq!(lc.entries()[0].data_offset, 0x0800_0000);
+        assert_eq!(
+            lc.read_entry_bytes(0, None, None).unwrap(),
+            &[0x01, 0x02, 0x00, 0x00, 0x03, 0x04]
+        );
+    }
+
+    #[test]
+    fn ihex_rejects_overlap_and_huge_gap() {
+        let mut overlap = String::new();
+        overlap.push_str(&ihex_record(0x0000, 0x00, b"AAAA"));
+        overlap.push_str(&ihex_record(0x0002, 0x00, b"BBBB"));
+        overlap.push_str(&ihex_record(0, 0x01, &[]));
+        assert!(
+            InstallerContainer::open(
+                FormatId::Ihex,
+                ArchiveSource::from_bytes("overlap.hex", overlap.into_bytes()),
+            )
+            .is_err()
+        );
+
+        let mut gap = String::new();
+        gap.push_str(&ihex_record(0, 0x04, &0x0000u16.to_be_bytes()));
+        gap.push_str(&ihex_record(0x0000, 0x00, b"A"));
+        gap.push_str(&ihex_record(0, 0x04, &0x0101u16.to_be_bytes())); // > 16 MiB gap
+        gap.push_str(&ihex_record(0x0000, 0x00, b"B"));
+        gap.push_str(&ihex_record(0, 0x01, &[]));
+        assert!(
+            InstallerContainer::open(
+                FormatId::Ihex,
+                ArchiveSource::from_bytes("gap.hex", gap.into_bytes()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn swf_validates_file_length_and_bounds_open_time_decompression() {
+        use flate2::write::ZlibEncoder;
+
+        // Valid FWS
+        let mut fws = b"FWS\x09".to_vec();
+        fws.extend_from_slice(&12u32.to_le_bytes());
+        fws.extend_from_slice(b"TEST");
+        let fc =
+            InstallerContainer::open(FormatId::Swf, ArchiveSource::from_bytes("ok.swf", fws))
+                .unwrap();
+        assert_eq!(fc.read_entry_bytes(0, None, None).unwrap(), b"TEST");
+
+        // Invalid FWS FileLength < 8
+        let mut bad_fws = b"FWS\x09".to_vec();
+        bad_fws.extend_from_slice(&7u32.to_le_bytes());
+        assert!(
+            InstallerContainer::open(FormatId::Swf, ArchiveSource::from_bytes("bad.swf", bad_fws))
+                .is_err()
+        );
+
+        // Valid CWS
+        let plain = b"hello swf";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut cws = b"CWS\x09".to_vec();
+        cws.extend_from_slice(&((8 + plain.len()) as u32).to_le_bytes());
+        cws.extend_from_slice(&compressed);
+        let cc =
+            InstallerContainer::open(FormatId::Swf, ArchiveSource::from_bytes("ok.cws", cws))
+                .unwrap();
+        assert_eq!(cc.read_entry_bytes(0, None, None).unwrap(), plain);
+
+        // CWS exceeding 64 MiB open-time safety limit
+        let mut huge_cws = b"CWS\x09".to_vec();
+        huge_cws.extend_from_slice(&(100 * 1024 * 1024u32).to_le_bytes());
+        let err = InstallerContainer::open(
+            FormatId::Swf,
+            ArchiveSource::from_bytes("huge.swf", huge_cws),
+        )
+        .err()
+        .expect("oversized CWS must fail");
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        // CWS bomb ratio check before decompression (40 MiB declared from tiny input)
+        let mut ratio_cws = b"CWS\x09".to_vec();
+        ratio_cws.extend_from_slice(&(40 * 1024 * 1024u32 + 8).to_le_bytes());
+        ratio_cws.extend_from_slice(&[0u8; 32]);
+        let rerr = InstallerContainer::open(
+            FormatId::Swf,
+            ArchiveSource::from_bytes("ratio.swf", ratio_cws),
+        )
+        .err()
+        .expect("high-ratio CWS must fail");
+        assert!(rerr.to_string().contains("decompression bomb"), "{rerr}");
+
+        // CWS lying about FileLength (declares 4 body bytes, stream expands to 64 bytes)
+        let mut lie_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        lie_enc.write_all(&[0x55u8; 64]).unwrap();
+        let lie_z = lie_enc.finish().unwrap();
+        let mut lie_cws = b"CWS\x09".to_vec();
+        lie_cws.extend_from_slice(&12u32.to_le_bytes());
+        lie_cws.extend_from_slice(&lie_z);
+        assert!(
+            InstallerContainer::open(FormatId::Swf, ArchiveSource::from_bytes("lie.swf", lie_cws))
+                .is_err()
+        );
+
+        // ZWS exceeding 64 MiB open-time safety limit
+        let mut huge_zws = b"ZWS\x0D".to_vec();
+        huge_zws.extend_from_slice(&(100 * 1024 * 1024u32).to_le_bytes());
+        huge_zws.extend_from_slice(&[0u8; 16]);
+        assert!(
+            InstallerContainer::open(
+                FormatId::Swf,
+                ArchiveSource::from_bytes("huge.zws", huge_zws),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn flv_respects_data_offset_and_rejects_invalid_offsets() {
+        let mut flv = Vec::new();
+        flv.extend_from_slice(b"FLV");
+        flv.push(1); // version
+        flv.push(0x01); // has video
+        flv.extend_from_slice(&17u32.to_be_bytes()); // DataOffset = 17 (8 extra header bytes)
+        flv.extend_from_slice(&[0xFFu8; 8]); // extended header padding
+        flv.extend_from_slice(&0u32.to_be_bytes()); // PreviousTagSize0
+        // Video tag at offset 21: type 9, payload "VID" (3 bytes)
+        flv.push(9);
+        flv.extend_from_slice(&[0, 0, 3]);
+        flv.extend_from_slice(&[0; 7]); // timestamp + stream id
+        flv.extend_from_slice(b"VID");
+        flv.extend_from_slice(&14u32.to_be_bytes());
+
+        let c = InstallerContainer::open(FormatId::Flv, ArchiveSource::from_bytes("ext.flv", flv))
+            .unwrap();
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].path, "video.elementary");
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), b"VID");
+
+        for bad_off in [8u32, 999u32, u32::MAX] {
+            let mut bad = b"FLV\x01\x01".to_vec();
+            bad.extend_from_slice(&bad_off.to_be_bytes());
+            bad.extend_from_slice(&0u32.to_be_bytes());
+            assert!(
+                InstallerContainer::open(FormatId::Flv, ArchiveSource::from_bytes("bad.flv", bad))
+                    .is_err(),
+                "FLV DataOffset {bad_off} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn szdd_and_installer_materialization_guards() {
+        // Reject oversized SZDD at open time (> 64 MiB).
+        let mut huge_szdd = b"SZDD\x88\xF0\x27\x33A_".to_vec();
+        huge_szdd.extend_from_slice(&(100 * 1024 * 1024u32).to_le_bytes());
+        assert!(
+            InstallerContainer::open(
+                FormatId::Mslz,
+                ArchiveSource::from_bytes("huge.ex_", huge_szdd),
+            )
+            .is_err()
+        );
+
+        // Skip full SZDD decode when requested cap or BombLimits is much smaller.
+        let mut big_szdd = b"SZDD\x88\xF0\x27\x33A_".to_vec();
+        big_szdd.extend_from_slice(&(10 * 1024 * 1024u32).to_le_bytes());
+        let mut sz_entry = VfsEntry::from_raw_path(0, "big.exe", false);
+        sz_entry.size = 10 * 1024 * 1024;
+        sz_entry.packed_size = big_szdd.len() as u64;
+        let sz_c = InstallerContainer {
+            format: FormatId::Mslz,
+            source: ArchiveSource::from_bytes("big.ex_", big_szdd),
+            entries: vec![sz_entry],
+            spans: vec![SpanKind::Szdd],
+        };
+        assert!(
+            sz_c.read_entry_bytes(0, None, Some(64))
+                .unwrap_err()
+                .to_string()
+                .contains("requested cap")
+        );
+        let lim = BombLimits {
+            max_total_bytes: Some(64),
+            ..Default::default()
+        };
+        assert!(
+            sz_c.write_entry_to(0, None, &lim, None, &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+
+        // MsiFatChain enforces 256 MiB in-memory cap on unbounded read_entry_bytes.
+        let big = 257 * 1024 * 1024usize;
+        let mut msi_entry = VfsEntry::from_raw_path(0, "huge.bin", false);
+        msi_entry.size = big as u64;
+        msi_entry.packed_size = big as u64;
+        let msi_c = InstallerContainer {
+            format: FormatId::MsiCom,
+            source: ArchiveSource::from_bytes("big.msi", vec![0x7Au8; 1024]),
+            entries: vec![msi_entry],
+            spans: vec![SpanKind::MsiFatChain {
+                sectors: vec![0],
+                size: big,
+                sector_size: 512,
+            }],
+        };
+        assert!(
+            msi_c
+                .read_entry_bytes(0, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("256 MiB")
+        );
+        assert_eq!(msi_c.read_entry_bytes(0, None, Some(16)).unwrap(), [0x7A; 16]);
     }
 }
