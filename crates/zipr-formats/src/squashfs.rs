@@ -2091,9 +2091,9 @@ mod tests {
 
         let mut dir_raw = Vec::new();
         dir_raw.extend_from_slice(&0u32.to_le_bytes());
-        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&34u32.to_le_bytes()); // file inode block follows 2-byte hdr + 32-byte dir inode
         dir_raw.extend_from_slice(&2u32.to_le_bytes());
-        dir_raw.extend_from_slice(&34u16.to_le_bytes()); // file inode follows 2-byte hdr + 32-byte dir inode
+        dir_raw.extend_from_slice(&0u16.to_le_bytes());
         dir_raw.extend_from_slice(&0i16.to_le_bytes());
         dir_raw.extend_from_slice(&INODE_BASIC_FILE.to_le_bytes());
         dir_raw.extend_from_slice(&0u16.to_le_bytes());
