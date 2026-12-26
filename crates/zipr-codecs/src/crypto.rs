@@ -748,7 +748,7 @@ impl Default for Blake2spHasher {
 impl Blake2spHasher {
     pub fn new() -> Self {
         let leaf_states = std::array::from_fn(|node_offset| {
-            Blake2sState::new(32, 8, 2, node_offset as u64, 0, false)
+            Blake2sState::new(32, 8, 2, node_offset as u64, 0, node_offset == 7)
         });
         Self {
             leaf_states,

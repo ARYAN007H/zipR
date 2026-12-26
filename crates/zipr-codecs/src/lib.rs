@@ -73,11 +73,40 @@ mod tests {
 
     #[test]
     fn blake2sp_rfc7693_vector() {
-        // Empty input BLAKE2sp digest matches RFC 7693 / reference vector
-        let empty = blake2sp_hash(b"");
-        assert_ne!(empty, [0u8; 32]);
-        let msg = blake2sp_hash(b"zipr-rar5-integrity");
-        assert_ne!(msg, empty);
+        // Canonical RFC 7693 / BLAKE2sp 256-bit test vectors (leaf 7 sets last_node = true).
+        assert_eq!(
+            hex_lower(&blake2sp_hash(b"")),
+            "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
+        );
+        assert_eq!(
+            hex_lower(&blake2sp_hash(b"\x00")),
+            "a6b9eecc25227ad788c99d3f236debc8da408849e9a5178978727a81457f7239"
+        );
+        assert_eq!(
+            hex_lower(&blake2sp_hash(b"abc")),
+            "70f75b58f1fecab821db43c88ad84edde5a52600616cd22517b7bb14d440a7d5"
+        );
+        assert_eq!(
+            hex_lower(&blake2sp_hash(b"zipr-rar5-integrity")),
+            "3abad0c4bccd13daff1bb1535c39dec61f40beac6b24afbb5329fed2dd604051"
+        );
+
+        // 961 bytes: 1 full 512-byte stripe + 7 full 64-byte blocks + 1 tail byte on leaf 7.
+        let seq_961: Vec<u8> = (0..961usize).map(|i| (i & 0xFF) as u8).collect();
+        let expected_961 = "38cbd9b7740432b35b8726daf6a6f2cebc1dea2033684f4a4af2c8e2d5127bc7";
+        assert_eq!(hex_lower(&blake2sp_hash(&seq_961)), expected_961);
+        let mut streaming = Blake2spHasher::new();
+        for chunk in seq_961.chunks(63) {
+            streaming.update(chunk);
+        }
+        assert_eq!(hex_lower(&streaming.finalize()), expected_961);
+
+        // 1025 bytes: 2 full 512-byte stripes + 1 tail byte wrapping back to leaf 0.
+        let seq_1025: Vec<u8> = (0..1025usize).map(|i| (i & 0xFF) as u8).collect();
+        assert_eq!(
+            hex_lower(&blake2sp_hash(&seq_1025)),
+            "1cf65560deef7dad5282fa8b42e289d71a43b972b24eb3c8ed4d6e725e5f14ad"
+        );
     }
 
     #[test]
