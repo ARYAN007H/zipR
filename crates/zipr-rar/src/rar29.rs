@@ -2517,7 +2517,11 @@ impl Rar20Decoder {
             {
                 return Err(ZiprError::Cancelled);
             }
-            if (self.unp_ptr.wrapping_sub(wr_ptr) & RAR20_WINDOW_MASK) >= RAR20_WINDOW_SIZE / 2 {
+            let buffered = self.unp_ptr.wrapping_sub(wr_ptr) & RAR20_WINDOW_MASK;
+            if (buffered as u64) >= remaining {
+                break;
+            }
+            if buffered >= RAR20_WINDOW_SIZE / 2 {
                 flush(&self.window, self.unp_ptr, &mut wr_ptr, &mut remaining, sink)?;
                 if remaining == 0 {
                     break;
