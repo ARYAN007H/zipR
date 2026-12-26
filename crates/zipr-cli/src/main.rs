@@ -352,6 +352,12 @@ enum Commands {
         password: Option<String>,
         #[arg(long, help = "Read password from stdin instead of command-line args")]
         password_stdin: bool,
+        #[arg(
+            long,
+            default_value_t = 250.0,
+            help = "Maximum allowed expansion ratio (uncompressed/compressed); <= 0 disables"
+        )]
+        max_ratio: f64,
     },
     /// Run live multi-codec compression/decompression throughput benchmark
     #[command(visible_alias = "b")]
@@ -694,6 +700,17 @@ fn sanitize_terminal_text(s: &str, preserve_newlines: bool) -> String {
         }
     }
     out
+}
+
+fn resolve_max_ratio(max_ratio: f64) -> Result<Option<f64>> {
+    if max_ratio.is_nan() {
+        anyhow::bail!("--max-ratio must not be NaN");
+    }
+    if max_ratio > 0.0 {
+        Ok(Some(max_ratio))
+    } else {
+        Ok(None)
+    }
 }
 
 fn main() -> Result<()> {
@@ -1236,12 +1253,18 @@ fn main() -> Result<()> {
             archive,
             password,
             password_stdin,
+            max_ratio,
         } => {
             let t0 = Instant::now();
             let password = resolve_password(password, password_stdin)?;
             let container = registry.open_path(&archive, password.as_deref())?;
+            let limits = zipr_core::BombLimits {
+                max_compression_ratio: resolve_max_ratio(max_ratio)?,
+                ..zipr_core::BombLimits::default()
+            };
             // Zero-disk verification: single-pass / parallel across container implementations.
-            let (verified_files, verified_bytes) = container.verify_all(password.as_deref())?;
+            let (verified_files, verified_bytes) =
+                container.verify_all_with_limits(password.as_deref(), &limits)?;
             println!(
                 "Verified {} files ({}) with 0 checksum errors (in-memory, 0 bytes written to disk) in {} ms",
                 verified_files,
@@ -2020,6 +2043,18 @@ mod tests {
                 "expected safety limit error for /proc/self/stat, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_max_ratio_flags() {
+        assert_eq!(super::resolve_max_ratio(250.0).unwrap(), Some(250.0));
+        assert_eq!(super::resolve_max_ratio(0.0).unwrap(), None);
+        assert_eq!(super::resolve_max_ratio(-5.0).unwrap(), None);
+        assert_eq!(
+            super::resolve_max_ratio(f64::INFINITY).unwrap(),
+            Some(f64::INFINITY)
+        );
+        assert!(super::resolve_max_ratio(f64::NAN).is_err());
     }
 }
 

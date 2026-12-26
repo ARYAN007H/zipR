@@ -143,6 +143,10 @@ pub struct VfsEntry {
     pub is_symlink: bool,
     pub symlink_target: Option<String>,
     pub size: u64,
+    /// Entry-level compressed size in bytes. For deduplicated chunked archives (such as
+    /// `.zipr`), this is the logical sum of referenced chunk lengths; use
+    /// [`ArchiveContainer::archive_size`] or [`ArchiveStats::total_packed`] for the backing
+    /// archive's actual byte length.
     pub packed_size: u64,
     pub codec: CodecId,
     pub modified_unix: Option<i64>,
@@ -444,6 +448,8 @@ pub struct ArchiveStats {
     pub file_count: usize,
     pub dir_count: usize,
     pub total_uncompressed: u64,
+    /// Total packed size in bytes: the backing archive's byte length when provided by
+    /// [`ArchiveContainer::archive_size`], otherwise the sum of per-entry `packed_size`.
     pub total_packed: u64,
     pub encrypted_entries: usize,
     pub is_solid: bool,
@@ -453,6 +459,12 @@ pub trait ArchiveContainer: Send + Sync {
     fn format(&self) -> FormatId;
     fn source_name(&self) -> &str;
     fn entries(&self) -> &[VfsEntry];
+
+    /// Optional total byte length of the backing archive container (including headers,
+    /// central directory, and any embedded dictionaries) when known.
+    fn archive_size(&self) -> Option<u64> {
+        None
+    }
 
     fn stats(&self) -> ArchiveStats {
         let entries = self.entries();
@@ -485,7 +497,7 @@ pub trait ArchiveContainer: Send + Sync {
             file_count,
             dir_count,
             total_uncompressed,
-            total_packed,
+            total_packed: self.archive_size().unwrap_or(total_packed),
             encrypted_entries,
             is_solid,
         }
@@ -591,6 +603,18 @@ pub trait ArchiveContainer: Send + Sync {
             verified_bytes = verified_bytes.saturating_add(len);
         }
         Ok((verified_files, verified_bytes))
+    }
+
+    /// Zero-disk integrity verification across all non-directory entries while enforcing
+    /// `limits` (`BombGuard`). Returns `(verified_files, verified_bytes)`.
+    ///
+    /// The default implementation delegates to [`Self::verify_all`].
+    fn verify_all_with_limits(
+        &self,
+        password: Option<&str>,
+        _limits: &BombLimits,
+    ) -> Result<(u64, u64)> {
+        self.verify_all(password)
     }
 
     /// High-throughput parallel extraction: deduplicates and pre-creates parent directories
