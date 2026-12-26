@@ -17,12 +17,12 @@ use zipr_codecs::{
     decompress_zstd_into_with_dict, derive_key_argon2id, derive_key_argon2id_params,
     derive_zipr_v2_subkeys, encrypt_xchacha20_aad, fill_csprng,
 };
+use zipr_core::vfs::{create_atomic_temp_file, open_target_for_policy_atomic};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, OutputCacheFlusher, ProgressUpdate, Result, VfsEntry,
     ZiprError, advise_file_dontneed, has_duplicate_target_paths, is_tight_memory_budget,
-    open_or_replace_safe_file, open_target_for_policy_checked, prepare_extract_targets,
-    restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
+    prepare_extract_targets, restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
 };
 #[cfg(unix)]
 use zipr_core::set_file_permissions_safe;
@@ -42,6 +42,10 @@ const FLAG_ZSTD_DICT: u8 = 0x04;
 const MAX_ZSTD_DICT_BYTES: usize = 128 * 1024;
 /// Maximum dictionary size accepted when decoding untrusted archives (bounded memory).
 const MAX_ZSTD_DICT_DECODE_BYTES: usize = 256 * 1024;
+/// Hard ceiling on decompressed `.zipr` central directory (`ZDIR` or legacy JSON) size (64 MiB).
+const MAX_ZIPR_DIR_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling on any single `.zipr` chunk's uncompressed length (64 MiB).
+const MAX_ZIPR_CHUNK_RAW_LEN: usize = 64 * 1024 * 1024;
 /// Smallest trained dictionary and smallest sample pool capable of producing one.
 const ZSTD_DICT_MIN_BYTES: usize = 16 * 1024;
 const ZSTD_DICT_MAX_TRAINED_BYTES: usize = 64 * 1024;
@@ -584,6 +588,92 @@ fn decode_binary_dir_with_dict(raw: &[u8], has_dict: bool) -> Result<ZiprDirecto
     })
 }
 
+#[inline]
+fn bomb_chunk_limit(limits: &BombLimits) -> usize {
+    limits.max_total_bytes.map_or(MAX_ZIPR_CHUNK_RAW_LEN, |m| {
+        MAX_ZIPR_CHUNK_RAW_LEN.min(usize::try_from(m).unwrap_or(usize::MAX))
+    })
+}
+
+/// Enforces `max_compression_ratio` immediately (even below `ratio_check_min_bytes`)
+/// whenever a chunk's declared uncompressed size exceeds its entry's declared size.
+/// Legitimate `.zipr` archives always satisfy `desc.raw_len <= entry_size`.
+#[inline]
+fn check_oversized_chunk_ratio(
+    limits: &BombLimits,
+    chunk_idx: u32,
+    desc: &ZiprChunkDesc,
+    entry_size: u64,
+) -> Result<()> {
+    let Some(max_ratio) = limits.max_compression_ratio else {
+        return Ok(());
+    };
+    if (desc.raw_len as u64) <= entry_size {
+        return Ok(());
+    }
+    let ratio = (desc.raw_len as f64) / (desc.packed_len.max(1) as f64);
+    if ratio > max_ratio {
+        return Err(ZiprError::CorruptHeader(format!(
+            "decompression bomb detected on 'chunk#{chunk_idx}': expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({} bytes from {} compressed bytes; pass --max-ratio 0 to disable for trusted archives)",
+            desc.raw_len, desc.packed_len
+        )));
+    }
+    Ok(())
+}
+
+/// Bounded streaming Zstd decompression for `.zipr` central directories (`ZDIR` / legacy JSON).
+/// Rejects frames whose declared or actual uncompressed size exceeds [`MAX_ZIPR_DIR_BYTES`].
+fn decompress_dir_zstd(input: &[u8]) -> Result<Vec<u8>> {
+    if let Some(declared) = zstd::zstd_safe::get_frame_content_size(input)
+        .ok()
+        .flatten()
+        && declared > MAX_ZIPR_DIR_BYTES as u64
+    {
+        return Err(ZiprError::CorruptHeader(format!(
+            "zipR central directory declared size ({declared} bytes) exceeds safety limit ({MAX_ZIPR_DIR_BYTES} bytes)"
+        )));
+    }
+    let mut dec = zstd::stream::read::Decoder::new(input).map_err(|e| ZiprError::Codec {
+        codec: "Zstd".into(),
+        message: e.to_string(),
+    })?;
+    let init_cap = input.len().saturating_mul(4).clamp(4096, 1024 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match dec.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ZiprError::Codec {
+                    codec: "Zstd".into(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        if out.len().saturating_add(n) > MAX_ZIPR_DIR_BYTES {
+            out.clear();
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR central directory exceeds safety limit ({MAX_ZIPR_DIR_BYTES} bytes)"
+            )));
+        }
+        let needed = out.len() + n;
+        if needed > out.capacity() {
+            let extra_min = needed - out.capacity();
+            let room = MAX_ZIPR_DIR_BYTES.saturating_sub(out.capacity());
+            let extra = out
+                .capacity()
+                .max(64 * 1024)
+                .max(extra_min)
+                .min(room.max(extra_min));
+            out.reserve_exact(extra);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 fn validate_directory(dir: &ZiprDirectory, data_end: u64) -> Result<()> {
     if let Some(dict) = dir.zstd_dict.as_deref() {
         if dict.is_empty() || dict.len() > MAX_ZSTD_DICT_DECODE_BYTES {
@@ -599,6 +689,21 @@ fn validate_directory(dir: &ZiprDirectory, data_end: u64) -> Result<()> {
         if c.codec == CodecId::Unknown {
             return Err(ZiprError::CorruptHeader(format!(
                 "zipR chunk #{idx} uses unknown codec"
+            )));
+        }
+        if (c.raw_len as usize) > MAX_ZIPR_CHUNK_RAW_LEN {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{idx} raw_len {} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)",
+                c.raw_len
+            )));
+        }
+        if c.codec == CodecId::Store
+            && ((!c.encrypted && c.packed_len != c.raw_len)
+                || (c.encrypted && u64::from(c.packed_len) != u64::from(c.raw_len) + 16))
+        {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR Store chunk #{idx} packed_len {} does not match raw_len {}",
+                c.packed_len, c.raw_len
             )));
         }
         if c.uses_dict && (c.codec != CodecId::Zstd || dir.zstd_dict.is_none()) {
@@ -752,11 +857,11 @@ pub fn write_zipr_archive(
     opts: &ZiprPackOptions,
 ) -> Result<ZiprPackStats> {
     let (bytes, stats) = encode_zipr_bytes_with_stats(inputs, opts)?;
-    let f = open_or_replace_safe_file(dest)?
-        .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
-    let mut writer = BufWriter::with_capacity(1024 * 1024, f);
+    let (file, dest_guard, _) = create_atomic_temp_file(dest, None)?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
     writer.write_all(&bytes)?;
-    writer.flush()?;
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    dest_guard.commit(file, true)?;
     Ok(stats)
 }
 
@@ -769,7 +874,7 @@ pub fn encode_zipr_bytes_with_stats(
     inputs: &[ZiprInputFile],
     opts: &ZiprPackOptions,
 ) -> Result<(Vec<u8>, ZiprPackStats)> {
-    let chunk_size = opts.chunk_size.max(4096);
+    let chunk_size = opts.chunk_size.clamp(4096, MAX_ZIPR_CHUNK_RAW_LEN);
     let crypto = ZiprV2Crypto::plan(opts)?;
     let digest = match crypto.as_ref() {
         Some(c) => ZiprDigest::Keyed(&c.subkeys.dedup_key),
@@ -1145,7 +1250,7 @@ pub fn write_zipr_archive_streaming(
     } else {
         32 * 1024 * 1024
     };
-    let chunk_size = opts.chunk_size.max(4096);
+    let chunk_size = opts.chunk_size.clamp(4096, MAX_ZIPR_CHUNK_RAW_LEN);
     let crypto = ZiprV2Crypto::plan(opts)?;
     let digest = match crypto.as_ref() {
         Some(c) => ZiprDigest::Keyed(&c.subkeys.dedup_key),
@@ -1157,8 +1262,9 @@ pub fn write_zipr_archive_streaming(
         None
     };
 
-    let file = open_or_replace_safe_file(dest)?
-        .ok_or_else(|| ZiprError::PathTraversal(dest.to_path_buf()))?;
+    // Stage into a sibling temp file and atomically rename only after complete success.
+    // `dest_guard` is declared before `writer` so errors close the handle before unlinking.
+    let (file, dest_guard, _) = create_atomic_temp_file(dest, None)?;
     let mut writer = DropCacheBufWriter::new(BufWriter::with_capacity(
         if tight_mem { 256 * 1024 } else { 1024 * 1024 },
         file,
@@ -1610,7 +1716,8 @@ pub fn write_zipr_archive_streaming(
     footer[32..64].copy_from_slice(&dir_blake3);
     writer.write_all(&footer)?;
     pos += FOOTER_SIZE as u64;
-    let _ = writer.finish()?;
+    let file = writer.finish()?;
+    dest_guard.commit(file, true)?;
 
     Ok(ZiprPackStats {
         files: file_count,
@@ -1735,7 +1842,7 @@ impl ZiprContainer {
             enc_dir
         };
 
-        let raw_dir = decompress_bytes(CodecId::Zstd, packed_dir, None)?;
+        let raw_dir = decompress_dir_zstd(packed_dir)?;
         if raw_dir.len() < 12 || &raw_dir[0..4] != b"ZDIR" {
             return Err(ZiprError::CorruptHeader("bad ZDIR magic".into()));
         }
@@ -1929,19 +2036,27 @@ impl ZiprContainer {
                     "zipR chunk #{cidx} uses unknown codec"
                 )));
             }
+            if (raw_len as usize) > MAX_ZIPR_CHUNK_RAW_LEN {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} raw_len {raw_len} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)"
+                )));
+            }
             if uses_dict && (codec != CodecId::Zstd || zstd_dict.is_none()) {
                 return Err(ZiprError::CorruptHeader(format!(
                     "zipR chunk #{cidx} references a missing Zstd dictionary"
                 )));
             }
             let encrypted = rec[49] != 0;
-            let mut nonce = [0u8; 24];
-            nonce.copy_from_slice(&rec[50..74]);
-            if codec == CodecId::Unknown {
+            if codec == CodecId::Store
+                && ((!encrypted && packed_len != raw_len)
+                    || (encrypted && u64::from(packed_len) != u64::from(raw_len) + 16))
+            {
                 return Err(ZiprError::CorruptHeader(format!(
-                    "zipR chunk #{cidx} uses unknown codec"
+                    "zipR Store chunk #{cidx} packed_len {packed_len} does not match raw_len {raw_len}"
                 )));
             }
+            let mut nonce = [0u8; 24];
+            nonce.copy_from_slice(&rec[50..74]);
             if offset < HEADER_SIZE as u64
                 || offset
                     .checked_add(packed_len as u64)
@@ -1994,10 +2109,22 @@ impl ZiprContainer {
         let meta_size = usize::try_from(m.size)
             .map_err(|_| ZiprError::CorruptHeader("zipR entry size exceeds address space".into()))?;
         let limit = max_bytes.unwrap_or(meta_size).min(meta_size);
+        let total_avail = descs
+            .iter()
+            .fold(0u64, |acc, (_, d)| acc.saturating_add(d.raw_len as u64));
+        if total_avail < limit as u64 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                entry.path, limit, total_avail
+            )));
+        }
+        let bomb_guard = BombGuard::new(BombLimits::default());
+        let bomb_limits = bomb_guard.limits();
         let mut out = Vec::with_capacity(limit.min(64 * 1024 * 1024));
         let mut scratch = Vec::new();
         let verify_full = limit == meta_size;
-        let mut file_hasher = if verify_full && descs.len() > 1 {
+        let single_chunk_exact = descs.len() == 1 && descs[0].1.raw_len as u64 == m.size;
+        let mut file_hasher = if verify_full && !single_chunk_exact {
             Some(match v2_subkeys.as_ref() {
                 Some(sk) if is_v2 => blake3::Hasher::new_keyed(&sk.dedup_key),
                 _ => blake3::Hasher::new(),
@@ -2009,6 +2136,16 @@ impl ZiprContainer {
         for (cidx, desc) in &descs {
             if out.len() >= limit {
                 break;
+            }
+            check_oversized_chunk_ratio(&bomb_limits, *cidx, desc, m.size)?;
+            if bomb_limits.max_compression_ratio.is_some()
+                && (desc.raw_len as u64) >= bomb_limits.ratio_check_min_bytes
+            {
+                bomb_guard.check_ratio(
+                    &format!("chunk#{cidx}"),
+                    desc.raw_len as u64,
+                    desc.packed_len as u64,
+                )?;
             }
             let start = usize::try_from(desc.offset)
                 .map_err(|_| ZiprError::CorruptHeader("zipR chunk offset overflow".into()))?;
@@ -2045,6 +2182,11 @@ impl ZiprContainer {
                         decompress_lz4_into(&decrypted, Some(desc.raw_len as usize), &mut scratch)?
                     }
                     CodecId::Store => {
+                        if decrypted.len() > MAX_ZIPR_CHUNK_RAW_LEN {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "zipR chunk #{cidx} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)"
+                            )));
+                        }
                         scratch.clear();
                         scratch.extend_from_slice(&decrypted);
                     }
@@ -2065,6 +2207,11 @@ impl ZiprContainer {
                         decompress_lz4_into(raw_slice, Some(desc.raw_len as usize), &mut scratch)?
                     }
                     CodecId::Store => {
+                        if raw_slice.len() > MAX_ZIPR_CHUNK_RAW_LEN {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "zipR chunk #{cidx} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)"
+                            )));
+                        }
                         scratch.clear();
                         scratch.extend_from_slice(raw_slice);
                     }
@@ -2074,6 +2221,12 @@ impl ZiprContainer {
                 }
             }
 
+            if scratch.len() > MAX_ZIPR_CHUNK_RAW_LEN {
+                scratch.clear();
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)"
+                )));
+            }
             let mac = match v2_subkeys.as_ref() {
                 Some(sk) if is_v2 => *blake3::keyed_hash(&sk.dedup_key, &scratch).as_bytes(),
                 _ => blake3_hash(&scratch),
@@ -2085,6 +2238,14 @@ impl ZiprContainer {
                     actual: "mismatch".into(),
                 });
             }
+            if scratch.len() != desc.raw_len as usize {
+                scratch.clear();
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR chunk #{cidx} length mismatch: declared {} bytes, got {}",
+                    desc.raw_len,
+                    scratch.len()
+                )));
+            }
 
             let remaining = limit - out.len();
             let take = remaining.min(scratch.len());
@@ -2094,8 +2255,16 @@ impl ZiprContainer {
             out.extend_from_slice(&scratch[..take]);
         }
 
-        if verify_full && !descs.is_empty() {
-            if descs.len() == 1 && descs[0].1.raw_len as u64 == m.size {
+        if out.len() != limit {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                entry.path,
+                limit,
+                out.len()
+            )));
+        }
+        if verify_full {
+            if single_chunk_exact {
                 if descs[0].1.blake3 != m.file_blake3 {
                     return Err(ZiprError::ChecksumMismatch {
                         entry: entry.path.clone(),
@@ -2202,9 +2371,9 @@ impl ZiprContainer {
             )
             .map_err(|_| ZiprError::InvalidPassword)?;
             v2_subkeys = Some(subkeys);
-            decompress_bytes(CodecId::Zstd, &decrypted, None)?
+            decompress_dir_zstd(&decrypted)?
         } else {
-            decompress_bytes(CodecId::Zstd, enc_dir, None)?
+            decompress_dir_zstd(enc_dir)?
         };
 
         let dir: ZiprDirectory = if flags & FLAG_BINARY_DIR != 0 {
@@ -2319,6 +2488,7 @@ impl ZiprContainer {
         chunk_idx: u32,
         v1_key: Option<&[u8; 32]>,
         verify: bool,
+        max_raw_len: usize,
         zstd_dec: &mut ZstdBulkDecompressor,
         out: &mut Vec<u8>,
     ) -> Result<()> {
@@ -2327,6 +2497,19 @@ impl ZiprContainer {
             .chunks
             .get(chunk_idx as usize)
             .ok_or_else(|| ZiprError::CorruptHeader(format!("missing zipR chunk {chunk_idx}")))?;
+
+        if (desc.raw_len as usize) > MAX_ZIPR_CHUNK_RAW_LEN {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{chunk_idx} raw_len {} exceeds maximum allowed chunk size ({MAX_ZIPR_CHUNK_RAW_LEN} bytes)",
+                desc.raw_len
+            )));
+        }
+        if (desc.raw_len as usize) > max_raw_len {
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: zipR chunk #{chunk_idx} raw_len {} > max {max_raw_len}",
+                desc.raw_len
+            )));
+        }
 
         let bytes = self.source.as_bytes();
         let start = usize::try_from(desc.offset)
@@ -2370,6 +2553,13 @@ impl ZiprContainer {
                     decompress_lz4_into(&decrypted, Some(desc.raw_len as usize), out)?;
                 }
                 CodecId::Store => {
+                    if decrypted.len() > max_raw_len {
+                        out.clear();
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "extraction bomb limit exceeded: zipR chunk #{chunk_idx} decoded {} bytes > max {max_raw_len}",
+                            decrypted.len()
+                        )));
+                    }
                     out.clear();
                     out.extend_from_slice(&decrypted);
                 }
@@ -2388,18 +2578,40 @@ impl ZiprContainer {
         } else if desc.codec == CodecId::Lz4 {
             decompress_lz4_into(raw_slice, Some(desc.raw_len as usize), out)?;
         } else if desc.codec == CodecId::Store {
+            if raw_slice.len() > max_raw_len {
+                out.clear();
+                return Err(ZiprError::CorruptHeader(format!(
+                    "extraction bomb limit exceeded: zipR chunk #{chunk_idx} decoded {} bytes > max {max_raw_len}",
+                    raw_slice.len()
+                )));
+            }
             out.clear();
             out.extend_from_slice(raw_slice);
         } else {
             *out = decompress_bytes(desc.codec, raw_slice, Some(desc.raw_len as usize))?;
         }
 
+        if out.len() > max_raw_len {
+            out.clear();
+            return Err(ZiprError::CorruptHeader(format!(
+                "extraction bomb limit exceeded: zipR chunk #{chunk_idx} decoded {} bytes > max {max_raw_len}",
+                out.len()
+            )));
+        }
         if verify && self.content_mac(out) != desc.blake3 {
             return Err(ZiprError::ChecksumMismatch {
                 entry: format!("chunk#{chunk_idx}"),
                 expected: "blake3".into(),
                 actual: "mismatch".into(),
             });
+        }
+        if out.len() != desc.raw_len as usize {
+            out.clear();
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR chunk #{chunk_idx} length mismatch: declared {} bytes, got {}",
+                desc.raw_len,
+                out.len()
+            )));
         }
         Ok(())
     }
@@ -2412,7 +2624,14 @@ impl ZiprContainer {
         zstd_dec: &mut ZstdBulkDecompressor,
     ) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.decode_chunk_into(chunk_idx, v1_key, verify, zstd_dec, &mut out)?;
+        self.decode_chunk_into(
+            chunk_idx,
+            v1_key,
+            verify,
+            MAX_ZIPR_CHUNK_RAW_LEN,
+            zstd_dec,
+            &mut out,
+        )?;
         Ok(out)
     }
 
@@ -2504,6 +2723,7 @@ impl ArchiveContainer for ZiprContainer {
         };
 
         let bomb_guard = BombGuard::new(*limits);
+        let chunk_max_raw = bomb_chunk_limit(limits);
         // Pre-check entry chunk references, lengths, and BombLimits before decoding any chunk
         // so bomb archives fail immediately without spending CPU or memory.
         for meta in &self.dir.entries {
@@ -2517,6 +2737,13 @@ impl ArchiveContainer for ZiprContainer {
                     .chunks
                     .get(cidx as usize)
                     .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
+                if (desc.raw_len as usize) > chunk_max_raw {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "extraction bomb limit exceeded: zipR chunk #{cidx} raw_len {} > max {chunk_max_raw}",
+                        desc.raw_len
+                    )));
+                }
+                check_oversized_chunk_ratio(limits, cidx, desc, meta.size)?;
                 total_avail = total_avail.saturating_add(desc.raw_len as u64);
             }
             if total_avail < meta.size {
@@ -2551,7 +2778,14 @@ impl ArchiveContainer for ZiprContainer {
                         desc.packed_len as u64,
                     )?;
                 }
-                self.decode_chunk_into(cidx as u32, v1_key.as_ref(), true, zstd_dec, scratch)?;
+                self.decode_chunk_into(
+                    cidx as u32,
+                    v1_key.as_ref(),
+                    true,
+                    chunk_max_raw,
+                    zstd_dec,
+                    scratch,
+                )?;
                 if drop_archive
                     && let Ok(off) = usize::try_from(desc.offset)
                 {
@@ -2561,7 +2795,7 @@ impl ArchiveContainer for ZiprContainer {
             },
         )?;
 
-        // 2) Verify single-chunk and multi-chunk file-level BLAKE3 MACs.
+        // 2) Verify empty, single-chunk (exact or prefix), and multi-chunk file-level BLAKE3 MACs.
         let verified_files = AtomicU64::new(0);
         let verified_bytes = AtomicU64::new(0);
         self.dir.entries.par_iter().try_for_each_init(
@@ -2570,16 +2804,26 @@ impl ArchiveContainer for ZiprContainer {
                 if meta.is_dir {
                     return Ok(());
                 }
-                if meta.chunk_indices.len() == 1 {
-                    let desc = &self.dir.chunks[meta.chunk_indices[0] as usize];
-                    if desc.raw_len as u64 == meta.size && desc.blake3 != meta.file_blake3 {
+                if meta.chunk_indices.is_empty() {
+                    if self.content_mac(&[]) != meta.file_blake3 {
                         return Err(ZiprError::ChecksumMismatch {
                             entry: meta.path.clone(),
                             expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
                             actual: "mismatch".into(),
                         });
                     }
-                } else if !meta.chunk_indices.is_empty() {
+                } else if meta.chunk_indices.len() == 1
+                    && self.dir.chunks[meta.chunk_indices[0] as usize].raw_len as u64 == meta.size
+                {
+                    let desc = &self.dir.chunks[meta.chunk_indices[0] as usize];
+                    if desc.blake3 != meta.file_blake3 {
+                        return Err(ZiprError::ChecksumMismatch {
+                            entry: meta.path.clone(),
+                            expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                            actual: "mismatch".into(),
+                        });
+                    }
+                } else {
                     let mut rem = meta.size;
                     let mut hasher = self.file_hasher();
                     for &cidx in &meta.chunk_indices {
@@ -2590,6 +2834,7 @@ impl ArchiveContainer for ZiprContainer {
                             cidx,
                             v1_key.as_ref(),
                             false,
+                            chunk_max_raw,
                             zstd_dec,
                             scratch,
                         )?;
@@ -2602,6 +2847,14 @@ impl ArchiveContainer for ZiprContainer {
                         {
                             self.source.advise_dontneed(off, desc.packed_len as usize);
                         }
+                    }
+                    if rem > 0 {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "zipR entry '{}' truncated: expected {} bytes, got {}",
+                            meta.path,
+                            meta.size,
+                            meta.size - rem
+                        )));
                     }
                     if *hasher.finalize().as_bytes() != meta.file_blake3 {
                         return Err(ZiprError::ChecksumMismatch {
@@ -2657,7 +2910,28 @@ impl ArchiveContainer for ZiprContainer {
         let meta_size = usize::try_from(meta.size)
             .map_err(|_| ZiprError::CorruptHeader("zipR entry size exceeds address space".into()))?;
         let limit = max_bytes.unwrap_or(meta_size).min(meta_size);
+        let mut total_avail = 0u64;
+        for &cidx in &meta.chunk_indices {
+            let desc = self
+                .dir
+                .chunks
+                .get(cidx as usize)
+                .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
+            total_avail = total_avail.saturating_add(desc.raw_len as u64);
+        }
+        if total_avail < limit as u64 {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                meta.path, limit, total_avail
+            )));
+        }
+        let verify_full = limit == meta_size;
         let mut out = Vec::with_capacity(limit.min(64 * 1024 * 1024));
+        let mut file_hasher = if verify_full {
+            Some(self.file_hasher())
+        } else {
+            None
+        };
         for &cidx in &meta.chunk_indices {
             if out.len() >= limit {
                 break;
@@ -2665,7 +2939,27 @@ impl ArchiveContainer for ZiprContainer {
             let chunk = self.decode_chunk(cidx, v1_key.as_ref())?;
             let remaining = limit - out.len();
             let take = remaining.min(chunk.len());
+            if let Some(h) = file_hasher.as_mut() {
+                h.update(&chunk[..take]);
+            }
             out.extend_from_slice(&chunk[..take]);
+        }
+        if out.len() != limit {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                meta.path,
+                limit,
+                out.len()
+            )));
+        }
+        if let Some(h) = file_hasher
+            && *h.finalize().as_bytes() != meta.file_blake3
+        {
+            return Err(ZiprError::ChecksumMismatch {
+                entry: meta.path.clone(),
+                expected: if self.is_v2 { "blake3-keyed" } else { "blake3" }.into(),
+                actual: "mismatch".into(),
+            });
         }
         Ok(out)
     }
@@ -2708,7 +3002,23 @@ impl ArchiveContainer for ZiprContainer {
         };
 
         let guard = BombGuard::new(*limits);
+        let chunk_max_raw = bomb_chunk_limit(limits);
         guard.record_file()?;
+        let mut total_avail = 0u64;
+        for &cidx in &meta.chunk_indices {
+            let desc = self
+                .dir
+                .chunks
+                .get(cidx as usize)
+                .ok_or_else(|| ZiprError::EntryNotFound(meta.path.clone()))?;
+            total_avail = total_avail.saturating_add(desc.raw_len as u64);
+        }
+        if total_avail < meta.size {
+            return Err(ZiprError::CorruptHeader(format!(
+                "zipR entry '{}' truncated: expected {} bytes, got {}",
+                meta.path, meta.size, total_avail
+            )));
+        }
         let packed_size = if limits.max_compression_ratio.is_some()
             && meta.size >= limits.ratio_check_min_bytes
         {
@@ -2729,7 +3039,32 @@ impl ArchiveContainer for ZiprContainer {
             if written >= meta.size {
                 break;
             }
-            self.decode_chunk_into(cidx, v1_key.as_ref(), true, &mut zstd_dec, &mut scratch)?;
+            if let Some(desc) = self.dir.chunks.get(cidx as usize) {
+                if (desc.raw_len as usize) > chunk_max_raw {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "extraction bomb limit exceeded: zipR chunk #{cidx} raw_len {} > max {chunk_max_raw}",
+                        desc.raw_len
+                    )));
+                }
+                check_oversized_chunk_ratio(limits, cidx, desc, meta.size)?;
+                if limits.max_compression_ratio.is_some()
+                    && (desc.raw_len as u64) >= limits.ratio_check_min_bytes
+                {
+                    guard.check_ratio(
+                        &format!("chunk#{cidx}"),
+                        desc.raw_len as u64,
+                        desc.packed_len as u64,
+                    )?;
+                }
+            }
+            self.decode_chunk_into(
+                cidx,
+                v1_key.as_ref(),
+                true,
+                chunk_max_raw,
+                &mut zstd_dec,
+                &mut scratch,
+            )?;
             let remaining = meta.size - written;
             let take = remaining.min(scratch.len() as u64) as usize;
             let slice = &scratch[..take];
@@ -2818,6 +3153,7 @@ impl ArchiveContainer for ZiprContainer {
         let skipped = AtomicU64::new(0);
         let files_extracted = AtomicU64::new(0);
         let bomb_guard = BombGuard::new(options.bomb_limits);
+        let chunk_max_raw = bomb_chunk_limit(&options.bomb_limits);
 
         // Pre-decode chunks referenced by >1 file ONCE in parallel (bounded to 32 MiB so low-RAM
         // devices stay flat), eliminating redundant decompression + BLAKE3 hashing on deduped archives.
@@ -2851,12 +3187,23 @@ impl ArchiveContainer for ZiprContainer {
                 .map_init(
                     || self.new_zstd_decompressor(),
                     |zstd_dec, &cidx| {
-                        let raw_cap = self.dir.chunks[cidx as usize].raw_len as usize;
+                        let desc = &self.dir.chunks[cidx as usize];
+                        if options.bomb_limits.max_compression_ratio.is_some()
+                            && (desc.raw_len as u64) >= options.bomb_limits.ratio_check_min_bytes
+                        {
+                            bomb_guard.check_ratio(
+                                &format!("chunk#{cidx}"),
+                                desc.raw_len as u64,
+                                desc.packed_len as u64,
+                            )?;
+                        }
+                        let raw_cap = desc.raw_len as usize;
                         let mut buf = Vec::with_capacity(raw_cap.min(256 * 1024));
                         self.decode_chunk_into(
                             cidx,
                             v1_key.as_ref(),
                             options.verify_checksums,
+                            chunk_max_raw,
                             zstd_dec,
                             &mut buf,
                         )?;
@@ -2887,22 +3234,39 @@ impl ArchiveContainer for ZiprContainer {
                 .get(entry.id as usize)
                 .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
 
-            if options.verify_checksums {
-                let mut total_avail = 0u64;
-                for &cidx in &meta.chunk_indices {
-                    let desc = self
-                        .dir
-                        .chunks
-                        .get(cidx as usize)
-                        .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
-                    total_avail = total_avail.saturating_add(desc.raw_len as u64);
-                }
+            let guard_limits = bomb_guard.limits();
+            let mut total_avail = 0u64;
+            for &cidx in &meta.chunk_indices {
+                let desc = self
+                    .dir
+                    .chunks
+                    .get(cidx as usize)
+                    .ok_or_else(|| ZiprError::EntryNotFound(entry.path.clone()))?;
                 if total_avail < meta.size {
-                    return Err(ZiprError::CorruptHeader(format!(
-                        "zipR entry '{}' truncated: expected {} bytes, got {}",
-                        entry.path, meta.size, total_avail
-                    )));
+                    if (desc.raw_len as usize) > chunk_max_raw {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "extraction bomb limit exceeded: zipR chunk #{cidx} raw_len {} > max {chunk_max_raw}",
+                            desc.raw_len
+                        )));
+                    }
+                    check_oversized_chunk_ratio(&guard_limits, cidx, desc, meta.size)?;
+                    if guard_limits.max_compression_ratio.is_some()
+                        && (desc.raw_len as u64) >= guard_limits.ratio_check_min_bytes
+                    {
+                        bomb_guard.check_ratio(
+                            &format!("chunk#{cidx}"),
+                            desc.raw_len as u64,
+                            desc.packed_len as u64,
+                        )?;
+                    }
                 }
+                total_avail = total_avail.saturating_add(desc.raw_len as u64);
+            }
+            if options.verify_checksums && total_avail < meta.size {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "zipR entry '{}' truncated: expected {} bytes, got {}",
+                    entry.path, meta.size, total_avail
+                )));
             }
 
             let req_mode = if options.preserve_permissions {
@@ -2911,23 +3275,24 @@ impl ArchiveContainer for ZiprContainer {
                 None
             };
             // Pre-check expansion ratio before opening any destination file so bomb entries leave 0 files.
-            let guard_limits = bomb_guard.limits();
             if guard_limits.max_compression_ratio.is_some()
                 && meta.size >= guard_limits.ratio_check_min_bytes
             {
                 let unique_packed = self.entry_unique_packed_size(meta);
                 bomb_guard.check_ratio(&entry.path, meta.size, unique_packed)?;
             }
-            #[cfg_attr(not(unix), allow(unused_variables))]
             let Some(opened) =
-                open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
+                open_target_for_policy_atomic(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
+            // Declare `temp_guard` before `f` so unwinding closes the file handle
+            // before unlinking any staged temp file (required on Windows).
+            let temp_guard = opened.temp_guard;
             let mut f = opened.file;
             let opened_path = opened.path;
-            #[cfg_attr(not(unix), allow(unused_variables))]
+            #[cfg(unix)]
             let needs_fchmod = opened.needs_fchmod;
             let created_new = opened.created_new;
 
@@ -2966,6 +3331,13 @@ impl ArchiveContainer for ZiprContainer {
                             return Err(ZiprError::CorruptHeader("zipR chunk truncated".into()));
                         }
                         let raw_slice = &bytes[start..end];
+                        if raw_slice.len() > chunk_max_raw || raw_slice.len() != desc.raw_len as usize {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "zipR Store chunk #{cidx} length {} invalid for declared raw_len {} (limit {chunk_max_raw})",
+                                raw_slice.len(),
+                                desc.raw_len
+                            )));
+                        }
                         if options.verify_checksums && self.content_mac(raw_slice) != desc.blake3 {
                             return Err(ZiprError::ChecksumMismatch {
                                 entry: format!("chunk#{cidx}"),
@@ -2981,6 +3353,7 @@ impl ArchiveContainer for ZiprContainer {
                             cidx,
                             v1_key.as_ref(),
                             options.verify_checksums,
+                            chunk_max_raw,
                             zstd_dec,
                             dec_scratch,
                         )?;
@@ -3054,6 +3427,7 @@ impl ArchiveContainer for ZiprContainer {
                                             cidx,
                                             v1_key.as_ref(),
                                             false,
+                                            chunk_max_raw,
                                             local_zstd,
                                             &mut out,
                                         )?;
@@ -3088,10 +3462,18 @@ impl ArchiveContainer for ZiprContainer {
                                             "zipR chunk truncated".into(),
                                         ));
                                     }
+                                    let slice = &bytes[start..end];
+                                    if slice.len() > chunk_max_raw || slice.len() != desc.raw_len as usize {
+                                        return Err(ZiprError::CorruptHeader(format!(
+                                            "zipR Store chunk #{cidx} length {} invalid for declared raw_len {} (limit {chunk_max_raw})",
+                                            slice.len(),
+                                            desc.raw_len
+                                        )));
+                                    }
                                     if large_archive {
                                         release_range = Some((start, desc.packed_len as usize));
                                     }
-                                    &bytes[start..end]
+                                    slice
                                 };
                                 let take = rem.min(chunk_slice.len() as u64) as usize;
                                 if let Some(h) = hasher.as_mut() {
@@ -3136,15 +3518,24 @@ impl ArchiveContainer for ZiprContainer {
                                         "zipR chunk truncated".into(),
                                     ));
                                 }
+                                let slice = &bytes[start..end];
+                                if slice.len() > chunk_max_raw || slice.len() != desc.raw_len as usize {
+                                    return Err(ZiprError::CorruptHeader(format!(
+                                        "zipR Store chunk #{cidx} length {} invalid for declared raw_len {} (limit {chunk_max_raw})",
+                                        slice.len(),
+                                        desc.raw_len
+                                    )));
+                                }
                                 if large_archive {
                                     release_range = Some((start, desc.packed_len as usize));
                                 }
-                                &bytes[start..end]
+                                slice
                             } else {
                                 self.decode_chunk_into(
                                     cidx,
                                     v1_key.as_ref(),
                                     false,
+                                    chunk_max_raw,
                                     zstd_dec,
                                     dec_scratch,
                                 )?;
@@ -3181,7 +3572,6 @@ impl ArchiveContainer for ZiprContainer {
                             )));
                         }
                         if let Some(h) = hasher
-                            && !meta.chunk_indices.is_empty()
                             && *h.finalize().as_bytes() != meta.file_blake3
                         {
                             return Err(ZiprError::ChecksumMismatch {
@@ -3210,6 +3600,9 @@ impl ArchiveContainer for ZiprContainer {
                 set_file_permissions_safe(&f, mode);
             }
             set_file_mtime_safe(&f, entry.modified_unix);
+            if let Some(guard) = temp_guard {
+                guard.commit(f, false)?;
+            }
 
             let done_b = processed_bytes.fetch_add(written_total, Ordering::Relaxed) + written_total;
             let done_f = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4005,5 +4398,551 @@ mod tests {
         assert_eq!(empty_c.archive_size(), Some(empty_bytes.len() as u64));
         assert_eq!(empty_c.stats().total_packed, empty_bytes.len() as u64);
         assert_eq!(empty_c.verify_all(None).unwrap(), (0, 0));
+    }
+
+    fn build_raw_v1_zipr(packed_dir: &[u8], payload: &[u8], entry_count: u64) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(HEADER_SIZE + payload.len() + packed_dir.len() + FOOTER_SIZE);
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..6].copy_from_slice(ZIPR_HEADER_MAGIC);
+        header[6] = FLAG_BINARY_DIR;
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let dir_offset = out.len() as u64;
+        let dir_len = packed_dir.len() as u64;
+        let dir_hash = blake3_hash(packed_dir);
+        out.extend_from_slice(packed_dir);
+        let mut footer = [0u8; FOOTER_SIZE];
+        footer[0..6].copy_from_slice(ZIPR_FOOTER_MAGIC);
+        footer[8..16].copy_from_slice(&dir_offset.to_le_bytes());
+        footer[16..24].copy_from_slice(&dir_len.to_le_bytes());
+        footer[24..32].copy_from_slice(&entry_count.to_le_bytes());
+        footer[32..64].copy_from_slice(&dir_hash);
+        out.extend_from_slice(&footer);
+        out
+    }
+
+    fn build_custom_v1_zipr(dir: &ZiprDirectory, payload: &[u8]) -> Vec<u8> {
+        let dir_bin = encode_binary_dir(dir).unwrap();
+        let packed_dir = compress_bytes(CodecId::Zstd, &dir_bin, 3).unwrap();
+        build_raw_v1_zipr(&packed_dir, payload, dir.entries.len() as u64)
+    }
+
+    fn zstd_zeros(len: usize) -> Vec<u8> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        let zeros = vec![0u8; 64 * 1024];
+        let mut rem = len;
+        while rem > 0 {
+            let take = rem.min(zeros.len());
+            enc.write_all(&zeros[..take]).unwrap();
+            rem -= take;
+        }
+        enc.finish().unwrap()
+    }
+
+    fn assert_no_temp_files(dir: &Path) {
+        for item in fs::read_dir(dir).unwrap() {
+            let name = item.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".zipr-tmp-"),
+                "stray temp file left behind: {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dir_zstd_bomb_rejected_on_open_and_fast_read() {
+        let packed_dir = zstd_zeros(MAX_ZIPR_DIR_BYTES + 1024 * 1024);
+        let archive = build_raw_v1_zipr(&packed_dir, &[], 0);
+        let src = ArchiveSource::from_bytes("dirbomb.zipr", archive);
+
+        let err_open = match ZiprContainer::open(src.clone()) {
+            Ok(_) => panic!("expected dir bomb open to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err_open, ZiprError::CorruptHeader(_)),
+            "expected CorruptHeader on open, got {err_open:?}"
+        );
+
+        let err_fast = ZiprContainer::read_single_entry_fast(&src, "a", None, None).unwrap_err();
+        assert!(
+            matches!(err_fast, ZiprError::CorruptHeader(_)),
+            "expected CorruptHeader on fast read, got {err_fast:?}"
+        );
+    }
+
+    #[test]
+    fn chunk_raw_len_bomb_rejected_before_decode() {
+        let tmp = unique_temp_dir("chunk_raw_len_bomb");
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1) raw_len above MAX_ZIPR_CHUNK_RAW_LEN is rejected on open and fast read.
+        let tiny_zstd = compress_bytes(CodecId::Zstd, &[0u8; 64], 3).unwrap();
+        let oversized_dir = ZiprDirectory {
+            chunks: vec![ZiprChunkDesc {
+                blake3: [0u8; 32],
+                offset: HEADER_SIZE as u64,
+                packed_len: tiny_zstd.len() as u32,
+                raw_len: (MAX_ZIPR_CHUNK_RAW_LEN + 1024) as u32,
+                codec: CodecId::Zstd,
+                encrypted: false,
+                nonce: [0u8; 24],
+                uses_dict: false,
+            }],
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "a".into(),
+                is_dir: false,
+                size: 1,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: blake3_hash(&[0u8]),
+                chunk_indices: vec![0],
+            }],
+            zstd_dict: None,
+        };
+        let oversized_src = ArchiveSource::from_bytes(
+            "oversized.zipr",
+            build_custom_v1_zipr(&oversized_dir, &tiny_zstd),
+        );
+        assert!(matches!(
+            ZiprContainer::open(oversized_src.clone()),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&oversized_src, "a", None, Some(8)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // 2) Sub-cap raw_len (16 MiB) for a 1-byte entry is rejected under --max-bytes 1.
+        let bomb_raw = 16 * 1024 * 1024usize;
+        let bomb_packed = zstd_zeros(bomb_raw);
+        let mut h = blake3::Hasher::new();
+        let zeros = vec![0u8; 64 * 1024];
+        let mut rem = bomb_raw;
+        while rem > 0 {
+            let take = rem.min(zeros.len());
+            h.update(&zeros[..take]);
+            rem -= take;
+        }
+        let bomb_dir = ZiprDirectory {
+            chunks: vec![ZiprChunkDesc {
+                blake3: *h.finalize().as_bytes(),
+                offset: HEADER_SIZE as u64,
+                packed_len: bomb_packed.len() as u32,
+                raw_len: bomb_raw as u32,
+                codec: CodecId::Zstd,
+                encrypted: false,
+                nonce: [0u8; 24],
+                uses_dict: false,
+            }],
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "a".into(),
+                is_dir: false,
+                size: 1,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: blake3_hash(&[0u8]),
+                chunk_indices: vec![0],
+            }],
+            zstd_dict: None,
+        };
+        let c = ZiprContainer::open(ArchiveSource::from_bytes(
+            "chunkbomb.zipr",
+            build_custom_v1_zipr(&bomb_dir, &bomb_packed),
+        ))
+        .unwrap();
+        let strict = BombLimits {
+            max_total_bytes: Some(1),
+            max_compression_ratio: Some(250.0),
+            ..Default::default()
+        };
+        assert!(
+            c.verify_all_with_limits(None, &strict)
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+        let mut streamed = Vec::new();
+        assert!(
+            c.write_entry_to(0, None, &strict, None, &mut streamed)
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+        assert!(streamed.is_empty());
+
+        let out_dir = tmp.join("out");
+        let mut ext_opts = ExtractOptions::new(&out_dir);
+        ext_opts.bomb_limits = strict;
+        assert!(
+            c.extract_to(&ext_opts, None)
+                .unwrap_err()
+                .to_string()
+                .contains("bomb limit")
+        );
+        assert!(!out_dir.join("a").exists());
+
+        // Also rejected when only max_compression_ratio is set (no max_total_bytes).
+        let ratio_only = BombLimits {
+            max_total_bytes: None,
+            max_compression_ratio: Some(250.0),
+            ..Default::default()
+        };
+        assert!(
+            c.verify_all_with_limits(None, &ratio_only)
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        let mut ratio_streamed = Vec::new();
+        assert!(
+            c.write_entry_to(0, None, &ratio_only, None, &mut ratio_streamed)
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        let mut ratio_ext = ExtractOptions::new(&out_dir);
+        ratio_ext.bomb_limits = ratio_only;
+        assert!(
+            c.extract_to(&ratio_ext, None)
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        let chunkbomb_src = ArchiveSource::from_bytes(
+            "chunkbomb_fast.zipr",
+            build_custom_v1_zipr(&bomb_dir, &bomb_packed),
+        );
+        assert!(
+            ZiprContainer::read_single_entry_fast(&chunkbomb_src, "a", None, Some(8))
+                .unwrap_err()
+                .to_string()
+                .contains("decompression bomb")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn integrity_and_truncation_enforced_across_all_readers() {
+        let tmp = unique_temp_dir("integrity_all");
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1) integrity.zipr: chunk "AAAA" (raw_len=4), entry size=2, wrong file_blake3=blake3("BB").
+        let int_dir = ZiprDirectory {
+            chunks: vec![ZiprChunkDesc {
+                blake3: blake3_hash(b"AAAA"),
+                offset: HEADER_SIZE as u64,
+                packed_len: 4,
+                raw_len: 4,
+                codec: CodecId::Store,
+                encrypted: false,
+                nonce: [0u8; 24],
+                uses_dict: false,
+            }],
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "a".into(),
+                is_dir: false,
+                size: 2,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: blake3_hash(b"BB"),
+                chunk_indices: vec![0],
+            }],
+            zstd_dict: None,
+        };
+        let int_src =
+            ArchiveSource::from_bytes("integrity.zipr", build_custom_v1_zipr(&int_dir, b"AAAA"));
+        let int_c = ZiprContainer::open(int_src.clone()).unwrap();
+        assert!(matches!(
+            int_c.verify_all(None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            int_c.extract_to(&ExtractOptions::new(tmp.join("int")), None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        let mut out = Vec::new();
+        assert!(matches!(
+            int_c.write_entry_to(0, None, &BombLimits::default(), None, &mut out),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            int_c.read_entry_bytes(0, None, None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            int_c.read_entry_bytes(0, None, Some(8)),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&int_src, "a", None, Some(8)),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+
+        // 2) Prefix hash match (file_blake3=blake3("AA")) succeeds across all readers.
+        let mut ok_dir = int_dir;
+        ok_dir.entries[0].file_blake3 = blake3_hash(b"AA");
+        let ok_src =
+            ArchiveSource::from_bytes("integrity_ok.zipr", build_custom_v1_zipr(&ok_dir, b"AAAA"));
+        let ok_c = ZiprContainer::open(ok_src.clone()).unwrap();
+        assert_eq!(ok_c.verify_all(None).unwrap(), (1, 2));
+        assert_eq!(ok_c.read_entry_bytes(0, None, Some(8)).unwrap(), b"AA");
+        let (_, fast_ok) = ZiprContainer::read_single_entry_fast(&ok_src, "a", None, Some(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fast_ok, b"AA");
+        let mut ok_stream = Vec::new();
+        assert_eq!(
+            ok_c.write_entry_to(0, None, &BombLimits::default(), None, &mut ok_stream)
+                .unwrap(),
+            2
+        );
+        assert_eq!(ok_stream, b"AA");
+
+        // 3) truncated.zipr: chunk "AA" (raw_len=2), entry declares size=5.
+        let trunc_dir = ZiprDirectory {
+            chunks: vec![ZiprChunkDesc {
+                blake3: blake3_hash(b"AA"),
+                offset: HEADER_SIZE as u64,
+                packed_len: 2,
+                raw_len: 2,
+                codec: CodecId::Store,
+                encrypted: false,
+                nonce: [0u8; 24],
+                uses_dict: false,
+            }],
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "a".into(),
+                is_dir: false,
+                size: 5,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: blake3_hash(b"AAAAA"),
+                chunk_indices: vec![0],
+            }],
+            zstd_dict: None,
+        };
+        let trunc_src =
+            ArchiveSource::from_bytes("truncated.zipr", build_custom_v1_zipr(&trunc_dir, b"AA"));
+        let trunc_c = ZiprContainer::open(trunc_src.clone()).unwrap();
+        assert!(matches!(
+            trunc_c.verify_all(None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            trunc_c.extract_to(&ExtractOptions::new(tmp.join("trunc")), None),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        let mut trunc_out = Vec::new();
+        assert!(matches!(
+            trunc_c.write_entry_to(0, None, &BombLimits::default(), None, &mut trunc_out),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(trunc_out.is_empty());
+        assert!(matches!(
+            trunc_c.read_entry_bytes(0, None, Some(99)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&trunc_src, "a", None, Some(99)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // 4) Empty entry with forged file_blake3 must fail across all readers.
+        let empty_dir = ZiprDirectory {
+            chunks: Vec::new(),
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "e".into(),
+                is_dir: false,
+                size: 0,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: [0xAA; 32],
+                chunk_indices: Vec::new(),
+            }],
+            zstd_dict: None,
+        };
+        let empty_src =
+            ArchiveSource::from_bytes("bad_empty.zipr", build_custom_v1_zipr(&empty_dir, &[]));
+        let empty_c = ZiprContainer::open(empty_src.clone()).unwrap();
+        assert!(matches!(
+            empty_c.verify_all(None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            empty_c.extract_to(&ExtractOptions::new(tmp.join("empty")), None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        let mut empty_out = Vec::new();
+        assert!(matches!(
+            empty_c.write_entry_to(0, None, &BombLimits::default(), None, &mut empty_out),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            empty_c.read_entry_bytes(0, None, None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(matches!(
+            ZiprContainer::read_single_entry_fast(&empty_src, "e", None, None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_writers_preserve_existing_dest_on_error() {
+        let tmp = unique_temp_dir("atomic_writer");
+        fs::create_dir_all(&tmp).unwrap();
+        let src_ok = tmp.join("a.bin");
+        fs::write(&src_ok, vec![0x42u8; 200_000]).unwrap();
+        let src_missing = tmp.join("does_not_exist.bin");
+        let dest = tmp.join("existing.zipr");
+        let sentinel = b"old archive contents must survive\n";
+        fs::write(&dest, sentinel).unwrap();
+
+        assert!(
+            write_zipr_archive_streaming(
+                &dest,
+                &[
+                    ZiprPackSource {
+                        source_path: src_ok,
+                        vfs_path: "a.bin".into(),
+                        is_dir: false,
+                        modified_unix: None,
+                        permissions: None,
+                        size_hint: None,
+                    },
+                    ZiprPackSource {
+                        source_path: src_missing,
+                        vfs_path: "missing.bin".into(),
+                        is_dir: false,
+                        modified_unix: None,
+                        permissions: None,
+                        size_hint: None,
+                    },
+                ],
+                &ZiprPackOptions::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        assert_no_temp_files(&tmp);
+
+        // Failing write_zipr_archive must also leave existing dest untouched.
+        let bad_opts = ZiprPackOptions {
+            password: Some("pw".into()),
+            kdf_m_cost_kib: 512 * 1024,
+            ..Default::default()
+        };
+        assert!(
+            write_zipr_archive(
+                &dest,
+                &[ZiprInputFile {
+                    vfs_path: "x.txt".into(),
+                    is_dir: false,
+                    modified_unix: None,
+                    permissions: None,
+                    data: b"new".to_vec(),
+                }],
+                &bad_opts,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        assert_no_temp_files(&tmp);
+
+        // Valid write_zipr_archive atomically replaces dest and leaves no temp file.
+        write_zipr_archive(
+            &dest,
+            &[ZiprInputFile {
+                vfs_path: "x.txt".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: b"new archive payload".to_vec(),
+            }],
+            &ZiprPackOptions::default(),
+        )
+        .unwrap();
+        let c = ZiprContainer::open(ArchiveSource::from_bytes("existing.zipr", fs::read(&dest).unwrap()))
+            .unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), b"new archive payload");
+        assert_no_temp_files(&tmp);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_overwrite_preserves_existing_target_on_chunk_mac_failure() {
+        let tmp = unique_temp_dir("atomic_overwrite");
+        let out_dir = tmp.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("a.txt");
+        let original = b"PRECIOUS ORIGINAL DATA";
+        fs::write(&target, original).unwrap();
+
+        // desc.blake3 == meta.file_blake3 passes preliminary check; payload fails chunk MAC.
+        let bad_dir = ZiprDirectory {
+            chunks: vec![ZiprChunkDesc {
+                blake3: blake3_hash(b"hello"),
+                offset: HEADER_SIZE as u64,
+                packed_len: 5,
+                raw_len: 5,
+                codec: CodecId::Store,
+                encrypted: false,
+                nonce: [0u8; 24],
+                uses_dict: false,
+            }],
+            entries: vec![ZiprEntryMeta {
+                id: 0,
+                path: "a.txt".into(),
+                is_dir: false,
+                size: 5,
+                modified_unix: None,
+                permissions: None,
+                file_blake3: blake3_hash(b"hello"),
+                chunk_indices: vec![0],
+            }],
+            zstd_dict: None,
+        };
+        let bad_c = ZiprContainer::open(ArchiveSource::from_bytes(
+            "overwrite.zipr",
+            build_custom_v1_zipr(&bad_dir, b"heXlo"),
+        ))
+        .unwrap();
+        let mut opts = ExtractOptions::new(&out_dir);
+        opts.conflict = ConflictPolicy::Overwrite;
+        assert!(matches!(
+            bad_c.extract_to(&opts, None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_no_temp_files(&out_dir);
+
+        // Valid overwrite atomically replaces target and leaves no temp file.
+        let ok_bytes = encode_zipr_bytes(
+            &[ZiprInputFile {
+                vfs_path: "a.txt".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: None,
+                data: b"hello".to_vec(),
+            }],
+            &ZiprPackOptions::default(),
+        )
+        .unwrap();
+        let ok_c = ZiprContainer::open(ArchiveSource::from_bytes("ok.zipr", ok_bytes)).unwrap();
+        ok_c.extract_to(&opts, None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        assert_no_temp_files(&out_dir);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

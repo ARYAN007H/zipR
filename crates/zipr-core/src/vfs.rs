@@ -671,30 +671,32 @@ pub trait ArchiveContainer: Send + Sync {
             }
 
             bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
-            #[cfg_attr(not(unix), allow(unused_variables))]
-            let Some(mut opened) =
-                open_target_for_policy_checked(target_ref, options.conflict, req_mode)?
+            let Some(opened) =
+                open_target_for_policy_atomic(target_ref, options.conflict, req_mode)?
             else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
+            // Declare `temp_guard` before `target_file` so unwinding closes the file
+            // handle before attempting to unlink the temporary file (required on Windows).
+            let temp_guard = opened.temp_guard;
+            let mut target_file = opened.file;
+            let opened_path = opened.path;
+            let created_new = opened.created_new;
+            #[cfg(unix)]
+            let needs_fchmod = opened.needs_fchmod;
             if let Err(err) = (|| -> Result<()> {
                 bomb_guard.record_file()?;
                 bomb_guard.record_bytes(data.len() as u64)?;
-                std::io::Write::write_all(&mut opened.file, &data)?;
+                std::io::Write::write_all(&mut target_file, &data)?;
                 Ok(())
             })() {
-                let created_new = opened.created_new;
-                let opened_path = opened.path;
-                drop(opened.file);
+                drop(target_file);
                 if created_new {
                     let _ = fs::remove_file(&opened_path);
                 }
                 return Err(err);
             }
-            let target_file = opened.file;
-            #[cfg(unix)]
-            let needs_fchmod = opened.needs_fchmod;
             #[cfg(unix)]
             if needs_fchmod
                 && let Some(mode) = req_mode
@@ -702,6 +704,9 @@ pub trait ArchiveContainer: Send + Sync {
                 set_file_permissions_safe(&target_file, mode);
             }
             set_file_mtime_safe(&target_file, entry.modified_unix);
+            if let Some(guard) = temp_guard {
+                guard.commit(target_file, false)?;
+            }
 
             let done_b = processed_bytes.fetch_add(data.len() as u64, Ordering::Relaxed)
                 + data.len() as u64;
@@ -940,6 +945,180 @@ pub fn open_target_for_policy_checked(
                 io::ErrorKind::AlreadyExists,
                 format!("exhausted rename candidates for {}", target.display()),
             )))
+        }
+    }
+}
+
+/// RAII guard for a sibling temporary file created in the destination's parent directory.
+/// On drop without calling [`Self::commit`], the temporary file is unlinked so any
+/// pre-existing destination remains untouched.
+#[derive(Debug)]
+pub struct AtomicTempGuard {
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicTempGuard {
+    /// Returns the path of the staging temporary file.
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// Optionally fsyncs `file`, closes it, re-verifies that `target` is neither a symlink
+    /// nor a directory, and atomically renames the staged file over `target`.
+    pub fn commit(mut self, file: File, sync: bool) -> Result<()> {
+        if sync {
+            file.sync_all()?;
+        }
+        // Close the open handle before renaming (required on Windows).
+        drop(file);
+        match fs::symlink_metadata(&self.target_path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                return Err(ZiprError::PathTraversal(self.target_path.clone()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ZiprError::Io(e)),
+        }
+        fs::rename(&self.temp_path, &self.target_path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicTempGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+/// Creates a uniquely named temporary file (`create_new(true)`) in `target`'s parent
+/// directory for atomic write+rename replacement. Rejects pre-existing symlinks or
+/// directories at `target` and non-directory parents.
+///
+/// Returns `(file, guard, needs_fchmod)`.
+pub fn create_atomic_temp_file(
+    target: &Path,
+    mode: Option<u32>,
+) -> Result<(File, AtomicTempGuard, bool)> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+            return Err(ZiprError::PathTraversal(target.to_path_buf()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ZiprError::Io(e)),
+    }
+
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::metadata(parent)?;
+    if !parent_meta.is_dir() {
+        return Err(ZiprError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination parent is not a directory: {}", parent.display()),
+        )));
+    }
+
+    let safe_mode = mode.map(|m| m & 0o777).unwrap_or(0);
+    for attempt in 0..256u32 {
+        let mut h = blake3::Hasher::new();
+        h.update(&std::process::id().to_le_bytes());
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        h.update(&seq.to_le_bytes());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        h.update(&nanos.to_le_bytes());
+        h.update(&attempt.to_le_bytes());
+        let stack_addr = std::ptr::addr_of!(attempt) as usize;
+        h.update(&stack_addr.to_le_bytes());
+        let digest = h.finalize();
+        let tag = u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("16 bytes"));
+        let candidate = parent.join(format!(".zipr-tmp-{tag:032x}"));
+        let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
+        match opts.open(&candidate) {
+            Ok(file) => {
+                let guard = AtomicTempGuard {
+                    temp_path: candidate,
+                    target_path: target.to_path_buf(),
+                    committed: false,
+                };
+                return Ok((file, guard, needs_fchmod));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ZiprError::Io(e)),
+        }
+    }
+    Err(ZiprError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "exhausted temporary file candidates for {}",
+            target.display()
+        ),
+    )))
+}
+
+/// Result of opening an extraction target with atomic staging when overwriting an existing file.
+#[derive(Debug)]
+pub struct AtomicTarget {
+    pub file: File,
+    pub path: PathBuf,
+    pub needs_fchmod: bool,
+    pub created_new: bool,
+    pub temp_guard: Option<AtomicTempGuard>,
+}
+
+/// Like [`open_target_for_policy_checked`], except that when `ConflictPolicy::Overwrite`
+/// encounters an existing regular file it stages writes into a sibling temporary file
+/// instead of truncating `target` in place. New files still use the direct `create_new` fast path.
+#[inline]
+pub fn open_target_for_policy_atomic(
+    target: &Path,
+    conflict: ConflictPolicy,
+    mode: Option<u32>,
+) -> Result<Option<AtomicTarget>> {
+    let safe_mode = mode.map(|m| m & 0o777).unwrap_or(0);
+    match conflict {
+        ConflictPolicy::Overwrite => {
+            let (opts, needs_fchmod) = make_create_new_opts(safe_mode);
+            match opts.open(target) {
+                Ok(file) => Ok(Some(AtomicTarget {
+                    file,
+                    path: target.to_path_buf(),
+                    needs_fchmod,
+                    created_new: true,
+                    temp_guard: None,
+                })),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let (file, guard, tmp_needs_fchmod) = create_atomic_temp_file(target, mode)?;
+                    Ok(Some(AtomicTarget {
+                        file,
+                        path: target.to_path_buf(),
+                        needs_fchmod: tmp_needs_fchmod,
+                        created_new: false,
+                        temp_guard: Some(guard),
+                    }))
+                }
+                Err(e) => Err(ZiprError::Io(e)),
+            }
+        }
+        ConflictPolicy::Skip | ConflictPolicy::Rename => {
+            Ok(open_target_for_policy_checked(target, conflict, mode)?.map(|o| AtomicTarget {
+                file: o.file,
+                path: o.path,
+                needs_fchmod: o.needs_fchmod,
+                created_new: o.created_new,
+                temp_guard: None,
+            }))
         }
     }
 }
@@ -1664,8 +1843,14 @@ pub fn has_unsafe_path_chars(s: &str) -> bool {
         c == '\0'
             || c < '\x20'
             || c == '\x7F'
-            || ('\u{202A}'..='\u{202E}').contains(&c)
-            || ('\u{2066}'..='\u{2069}').contains(&c)
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
     })
 }
 
@@ -2011,6 +2196,132 @@ pub fn read_to_end_capped<R: Read>(mut reader: R, max_bytes: Option<usize>) -> i
                 ));
             }
             Ok(buf)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyContainer {
+        entries: Vec<VfsEntry>,
+        payload: Vec<u8>,
+    }
+
+    impl ArchiveContainer for DummyContainer {
+        fn format(&self) -> FormatId {
+            FormatId::Zip
+        }
+
+        fn source_name(&self) -> &str {
+            "dummy"
+        }
+
+        fn entries(&self) -> &[VfsEntry] {
+            &self.entries
+        }
+
+        fn read_entry_bytes(
+            &self,
+            _entry_id: u64,
+            _password: Option<&str>,
+            _max_bytes: Option<usize>,
+        ) -> Result<Vec<u8>> {
+            Ok(self.payload.clone())
+        }
+    }
+
+    #[test]
+    fn has_unsafe_path_chars_rejects_all_bidi_controls() {
+        let dest = Path::new("/tmp/zipr_bidi_test");
+        let bidi_controls = [
+            '\u{061C}', // ALM
+            '\u{200E}', // LRM
+            '\u{200F}', // RLM
+            '\u{202A}', // LRE
+            '\u{202B}', // RLE
+            '\u{202C}', // PDF
+            '\u{202D}', // LRO
+            '\u{202E}', // RLO
+            '\u{2066}', // LRI
+            '\u{2067}', // RLI
+            '\u{2068}', // FSI
+            '\u{2069}', // PDI
+        ];
+        for ch in bidi_controls {
+            let name = format!("x_{ch}.txt");
+            assert!(
+                has_unsafe_path_chars(&name),
+                "expected U+{:04X} to be rejected",
+                ch as u32
+            );
+            assert!(
+                !is_clean_rel_vfs(&name),
+                "expected is_clean_rel_vfs to reject U+{:04X}",
+                ch as u32
+            );
+            assert!(
+                matches!(
+                    sanitize_extract_path(dest, &name),
+                    Err(ZiprError::PathTraversal(_))
+                ),
+                "expected sanitize_extract_path to block U+{:04X}",
+                ch as u32
+            );
+        }
+
+        for safe in ["dir/plain.txt", "مرحبا.txt", "日本語/café_🚀.txt"] {
+            assert!(!has_unsafe_path_chars(safe), "should allow {safe}");
+            assert!(sanitize_extract_path(dest, safe).is_ok(), "should allow {safe}");
+        }
+    }
+
+    #[test]
+    fn atomic_overwrite_preserves_existing_file_on_failure_and_replaces_on_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.txt");
+        let original = b"PRECIOUS ORIGINAL DATA";
+        fs::write(&target, original).unwrap();
+
+        let new_data = b"replacement payload!".to_vec();
+        let mut entry = VfsEntry::from_raw_path(0, "target.txt", false);
+        entry.size = new_data.len() as u64;
+        entry.packed_size = new_data.len() as u64;
+        let container = DummyContainer {
+            entries: vec![entry],
+            payload: new_data.clone(),
+        };
+
+        // Failure after target staging (bomb limit exceeded in record_bytes) must leave original intact.
+        let mut fail_opts = ExtractOptions::new(tmp.path());
+        fail_opts.conflict = ConflictPolicy::Overwrite;
+        fail_opts.bomb_limits = BombLimits {
+            max_total_bytes: Some(4),
+            ..Default::default()
+        };
+        assert!(container.extract_to(&fail_opts, None).is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        for item in fs::read_dir(tmp.path()).unwrap() {
+            let name = item.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".zipr-tmp-"),
+                "stray temp file left behind: {name:?}"
+            );
+        }
+
+        // Successful overwrite atomically replaces the destination and leaves no temp file.
+        let mut ok_opts = ExtractOptions::new(tmp.path());
+        ok_opts.conflict = ConflictPolicy::Overwrite;
+        let summary = container.extract_to(&ok_opts, None).unwrap();
+        assert_eq!(summary.files_extracted, 1);
+        assert_eq!(fs::read(&target).unwrap(), new_data);
+        for item in fs::read_dir(tmp.path()).unwrap() {
+            let name = item.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".zipr-tmp-"),
+                "stray temp file left behind: {name:?}"
+            );
         }
     }
 }
