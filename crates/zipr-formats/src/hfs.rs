@@ -59,6 +59,69 @@ struct ForkData {
 struct HfsFileSpec {
     extents: Vec<ExtentDesc>,
     logical_size: u64,
+    packed_size: u64,
+}
+
+fn unique_range_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let (mut cur_start, mut cur_end) = ranges[0];
+    for (s, e) in ranges.into_iter().skip(1) {
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            total = total.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
+        }
+    }
+    total.saturating_add(cur_end.saturating_sub(cur_start))
+}
+
+fn compute_hfs_packed_size(
+    logical_size: u64,
+    extents: &[ExtentDesc],
+    block_size: u64,
+    total_blocks: u64,
+    image_len: u64,
+) -> u64 {
+    let mut remaining = logical_size;
+    let mut phys_ranges = Vec::new();
+    for ext in extents {
+        if remaining == 0 {
+            break;
+        }
+        if ext.block_count == 0 {
+            continue;
+        }
+        let start_blk = u64::from(ext.start_block);
+        let blk_cnt = u64::from(ext.block_count);
+        let Some(end_block) = start_blk.checked_add(blk_cnt) else {
+            break;
+        };
+        if end_block > total_blocks {
+            break;
+        }
+        let Some(byte_off) = start_blk.checked_mul(block_size) else {
+            break;
+        };
+        let Some(ext_bytes) = blk_cnt.checked_mul(block_size) else {
+            break;
+        };
+        if byte_off >= image_len {
+            break;
+        }
+        let take = ext_bytes.min(remaining);
+        let end = byte_off.saturating_add(take).min(image_len);
+        if end > byte_off {
+            phys_ranges.push((byte_off, end));
+        }
+        remaining = remaining.saturating_sub(take);
+    }
+    unique_range_bytes(phys_ranges).min(image_len)
 }
 
 #[derive(Debug, Clone)]
@@ -101,11 +164,12 @@ impl HfsContainer {
         out: &mut dyn Write,
         guard: &BombGuard,
         cancel: &AtomicBool,
+        max_bytes: Option<u64>,
     ) -> Result<u64> {
         let bytes = self.source.as_bytes();
-        let mut remaining = spec.logical_size;
+        let mut remaining = max_bytes.map_or(spec.logical_size, |cap| spec.logical_size.min(cap));
         let mut written = 0u64;
-        let packed = spec.logical_size.max(1);
+        let packed = spec.packed_size;
 
         for ext in &spec.extents {
             if remaining == 0 {
@@ -208,35 +272,11 @@ impl ArchiveContainer for HfsContainer {
             });
         }
 
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
-        }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = rem.min(data.len());
-                if take > 0 {
-                    self.buf.extend_from_slice(&data[..take]);
-                }
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
-            cap: cap_u64 as usize,
-        };
-        let guard = BombGuard::new(BombLimits {
-            max_compression_ratio: None,
-            ..Default::default()
-        });
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(1024 * 1024));
+        let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
-        self.stream_spec(spec, &entry.path, &mut sink, &guard, &cancel)?;
-        Ok(sink.buf)
+        self.stream_spec(spec, &entry.path, &mut buf, &guard, &cancel, Some(cap_u64))?;
+        Ok(buf)
     }
 
     fn write_entry_to(
@@ -265,7 +305,7 @@ impl ArchiveContainer for HfsContainer {
         }
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
-        self.stream_spec(spec, &entry.path, out, &guard, cancel)
+        self.stream_spec(spec, &entry.path, out, &guard, cancel, None)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -279,7 +319,14 @@ impl ArchiveContainer for HfsContainer {
             }
             if let Some(spec) = self.specs.get(idx).and_then(|o| o.as_ref()) {
                 guard.record_file()?;
-                let n = self.stream_spec(spec, &entry.path, &mut io::sink(), &guard, &cancel)?;
+                let n = self.stream_spec(
+                    spec,
+                    &entry.path,
+                    &mut io::sink(),
+                    &guard,
+                    &cancel,
+                    None,
+                )?;
                 files += 1;
                 total = total.checked_add(n).ok_or_else(|| ZiprError::Codec {
                     codec: "HFS+".into(),
@@ -344,6 +391,7 @@ impl ArchiveContainer for HfsContainer {
                         &mut writer,
                         &bomb_guard,
                         &options.cancel_flag,
+                        None,
                     )
                 } else {
                     Ok(0)
@@ -783,7 +831,7 @@ fn parse_hfs(
                     REC_FOLDER if data.len() >= 88 => {
                         let folder_id = read_u32_be(data, 8)?;
                         let mod_date = read_u32_be(data, 16)?;
-                        let mode_raw = read_u16_be(data, 48)?;
+                        let mode_raw = read_u16_be(data, 42)?;
                         let mode = (mode_raw != 0).then_some(u32::from(mode_raw));
                         if folder_id != HFS_ROOT_FOLDER_ID && !name.is_empty() {
                             folder_parents.insert(folder_id, (parent_id, name.clone()));
@@ -801,18 +849,31 @@ fn parse_hfs(
                     REC_FILE if data.len() >= 168 => {
                         let file_id = read_u32_be(data, 8)?;
                         let mod_date = read_u32_be(data, 16)?;
-                        let mode_raw = read_u16_be(data, 48)?;
-                        let finder_type = &data[56..60];
-                        let finder_creator = &data[60..64];
+                        let mode_raw = read_u16_be(data, 42)?;
+                        let finder_type = &data[48..52];
+                        let finder_creator = &data[52..56];
                         let is_symlink = (mode_raw & 0o170000) == 0o120000
                             || (finder_type == b"slnk" && finder_creator == b"rhap");
                         let mode = (mode_raw != 0).then_some(u32::from(mode_raw));
                         let data_fork = parse_fork_data(data, 88)?;
                         if !name.is_empty() {
-                            let extents = if is_symlink {
-                                Vec::new()
+                            let file_spec = if is_symlink {
+                                None
                             } else {
-                                collect_all_extents(file_id, &data_fork, &overflow_map)
+                                let extents =
+                                    collect_all_extents(file_id, &data_fork, &overflow_map);
+                                let packed_size = compute_hfs_packed_size(
+                                    data_fork.logical_size,
+                                    &extents,
+                                    bs_u64,
+                                    total_blocks,
+                                    bytes.len() as u64,
+                                );
+                                Some(HfsFileSpec {
+                                    extents,
+                                    logical_size: data_fork.logical_size,
+                                    packed_size,
+                                })
                             };
                             raw_nodes.push(RawNode {
                                 parent_id,
@@ -821,10 +882,7 @@ fn parse_hfs(
                                 is_symlink,
                                 mode,
                                 mtime: hfs_time_to_unix(mod_date),
-                                file_spec: (!is_symlink).then_some(HfsFileSpec {
-                                    extents,
-                                    logical_size: data_fork.logical_size,
-                                }),
+                                file_spec,
                             });
                         }
                     }
@@ -867,7 +925,7 @@ fn parse_hfs(
         entry.modified_unix = node.mtime;
         if let Some(ref s) = node.file_spec {
             entry.size = s.logical_size;
-            entry.packed_size = s.logical_size;
+            entry.packed_size = s.packed_size;
             entry.codec = CodecId::Store;
         }
         entries.push(entry);
@@ -915,7 +973,7 @@ mod tests {
         body[0..2].copy_from_slice(&REC_FOLDER.to_be_bytes());
         body[8..12].copy_from_slice(&folder_id.to_be_bytes());
         body[16..20].copy_from_slice(&((1_700_000_000 + HFS_EPOCH_OFFSET_SECS) as u32).to_be_bytes());
-        body[48..50].copy_from_slice(&0o040755u16.to_be_bytes());
+        body[42..44].copy_from_slice(&0o040755u16.to_be_bytes());
         r.extend_from_slice(&body);
         r
     }
@@ -935,10 +993,10 @@ mod tests {
         body[8..12].copy_from_slice(&file_id.to_be_bytes());
         body[16..20].copy_from_slice(&((1_700_000_000 + HFS_EPOCH_OFFSET_SECS) as u32).to_be_bytes());
         let mode = if is_symlink { 0o120777u16 } else { 0o100644u16 };
-        body[48..50].copy_from_slice(&mode.to_be_bytes());
+        body[42..44].copy_from_slice(&mode.to_be_bytes());
         if is_symlink {
-            body[56..60].copy_from_slice(b"slnk");
-            body[60..64].copy_from_slice(b"rhap");
+            body[48..52].copy_from_slice(b"slnk");
+            body[52..56].copy_from_slice(b"rhap");
         }
         // Data fork at 88
         body[88..96].copy_from_slice(&logical_size.to_be_bytes());
@@ -1002,8 +1060,12 @@ mod tests {
 
         let c = HfsContainer::open(ArchiveSource::from_bytes("test.hfs", img)).unwrap();
         assert_eq!(c.entries().len(), 3);
+        let dir = c.entries().iter().find(|e| e.path == "docs").unwrap();
         let file = c.entries().iter().find(|e| e.path == "docs/readme.txt").unwrap();
         let sym = c.entries().iter().find(|e| e.path == "docs/evil_link").unwrap();
+        assert_eq!(dir.permissions, Some(0o040755));
+        assert_eq!(file.permissions, Some(0o100644));
+        assert_eq!(sym.permissions, Some(0o120777));
         assert!(sym.is_symlink);
         assert_eq!(c.read_entry_bytes(file.id, None, None).unwrap(), payload);
         assert_eq!(c.verify_all(None).unwrap(), (1, payload.len() as u64));
@@ -1038,5 +1100,231 @@ mod tests {
         vh[288..292].copy_from_slice(&2u32.to_be_bytes());
         vh[292..296].copy_from_slice(&2u32.to_be_bytes());
         assert!(HfsContainer::open(ArchiveSource::from_bytes("cycle.hfsx", img)).is_err());
+    }
+
+    #[test]
+    fn hfs_tn1150_offsets_detect_symlinks_and_preserve_modes() {
+        let block_size = 4096usize;
+        let total_blocks = 4u32;
+        let mut img = vec![0u8; block_size * total_blocks as usize];
+        let payload = b"regular";
+        img[block_size..block_size + payload.len()].copy_from_slice(payload);
+
+        let make_custom_file = |parent_id: u32,
+                                file_id: u32,
+                                name: &str,
+                                mode: u16,
+                                file_type: &[u8; 4],
+                                file_creator: &[u8; 4]|
+         -> Vec<u8> {
+            let mut r = make_catalog_key(parent_id, name);
+            let mut body = vec![0u8; 248];
+            body[0..2].copy_from_slice(&REC_FILE.to_be_bytes());
+            body[8..12].copy_from_slice(&file_id.to_be_bytes());
+            body[42..44].copy_from_slice(&mode.to_be_bytes());
+            body[48..52].copy_from_slice(file_type);
+            body[52..56].copy_from_slice(file_creator);
+            body[88..96].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+            body[100..104].copy_from_slice(&1u32.to_be_bytes());
+            body[104..108].copy_from_slice(&1u32.to_be_bytes());
+            body[108..112].copy_from_slice(&1u32.to_be_bytes());
+            r.extend_from_slice(&body);
+            r
+        };
+
+        // Folder with fileMode = 0o040755 at 42..44 and non-zero windowBounds.top at 48..50.
+        let mut folder_rec = make_folder_rec(HFS_ROOT_FOLDER_ID, 10, "dir");
+        let folder_body_off = folder_rec.len() - 88;
+        folder_rec[folder_body_off + 48..folder_body_off + 50]
+            .copy_from_slice(&0o004777u16.to_be_bytes());
+
+        let node0 = build_btree_header_node(4096, 1, 2);
+        let node1 = build_leaf_node(
+            4096,
+            &[
+                folder_rec,
+                // Symlink detected solely via BSD fileMode 0o120777 at 42..44.
+                make_custom_file(10, 11, "mode_sym", 0o120777, b"TEXT", b"ttxt"),
+                // Symlink detected solely via Finder fileType/fileCreator at 48..56.
+                make_custom_file(10, 12, "finder_sym", 0, b"slnk", b"rhap"),
+                // Regular file whose fileType starts with "sl" (0x736C) keeps mode 0o100644.
+                make_custom_file(10, 13, "not_sym_sl", 0o100644, b"slnk", b"xxxx"),
+                // Regular file whose fileType starts with 0xA000 (S_IFLNK) is not a symlink.
+                make_custom_file(
+                    10,
+                    14,
+                    "not_sym_mode",
+                    0o100644,
+                    &[0xA0, 0x00, 0x00, 0x00],
+                    b"ttxt",
+                ),
+            ],
+        );
+        img[block_size * 2..block_size * 3].copy_from_slice(&node0);
+        img[block_size * 3..block_size * 4].copy_from_slice(&node1);
+
+        let vh = &mut img[HFS_VH_OFFSET..HFS_VH_OFFSET + HFS_VH_SIZE];
+        vh[0..2].copy_from_slice(HFS_SIG_PLUS);
+        vh[40..44].copy_from_slice(&(block_size as u32).to_be_bytes());
+        vh[44..48].copy_from_slice(&total_blocks.to_be_bytes());
+        vh[272..280].copy_from_slice(&8192u64.to_be_bytes());
+        vh[284..288].copy_from_slice(&2u32.to_be_bytes());
+        vh[288..292].copy_from_slice(&2u32.to_be_bytes());
+        vh[292..296].copy_from_slice(&2u32.to_be_bytes());
+
+        let c = HfsContainer::open(ArchiveSource::from_bytes("tn1150.hfs", img)).unwrap();
+        let dir = c.entries().iter().find(|e| e.path == "dir").unwrap();
+        let mode_sym = c.entries().iter().find(|e| e.path == "dir/mode_sym").unwrap();
+        let finder_sym = c.entries().iter().find(|e| e.path == "dir/finder_sym").unwrap();
+        let not_sym_sl = c.entries().iter().find(|e| e.path == "dir/not_sym_sl").unwrap();
+        let not_sym_mode = c.entries().iter().find(|e| e.path == "dir/not_sym_mode").unwrap();
+
+        assert_eq!(dir.permissions, Some(0o040755));
+        assert!(mode_sym.is_symlink);
+        assert_eq!(mode_sym.permissions, Some(0o120777));
+        assert!(finder_sym.is_symlink);
+        assert_eq!(finder_sym.permissions, None);
+        assert!(!not_sym_sl.is_symlink);
+        assert_eq!(not_sym_sl.permissions, Some(0o100644));
+        assert!(!not_sym_mode.is_symlink);
+        assert_eq!(not_sym_mode.permissions, Some(0o100644));
+        assert!(c.read_entry_bytes(mode_sym.id, None, None).unwrap().is_empty());
+        assert!(c.read_entry_bytes(finder_sym.id, None, None).unwrap().is_empty());
+        assert_eq!(c.read_entry_bytes(not_sym_sl.id, None, None).unwrap(), payload);
+        assert_eq!(c.read_entry_bytes(not_sym_mode.id, None, None).unwrap(), payload);
+    }
+
+    #[test]
+    fn hfs_repeated_extents_trigger_bomb_guard() {
+        let block_size = 131_072usize;
+        let total_blocks = 4u32;
+        let mut img = vec![0u8; block_size * total_blocks as usize];
+
+        // Block 1 holds the single 128 KiB payload block repeated 264 times (33 MiB, 264x).
+        img[block_size..block_size * 2].fill(0x42);
+
+        // Block 2 holds the Extents Overflow B-Tree with 32 records * 8 extents = 256 extents.
+        let mut ext_recs = Vec::with_capacity(32);
+        for rec_idx in 0u32..32 {
+            let mut rec = vec![0u8; 12 + 64];
+            rec[0..2].copy_from_slice(&10u16.to_be_bytes());
+            rec[2] = 0; // data fork
+            rec[4..8].copy_from_slice(&11u32.to_be_bytes());
+            rec[8..12].copy_from_slice(&(8 + rec_idx * 8).to_be_bytes());
+            for i in 0..8usize {
+                let eo = 12 + i * 8;
+                rec[eo..eo + 4].copy_from_slice(&1u32.to_be_bytes());
+                rec[eo + 4..eo + 8].copy_from_slice(&1u32.to_be_bytes());
+            }
+            ext_recs.push(rec);
+        }
+        let ext_node0 = build_btree_header_node(4096, 1, 2);
+        let ext_node1 = build_leaf_node(4096, &ext_recs);
+        img[block_size * 2..block_size * 2 + 4096].copy_from_slice(&ext_node0);
+        img[block_size * 2 + 4096..block_size * 2 + 8192].copy_from_slice(&ext_node1);
+
+        // Block 3 holds the Catalog B-Tree with the single file (8 inline + 256 overflow extents).
+        let repeat_blocks = 264u32;
+        let logical_size = u64::from(repeat_blocks) * block_size as u64;
+        let mut file_rec = make_catalog_key(HFS_ROOT_FOLDER_ID, "bomb.bin");
+        let mut body = vec![0u8; 248];
+        body[0..2].copy_from_slice(&REC_FILE.to_be_bytes());
+        body[8..12].copy_from_slice(&11u32.to_be_bytes());
+        body[42..44].copy_from_slice(&0o100644u16.to_be_bytes());
+        body[88..96].copy_from_slice(&logical_size.to_be_bytes());
+        body[100..104].copy_from_slice(&repeat_blocks.to_be_bytes());
+        for i in 0..8usize {
+            let eo = 104 + i * 8;
+            body[eo..eo + 4].copy_from_slice(&1u32.to_be_bytes());
+            body[eo + 4..eo + 8].copy_from_slice(&1u32.to_be_bytes());
+        }
+        file_rec.extend_from_slice(&body);
+        let cat_node0 = build_btree_header_node(4096, 1, 2);
+        let cat_node1 = build_leaf_node(4096, &[file_rec]);
+        img[block_size * 3..block_size * 3 + 4096].copy_from_slice(&cat_node0);
+        img[block_size * 3 + 4096..block_size * 3 + 8192].copy_from_slice(&cat_node1);
+
+        let vh = &mut img[HFS_VH_OFFSET..HFS_VH_OFFSET + HFS_VH_SIZE];
+        vh[0..2].copy_from_slice(HFS_SIG_PLUS);
+        vh[40..44].copy_from_slice(&(block_size as u32).to_be_bytes());
+        vh[44..48].copy_from_slice(&total_blocks.to_be_bytes());
+        // Extents overflow fork at 192: 8192 bytes in block 2.
+        vh[192..200].copy_from_slice(&8192u64.to_be_bytes());
+        vh[204..208].copy_from_slice(&1u32.to_be_bytes());
+        vh[208..212].copy_from_slice(&2u32.to_be_bytes());
+        vh[212..216].copy_from_slice(&1u32.to_be_bytes());
+        // Catalog fork at 272: 8192 bytes in block 3.
+        vh[272..280].copy_from_slice(&8192u64.to_be_bytes());
+        vh[284..288].copy_from_slice(&1u32.to_be_bytes());
+        vh[288..292].copy_from_slice(&3u32.to_be_bytes());
+        vh[292..296].copy_from_slice(&1u32.to_be_bytes());
+
+        let c = HfsContainer::open(ArchiveSource::from_bytes("bomb.hfs", img)).unwrap();
+        let bomb = c.entries().iter().find(|e| e.path == "bomb.bin").unwrap();
+        assert_eq!(bomb.size, logical_size);
+        assert_eq!(bomb.packed_size, block_size as u64);
+
+        let err = c.verify_all(None).unwrap_err();
+        assert!(err.to_string().contains("bomb"), "unexpected error: {err}");
+
+        let err = c
+            .write_entry_to(bomb.id, None, &BombLimits::default(), None, &mut io::sink())
+            .unwrap_err();
+        assert!(err.to_string().contains("bomb"), "unexpected error: {err}");
+
+        let err = c.read_entry_bytes(bomb.id, None, None).unwrap_err();
+        assert!(err.to_string().contains("bomb"), "unexpected error: {err}");
+
+        let preview = c.read_entry_bytes(bomb.id, None, Some(16)).unwrap();
+        assert_eq!(preview, vec![0x42u8; 16]);
+    }
+
+    #[test]
+    fn hfs_read_entry_bytes_stops_at_max_bytes() {
+        let block_size = 4096usize;
+        let total_blocks = 4u32;
+        let mut img = vec![0u8; block_size * total_blocks as usize];
+        let prefix = b"0123456789ABCDEF";
+        img[block_size..block_size + prefix.len()].copy_from_slice(prefix);
+
+        let mut file_rec = make_catalog_key(HFS_ROOT_FOLDER_ID, "partial.bin");
+        let mut body = vec![0u8; 248];
+        body[0..2].copy_from_slice(&REC_FILE.to_be_bytes());
+        body[8..12].copy_from_slice(&11u32.to_be_bytes());
+        body[42..44].copy_from_slice(&0o100644u16.to_be_bytes());
+        body[88..96].copy_from_slice(&8192u64.to_be_bytes());
+        body[100..104].copy_from_slice(&2u32.to_be_bytes());
+        // Extent 0: valid block 1 (4096 bytes).
+        body[104..108].copy_from_slice(&1u32.to_be_bytes());
+        body[108..112].copy_from_slice(&1u32.to_be_bytes());
+        // Extent 1: out-of-bounds trailing block 999 (must never be read for cap <= 4096).
+        body[112..116].copy_from_slice(&999u32.to_be_bytes());
+        body[116..120].copy_from_slice(&1u32.to_be_bytes());
+        file_rec.extend_from_slice(&body);
+
+        let node0 = build_btree_header_node(4096, 1, 2);
+        let node1 = build_leaf_node(4096, &[file_rec]);
+        img[block_size * 2..block_size * 3].copy_from_slice(&node0);
+        img[block_size * 3..block_size * 4].copy_from_slice(&node1);
+
+        let vh = &mut img[HFS_VH_OFFSET..HFS_VH_OFFSET + HFS_VH_SIZE];
+        vh[0..2].copy_from_slice(HFS_SIG_PLUS);
+        vh[40..44].copy_from_slice(&(block_size as u32).to_be_bytes());
+        vh[44..48].copy_from_slice(&total_blocks.to_be_bytes());
+        vh[272..280].copy_from_slice(&8192u64.to_be_bytes());
+        vh[284..288].copy_from_slice(&2u32.to_be_bytes());
+        vh[288..292].copy_from_slice(&2u32.to_be_bytes());
+        vh[292..296].copy_from_slice(&2u32.to_be_bytes());
+
+        let c = HfsContainer::open(ArchiveSource::from_bytes("partial.hfs", img)).unwrap();
+        let entry = c.entries().iter().find(|e| e.path == "partial.bin").unwrap();
+        assert_eq!(entry.size, 8192);
+        assert_eq!(entry.packed_size, 4096);
+
+        assert!(c.read_entry_bytes(entry.id, None, Some(0)).unwrap().is_empty());
+        assert_eq!(c.read_entry_bytes(entry.id, None, Some(16)).unwrap(), prefix);
+        assert_eq!(c.read_entry_bytes(entry.id, None, Some(4096)).unwrap().len(), 4096);
+        assert!(c.read_entry_bytes(entry.id, None, Some(4097)).is_err());
+        assert!(c.read_entry_bytes(entry.id, None, None).is_err());
     }
 }
