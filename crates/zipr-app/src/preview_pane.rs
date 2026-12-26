@@ -9,6 +9,31 @@ use zipr_core::{PreviewKind, VfsEntry, format_hex_lines, human_size};
 
 use crate::theme::ZiprPalette;
 
+/// Maximum single-line byte length passed to `syntect` regex highlighting.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
+const MAX_HIGHLIGHT_LINES: usize = 500;
+
+/// Returns whether a line is short enough to pass safely through `syntect`.
+#[inline]
+pub fn should_highlight_line(line: &str) -> bool {
+    line.len() <= MAX_HIGHLIGHT_LINE_BYTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightCacheKey {
+    pub mount_generation: u64,
+    pub entry_id: u64,
+    pub preview_generation: u64,
+    pub preview_len: usize,
+}
+
+#[derive(Clone)]
+pub struct CachedHighlights {
+    pub key: HighlightCacheKey,
+    pub text: SharedString,
+    pub runs: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+}
+
 pub struct SyntaxHighlightEngine {
     ps: SyntaxSet,
     theme: Theme,
@@ -46,7 +71,12 @@ impl SyntaxHighlightEngine {
         let mut full = String::with_capacity(text.len());
         let mut runs = Vec::new();
 
-        for line in text.lines().take(500) {
+        for line in text.lines().take(MAX_HIGHLIGHT_LINES) {
+            if !should_highlight_line(line) {
+                full.push_str(line);
+                full.push('\n');
+                continue;
+            }
             let line_with_nl = format!("{line}\n");
             if let Ok(segments) = h.highlight_line(&line_with_nl, &self.ps) {
                 for (style, seg) in segments {
@@ -79,6 +109,7 @@ impl SyntaxHighlightEngine {
 pub fn render_preview_panel(
     entry: Option<&VfsEntry>,
     preview: Option<&PreviewKind>,
+    cached_highlights: Option<&CachedHighlights>,
     highlighter: &SyntaxHighlightEngine,
     on_dive_nested: impl Fn(&VfsEntry, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -111,7 +142,12 @@ pub fn render_preview_panel(
             line_count,
             truncated,
         }) => {
-            let (full, runs) = highlighter.highlight_runs(language, text);
+            let (full, runs) = if let Some(cached) = cached_highlights {
+                (cached.text.clone(), cached.runs.clone())
+            } else {
+                let (raw, runs) = highlighter.highlight_runs(language, text);
+                (SharedString::from(raw), runs)
+            };
             div()
                 .flex()
                 .flex_col()
@@ -131,7 +167,7 @@ pub fn render_preview_panel(
                     div()
                         .text_xs()
                         .text_color(ZiprPalette::text_primary())
-                        .child(StyledText::new(SharedString::from(full)).with_highlights(runs)),
+                        .child(StyledText::new(full).with_highlights(runs)),
                 )
                 .into_any_element()
         }
@@ -247,4 +283,44 @@ pub fn render_preview_panel(
 
     container = container.child(body);
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_line_length_guard_respects_limit_and_utf8() {
+        assert!(should_highlight_line(&"a".repeat(MAX_HIGHLIGHT_LINE_BYTES)));
+        assert!(!should_highlight_line(
+            &"a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1)
+        ));
+        assert!(should_highlight_line(
+            &"é".repeat(MAX_HIGHLIGHT_LINE_BYTES / 2)
+        ));
+        assert!(!should_highlight_line(
+            &"é".repeat(MAX_HIGHLIGHT_LINE_BYTES / 2 + 1)
+        ));
+    }
+
+    #[test]
+    fn highlight_runs_skips_lines_above_4kib_and_highlights_following_lines() {
+        let engine = SyntaxHighlightEngine::new();
+        let long_line = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 128);
+        let input = format!("{long_line}\nconst answer = 42;\n");
+        let (full, runs) = engine.highlight_runs("JavaScript", &input);
+
+        assert_eq!(full, input);
+        assert!(!runs.is_empty());
+        let long_end = long_line.len() + 1;
+        for (range, _) in &runs {
+            assert!(range.start <= range.end && range.end <= full.len());
+            assert!(full.is_char_boundary(range.start));
+            assert!(full.is_char_boundary(range.end));
+            assert!(
+                range.start >= long_end,
+                "expected long line bytes 0..{long_end} to skip syntect, got {range:?}"
+            );
+        }
+    }
 }
