@@ -33,7 +33,8 @@ pub const HUFF_TABLE_SIZE: usize = NC + DC + LDC + RC; // 404
 const LOW_DIST_REP_COUNT: u32 = 16;
 
 pub const MAX_FILTERS: usize = 1024;
-pub const MAX_FILTER_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const FILTER_WINDOW_MARGIN: usize = 4096;
+pub const MAX_FILTER_BLOCK_SIZE: usize = RAR29_WINDOW_SIZE - FILTER_WINDOW_MARGIN;
 const MAX_VM_DATA_SIZE: usize = 64 * 1024;
 const MAX_VM_GLOBAL_SIZE: usize = 8192;
 const MAX_PPMD_ALLOC_MB: usize = 128;
@@ -265,51 +266,54 @@ pub fn apply_rar3_rgb(data: &mut [u8], width: usize, pos_r: usize) -> Result<()>
     Ok(())
 }
 
-/// Apply RAR3 4-tap adaptive linear predictor audio filter (`VMSF_AUDIO`) in-place.
+/// Apply RAR3 3-tap adaptive linear predictor audio filter (`VMSF_AUDIO`) in-place.
+/// Matches UnRAR `rarvm.cpp` `ExecuteStandardFilter(VMSF_AUDIO)` (`K1..K3`, `D1..D3`, `Dif[7]`).
 pub fn apply_rar3_audio(data: &mut [u8], channels: usize) -> Result<()> {
-    let ch = channels.clamp(1, 32);
+    if channels == 0 || channels > 256 {
+        return Err(ZiprError::Codec {
+            codec: "RAR4-VM".into(),
+            message: format!("invalid RAR3 AUDIO channel count {channels}"),
+        });
+    }
     let len = data.len();
     if len == 0 {
         return Ok(());
     }
+    let ch = channels.min(len);
     let src = data.to_vec();
     let mut src_pos = 0usize;
     for cur_ch in 0..ch {
         let mut prev_byte = 0i32;
         let mut prev_delta = 0i32;
         let mut dif = [0i32; 7];
-        let mut d = [0i32; 5];
-        let mut k = [0i32; 5];
+        let mut d = [0i32; 3];
+        let mut k = [0i32; 3];
         let mut byte_count = 0usize;
         let mut j = cur_ch;
         while j < len {
-            let mut pch = 8i32 * prev_byte + k[0] * d[0] + k[1] * d[1] + k[2] * d[2] + k[3] * d[3] + k[4] * d[4];
+            d[2] = d[1];
+            d[1] = prev_delta - d[0];
+            d[0] = prev_delta;
+
+            let mut pch = 8i32 * prev_byte + k[0] * d[0] + k[1] * d[1] + k[2] * d[2];
             pch = (pch >> 3) & 0xFF;
             let cur_byte = src[src_pos] as i32;
             src_pos += 1;
             let ch_out = (pch - cur_byte) as u8;
             data[j] = ch_out;
 
-            let d_signed = (cur_byte as i8) as i32;
-            let cur_delta = ((ch_out as i8) as i32) - ((prev_byte as i8) as i32);
-            d[2] = prev_delta;
-            d[1] = cur_delta - prev_delta;
-            d[0] = cur_delta;
-            d[4] = d[3];
-            d[3] = d[2] - d[4];
-
-            dif[0] += d_signed.abs();
-            dif[1] += (d_signed - d[0]).abs();
-            dif[2] += (d_signed + d[0]).abs();
-            dif[3] += (d_signed - d[1]).abs();
-            dif[4] += (d_signed + d[1]).abs();
-            dif[5] += (d_signed - d[2]).abs();
-            dif[6] += (d_signed + d[2]).abs();
-
-            prev_delta = cur_delta;
+            prev_delta = (ch_out.wrapping_sub(prev_byte as u8) as i8) as i32;
             prev_byte = ch_out as i32;
 
-            byte_count += 1;
+            let d_err = ((cur_byte as i8) as i32) << 3;
+            dif[0] += d_err.abs();
+            dif[1] += (d_err - d[0]).abs();
+            dif[2] += (d_err + d[0]).abs();
+            dif[3] += (d_err - d[1]).abs();
+            dif[4] += (d_err + d[1]).abs();
+            dif[5] += (d_err - d[2]).abs();
+            dif[6] += (d_err + d[2]).abs();
+
             if (byte_count & 0x1F) == 0 {
                 let mut min_dif = dif[0];
                 let mut num_min = 0usize;
@@ -322,15 +326,16 @@ pub fn apply_rar3_audio(data: &mut [u8], channels: usize) -> Result<()> {
                     *slot = 0;
                 }
                 match num_min {
-                    1 => if k[0] >= -16 { k[0] -= 1; },
-                    2 => if k[0] < 16 { k[0] += 1; },
-                    3 => if k[1] >= -16 { k[1] -= 1; },
-                    4 => if k[1] < 16 { k[1] += 1; },
-                    5 => if k[2] >= -16 { k[2] -= 1; },
-                    6 => if k[2] < 16 { k[2] += 1; },
+                    1 if k[0] >= -16 => k[0] -= 1,
+                    2 if k[0] < 16 => k[0] += 1,
+                    3 if k[1] >= -16 => k[1] -= 1,
+                    4 if k[1] < 16 => k[1] += 1,
+                    5 if k[2] >= -16 => k[2] -= 1,
+                    6 if k[2] < 16 => k[2] += 1,
                     _ => {}
                 }
             }
+            byte_count += 1;
             j += ch;
         }
     }
@@ -369,7 +374,9 @@ pub fn apply_standard_filter(
         StandardFilter::E8E9 => apply_rar3_e8(buf, init_r[6], true),
         StandardFilter::Itanium => apply_rar3_itanium(buf, init_r[6]),
         StandardFilter::Delta => apply_rar3_delta(buf, init_r[0] as usize)?,
-        StandardFilter::Rgb => apply_rar3_rgb(buf, init_r[1] as usize, init_r[2] as usize)?,
+        StandardFilter::Rgb => {
+            apply_rar3_rgb(buf, init_r[0].wrapping_sub(3) as usize, init_r[1] as usize)?
+        }
         StandardFilter::Audio => apply_rar3_audio(buf, init_r[0] as usize)?,
         StandardFilter::Upcase => {
             let expanded = apply_rar3_upcase(buf);
@@ -388,7 +395,7 @@ struct FilterTemplate {
 #[derive(Debug, Clone)]
 struct QueuedFilter {
     kind: StandardFilter,
-    block_start: usize, // absolute offset inside circular window
+    abs_start: u64, // monotonic stream offset mapped into circular window via mask
     block_length: usize,
     init_r: [u32; 7],
 }
@@ -621,14 +628,20 @@ impl SubAllocator {
     }
 
     fn split_block(&mut self, ptr: u32, old_indx: usize, new_indx: usize) {
+        if old_indx <= new_indx {
+            return;
+        }
         let udiff = (self.indx2units[old_indx] - self.indx2units[new_indx]) as usize;
         let mut p = ptr + (self.indx2units[new_indx] as u32) * (UNIT_SIZE as u32);
         let i = self.units2indx[udiff - 1] as usize;
-        if self.indx2units[i] as usize != udiff {
-            let k = self.indx2units[i - 1] as u32;
-            self.push_node(i - 1, p);
-            p += k * (UNIT_SIZE as u32);
-            self.push_node(0, p);
+        if self.indx2units[i] as usize != udiff && i > 0 {
+            let prev_i = i - 1;
+            let k = self.indx2units[prev_i] as usize;
+            self.push_node(prev_i, p);
+            p += (k as u32) * (UNIT_SIZE as u32);
+            if let Some(rem) = udiff.checked_sub(k).filter(|&r| r > 0) {
+                self.push_node(self.units2indx[rem - 1] as usize, p);
+            }
         } else {
             self.push_node(i, p);
         }
@@ -873,7 +886,7 @@ impl RangeCoder {
         self.range = high_count.wrapping_sub(low_count).wrapping_mul(self.range);
     }
 
-    fn normalize(&mut self, br: &mut BitReader<'_>) {
+    fn normalize(&mut self, br: &mut BitReader<'_>) -> Result<()> {
         let mut steps = 0usize;
         while (self.low ^ self.low.wrapping_add(self.range)) < TOP
             || (self.range < BOT && {
@@ -881,15 +894,19 @@ impl RangeCoder {
                 true
             })
         {
-            let b = br.read_bits(8).unwrap_or(0);
+            let b = br.read_bits(8)?;
             self.code = (self.code << 8) | b;
             self.range <<= 8;
             self.low <<= 8;
             steps += 1;
             if steps > 16 {
-                break;
+                return Err(ZiprError::Codec {
+                    codec: "RAR4-PPMd".into(),
+                    message: "PPMd range coder stalled during normalize".into(),
+                });
             }
         }
+        Ok(())
     }
 }
 
@@ -1119,18 +1136,23 @@ impl PpmdModelH {
                 self.alloc.mem[stats as usize..stats as usize + 6].copy_from_slice(&tmp);
             }
         }
-        let mut sum_freq = 0u16;
         let f0 = self.alloc.get_u8(stats + 1).saturating_add(4);
         self.alloc.set_u8(stats + 1, f0);
-        let mut esc_freq = self.alloc.get_u16(ctx + 2).saturating_add(4);
-        let mut i = 1usize;
+        let mut esc_freq = self
+            .alloc
+            .get_u16(ctx + 2)
+            .saturating_add(4)
+            .saturating_sub(f0 as u16);
+        let adder = u16::from(self.order_fall != 0);
+        let f0_halved = ((f0 as u16 + adder) >> 1).max(1) as u8;
+        self.alloc.set_u8(stats + 1, f0_halved);
+        let mut sum_freq = f0_halved as u16;
         let mut live = 1usize;
-        sum_freq = sum_freq.saturating_add(f0 as u16);
-        while i < num_stats {
+        for i in 1..num_stats {
             let sp = stats + (i as u32) * 6;
             let f = self.alloc.get_u8(sp + 1);
             esc_freq = esc_freq.saturating_sub(f as u16);
-            let nf = (f + 1) >> 1;
+            let nf = ((f as u16 + adder) >> 1) as u8;
             if nf != 0 {
                 let dst = stats + (live as u32) * 6;
                 if dst != sp && self.alloc.check_ptr(sp, 6) && self.alloc.check_ptr(dst, 6) {
@@ -1139,27 +1161,52 @@ impl PpmdModelH {
                         .copy_within(sp as usize..sp as usize + 6, dst as usize);
                 }
                 self.alloc.set_u8(dst + 1, nf);
+                // Keep stats[1..live] in descending frequency order while preserving stats[0].
+                let mut pos = live;
+                while pos > 1 {
+                    let cur = stats + (pos as u32) * 6;
+                    let prev = cur - 6;
+                    if self.alloc.get_u8(prev + 1) >= nf {
+                        break;
+                    }
+                    if self.alloc.check_ptr(prev, 12) {
+                        let mut cur_tmp = [0u8; 6];
+                        cur_tmp.copy_from_slice(&self.alloc.mem[cur as usize..cur as usize + 6]);
+                        self.alloc
+                            .mem
+                            .copy_within(prev as usize..prev as usize + 6, cur as usize);
+                        self.alloc.mem[prev as usize..prev as usize + 6].copy_from_slice(&cur_tmp);
+                    }
+                    pos -= 1;
+                }
                 sum_freq = sum_freq.saturating_add(nf as u16);
                 live += 1;
+            } else {
+                esc_freq = esc_freq.saturating_add(1);
             }
-            i += 1;
         }
-        // Re-half f0
-        let f0_halved = ((f0 as u16 + 1) >> 1).max(1) as u8;
-        self.alloc.set_u8(stats + 1, f0_halved);
-        let new_sum = sum_freq - (f0 as u16) + (f0_halved as u16) + (esc_freq >> 1).max(1);
         self.alloc.set_u16(ctx, live as u16);
-        self.alloc.set_u16(ctx + 2, new_sum);
         if live == 1 {
             let sym = self.alloc.get_u8(stats);
-            let freq = self.alloc.get_u8(stats + 1).min(MAX_FREQ);
+            let mut freq = self.alloc.get_u8(stats + 1);
             let succ = self.alloc.get_u32(stats + 2);
+            let mut esc = esc_freq;
+            loop {
+                freq = freq.saturating_sub(freq >> 1);
+                esc >>= 1;
+                if esc <= 1 {
+                    break;
+                }
+            }
+            freq = freq.clamp(1, MAX_FREQ);
             self.alloc.free_units(stats, (old_ns + 1) >> 1);
             self.alloc.set_u8(ctx + 2, sym);
             self.alloc.set_u8(ctx + 3, freq);
             self.alloc.set_u32(ctx + 4, succ);
             self.found_state = ctx + 2;
         } else {
+            let esc_keep = esc_freq.saturating_sub(esc_freq >> 1).max(1);
+            self.alloc.set_u16(ctx + 2, sum_freq.saturating_add(esc_keep));
             let n_old = (old_ns + 1) >> 1;
             let n_new = (live + 1) >> 1;
             if n_old != n_new {
@@ -1170,7 +1217,7 @@ impl PpmdModelH {
         }
     }
 
-    fn decode_bin_symbol(&mut self, ctx: u32, br: &mut BitReader<'_>) {
+    fn decode_bin_symbol(&mut self, ctx: u32, br: &mut BitReader<'_>) -> Result<()> {
         let sym = self.alloc.get_u8(ctx + 2);
         let freq = self.alloc.get_u8(ctx + 3);
         let suffix = self.alloc.get_u32(ctx + 8);
@@ -1207,19 +1254,19 @@ impl PpmdModelH {
             self.prev_success = 0;
             self.found_state = 0;
         }
-        self.coder.normalize(br);
+        self.coder.normalize(br)
     }
 
-    fn decode_symbol1(&mut self, ctx: u32, br: &mut BitReader<'_>) -> bool {
+    fn decode_symbol1(&mut self, ctx: u32, br: &mut BitReader<'_>) -> Result<bool> {
         let num_stats = self.alloc.get_u16(ctx) as usize;
         if num_stats == 0 || num_stats > 256 {
-            return false;
+            return Ok(false);
         }
         let stats = self.alloc.get_u32(ctx + 4);
         let summ_freq = self.alloc.get_u16(ctx + 2) as u32;
         let count = self.coder.current_count(summ_freq);
         if count >= summ_freq {
-            return false;
+            return Ok(false);
         }
         let mut hi_cnt = self.alloc.get_u8(stats + 1) as u32;
         if count < hi_cnt {
@@ -1234,8 +1281,8 @@ impl PpmdModelH {
             if nf > MAX_FREQ {
                 self.rescale(ctx);
             }
-            self.coder.normalize(br);
-            return true;
+            self.coder.normalize(br)?;
+            return Ok(true);
         }
         self.prev_success = 0;
         for i in 1..num_stats {
@@ -1251,8 +1298,8 @@ impl PpmdModelH {
                 if nf > MAX_FREQ {
                     self.rescale(ctx);
                 }
-                self.coder.normalize(br);
-                return true;
+                self.coder.normalize(br)?;
+                return Ok(true);
             }
             hi_cnt = next_hi;
         }
@@ -1264,14 +1311,14 @@ impl PpmdModelH {
             self.char_mask[sym as usize] = self.esc_count;
         }
         self.found_state = 0;
-        self.coder.normalize(br);
-        true
+        self.coder.normalize(br)?;
+        Ok(true)
     }
 
-    fn decode_symbol2(&mut self, ctx: u32, br: &mut BitReader<'_>) -> bool {
+    fn decode_symbol2(&mut self, ctx: u32, br: &mut BitReader<'_>) -> Result<bool> {
         let num_stats = self.alloc.get_u16(ctx) as usize;
         if num_stats <= self.num_masked || num_stats > 256 {
-            return false;
+            return Ok(false);
         }
         let diff = num_stats - self.num_masked;
         let stats = self.alloc.get_u32(ctx + 4);
@@ -1336,12 +1383,12 @@ impl PpmdModelH {
                         self.esc_count = 1;
                     }
                     self.run_length = self.init_rl;
-                    self.coder.normalize(br);
-                    return true;
+                    self.coder.normalize(br)?;
+                    return Ok(true);
                 }
                 acc += f;
             }
-            return false;
+            return Ok(false);
         }
         self.coder.decode(hi_cnt, total);
         if see_i < 25 {
@@ -1352,8 +1399,8 @@ impl PpmdModelH {
             let sym = self.alloc.get_u8(sp);
             self.char_mask[sym as usize] = self.esc_count;
         }
-        self.coder.normalize(br);
-        true
+        self.coder.normalize(br)?;
+        Ok(true)
     }
 
     fn update_model(&mut self) {
@@ -1447,14 +1494,14 @@ impl PpmdModelH {
         }
         let ns = self.alloc.get_u16(self.min_context);
         if ns != 1 {
-            if !self.decode_symbol1(self.min_context, br) {
+            if !self.decode_symbol1(self.min_context, br)? {
                 return Err(ZiprError::Codec {
                     codec: "RAR4-PPMd".into(),
                     message: "corrupt PPMd symbol1 stream".into(),
                 });
             }
         } else {
-            self.decode_bin_symbol(self.min_context, br);
+            self.decode_bin_symbol(self.min_context, br)?;
         }
         let mut steps = 0usize;
         while self.found_state == 0 {
@@ -1479,7 +1526,7 @@ impl PpmdModelH {
                     break;
                 }
             }
-            if !self.decode_symbol2(self.min_context, br) {
+            if !self.decode_symbol2(self.min_context, br)? {
                 return Err(ZiprError::Codec {
                     codec: "RAR4-PPMd".into(),
                     message: "corrupt PPMd symbol2 stream".into(),
@@ -1507,6 +1554,8 @@ pub struct Rar29Decoder {
     window: Vec<u8>,
     unp_ptr: usize,
     wr_ptr: usize,
+    unp_stream_pos: u64,
+    wr_stream_pos: u64,
     written_file_size: u64,
     old_dist: [u32; 4],
     old_dist_ptr: usize,
@@ -1536,6 +1585,8 @@ impl Rar29Decoder {
             window: vec![0u8; RAR29_WINDOW_SIZE],
             unp_ptr: 0,
             wr_ptr: 0,
+            unp_stream_pos: 0,
+            wr_stream_pos: 0,
             written_file_size: 0,
             old_dist: [0; 4],
             old_dist_ptr: 0,
@@ -1563,6 +1614,8 @@ impl Rar29Decoder {
     pub fn reset_for_non_solid(&mut self) {
         self.unp_ptr = 0;
         self.wr_ptr = 0;
+        self.unp_stream_pos = 0;
+        self.wr_stream_pos = 0;
         self.written_file_size = 0;
         self.old_dist = [0; 4];
         self.old_dist_ptr = 0;
@@ -1587,6 +1640,9 @@ impl Rar29Decoder {
     pub fn push_stored_bytes(&mut self, data: &[u8]) {
         push_stored_bytes_to_window(&mut self.window, &mut self.unp_ptr, data);
         self.wr_ptr = self.unp_ptr;
+        self.unp_stream_pos = self.unp_stream_pos.wrapping_add(data.len() as u64);
+        self.wr_stream_pos = self.unp_stream_pos;
+        self.queued_filters.clear();
     }
 
     fn read_tables(&mut self, br: &mut BitReader<'_>) -> Result<()> {
@@ -1705,6 +1761,7 @@ impl Rar29Decoder {
             dst = (dst + 1) & RAR29_WINDOW_MASK;
         }
         self.unp_ptr = dst;
+        self.unp_stream_pos = self.unp_stream_pos.wrapping_add(length as u64);
     }
 
     fn read_vm_code_lz(&mut self, br: &mut BitReader<'_>) -> Result<()> {
@@ -1782,6 +1839,12 @@ impl Rar29Decoder {
         if (first_byte & 0x40) != 0 {
             block_start = block_start.saturating_add(258);
         }
+        if block_start >= RAR29_WINDOW_SIZE - FILTER_WINDOW_MARGIN {
+            return Err(ZiprError::Codec {
+                codec: "RAR4-VM".into(),
+                message: format!("VM filter block start {block_start} exceeds window margin"),
+            });
+        }
         let block_length = read_vm_data(&mut vbr)? as usize;
         if block_length > MAX_FILTER_BLOCK_SIZE {
             return Err(ZiprError::Codec {
@@ -1789,7 +1852,28 @@ impl Rar29Decoder {
                 message: format!("VM filter block length {block_length} exceeds safety limit"),
             });
         }
-        let abs_block_start = self.unp_ptr.wrapping_add(block_start) & RAR29_WINDOW_MASK;
+        let abs_start = self
+            .unp_stream_pos
+            .checked_add(block_start as u64)
+            .ok_or_else(|| ZiprError::Codec {
+                codec: "RAR4-VM".into(),
+                message: "VM filter block start offset overflow".into(),
+            })?;
+        abs_start
+            .checked_add(block_length as u64)
+            .ok_or_else(|| ZiprError::Codec {
+                codec: "RAR4-VM".into(),
+                message: "VM filter block end offset overflow".into(),
+            })?;
+        if let Some(prev) = self.queued_filters.last() {
+            let prev_end = prev.abs_start.saturating_add(prev.block_length as u64);
+            if abs_start < prev_end {
+                return Err(ZiprError::Codec {
+                    codec: "RAR4-VM".into(),
+                    message: "overlapping or out-of-order VM filter block".into(),
+                });
+            }
+        }
 
         let mut init_r = [0u32; 7];
         if (first_byte & 0x20) != 0 {
@@ -1851,11 +1935,33 @@ impl Rar29Decoder {
 
         self.queued_filters.push(QueuedFilter {
             kind,
-            block_start: abs_block_start,
+            abs_start,
             block_length,
             init_r,
         });
         Ok(())
+    }
+
+    fn emit_window_bytes(
+        &mut self,
+        count: usize,
+        remaining: &mut u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let to_emit = (count as u64).min(*remaining) as usize;
+        if to_emit == 0 {
+            return Ok(0);
+        }
+        let first = (RAR29_WINDOW_SIZE - self.wr_ptr).min(to_emit);
+        sink(&self.window[self.wr_ptr..self.wr_ptr + first])?;
+        if to_emit > first {
+            sink(&self.window[0..to_emit - first])?;
+        }
+        self.wr_stream_pos = self.wr_stream_pos.wrapping_add(to_emit as u64);
+        self.wr_ptr = (self.wr_stream_pos as usize) & RAR29_WINDOW_MASK;
+        self.written_file_size = self.written_file_size.saturating_add(to_emit as u64);
+        *remaining = remaining.saturating_sub(to_emit as u64);
+        Ok(to_emit)
     }
 
     fn flush_window(
@@ -1863,68 +1969,59 @@ impl Rar29Decoder {
         remaining: &mut u64,
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if self.wr_ptr == self.unp_ptr {
+        if self.wr_stream_pos == self.unp_stream_pos {
             return Ok(());
         }
         if self.queued_filters.is_empty() {
-            let dist = self.unp_ptr.wrapping_sub(self.wr_ptr) & RAR29_WINDOW_MASK;
-            let to_emit = (dist as u64).min(*remaining) as usize;
-            if to_emit == 0 {
-                return Ok(());
-            }
-            let first = (RAR29_WINDOW_SIZE - self.wr_ptr).min(to_emit);
-            sink(&self.window[self.wr_ptr..self.wr_ptr + first])?;
-            if to_emit > first {
-                sink(&self.window[0..to_emit - first])?;
-            }
-            self.wr_ptr = (self.wr_ptr + to_emit) & RAR29_WINDOW_MASK;
-            self.written_file_size = self.written_file_size.saturating_add(to_emit as u64);
-            *remaining = remaining.saturating_sub(to_emit as u64);
+            let dist = self.unp_stream_pos.saturating_sub(self.wr_stream_pos) as usize;
+            self.emit_window_bytes(dist, remaining, sink)?;
             return Ok(());
         }
 
-        // Process pending filters strictly in queue order when their window range is complete.
-        let mut i = 0usize;
-        while i < self.queued_filters.len() {
-            let flt = self.queued_filters[i].clone();
-            let avail = self.unp_ptr.wrapping_sub(self.wr_ptr) & RAR29_WINDOW_MASK;
-            let offset_from_wr = flt.block_start.wrapping_sub(self.wr_ptr) & RAR29_WINDOW_MASK;
+        // Process pending filters strictly in queue order using monotonic stream offsets.
+        while let Some(flt) = self.queued_filters.first().cloned() {
+            if flt.abs_start < self.wr_stream_pos {
+                return Err(ZiprError::Codec {
+                    codec: "RAR4-VM".into(),
+                    message: "VM filter block precedes window write pointer".into(),
+                });
+            }
+            let flt_end = flt
+                .abs_start
+                .checked_add(flt.block_length as u64)
+                .ok_or_else(|| ZiprError::Codec {
+                    codec: "RAR4-VM".into(),
+                    message: "VM filter block end offset overflow".into(),
+                })?;
+            let avail = self.unp_stream_pos.saturating_sub(self.wr_stream_pos);
             // Wait until the entire filter block has been decoded into the window.
-            if offset_from_wr > avail || offset_from_wr.saturating_add(flt.block_length) > avail {
-                // Flush safe prefix strictly before block_start.
-                let safe_prefix = offset_from_wr.min(avail);
-                if safe_prefix > 0 && offset_from_wr <= avail {
-                    let to_emit = (safe_prefix as u64).min(*remaining) as usize;
-                    if to_emit > 0 {
-                        let first = (RAR29_WINDOW_SIZE - self.wr_ptr).min(to_emit);
-                        sink(&self.window[self.wr_ptr..self.wr_ptr + first])?;
-                        if to_emit > first {
-                            sink(&self.window[0..to_emit - first])?;
-                        }
-                        self.wr_ptr = (self.wr_ptr + to_emit) & RAR29_WINDOW_MASK;
-                        self.written_file_size =
-                            self.written_file_size.saturating_add(to_emit as u64);
-                        *remaining = remaining.saturating_sub(to_emit as u64);
-                    }
+            if flt_end > self.unp_stream_pos {
+                let safe_prefix = flt
+                    .abs_start
+                    .saturating_sub(self.wr_stream_pos)
+                    .min(avail) as usize;
+                if safe_prefix > 0 {
+                    self.emit_window_bytes(safe_prefix, remaining, sink)?;
                 }
                 break;
             }
             // Emit any bytes strictly before this filter's start.
-            if offset_from_wr > 0 {
-                let to_emit = (offset_from_wr as u64).min(*remaining) as usize;
-                let first = (RAR29_WINDOW_SIZE - self.wr_ptr).min(to_emit);
-                sink(&self.window[self.wr_ptr..self.wr_ptr + first])?;
-                if to_emit > first {
-                    sink(&self.window[0..to_emit - first])?;
+            let prefix = (flt.abs_start - self.wr_stream_pos) as usize;
+            if prefix > 0 {
+                self.emit_window_bytes(prefix, remaining, sink)?;
+                if *remaining == 0 {
+                    break;
                 }
-                self.wr_ptr = (self.wr_ptr + to_emit) & RAR29_WINDOW_MASK;
-                self.written_file_size = self.written_file_size.saturating_add(to_emit as u64);
-                *remaining = remaining.saturating_sub(to_emit as u64);
             }
             // Copy block from circular window, apply safe built-in filter, emit result.
-            let mut block = Vec::with_capacity(flt.block_length);
-            let first = (RAR29_WINDOW_SIZE - flt.block_start).min(flt.block_length);
-            block.extend_from_slice(&self.window[flt.block_start..flt.block_start + first]);
+            let mut block = Vec::new();
+            block.try_reserve_exact(flt.block_length).map_err(|_| ZiprError::Codec {
+                codec: "RAR4-VM".into(),
+                message: format!("failed to reserve {} bytes for VM filter block", flt.block_length),
+            })?;
+            let start_idx = (flt.abs_start as usize) & RAR29_WINDOW_MASK;
+            let first = (RAR29_WINDOW_SIZE - start_idx).min(flt.block_length);
+            block.extend_from_slice(&self.window[start_idx..start_idx + first]);
             if flt.block_length > first {
                 block.extend_from_slice(&self.window[0..flt.block_length - first]);
             }
@@ -1937,10 +2034,16 @@ impl Rar29Decoder {
                 self.written_file_size = self.written_file_size.saturating_add(emit_len as u64);
                 *remaining = remaining.saturating_sub(emit_len as u64);
             }
-            self.wr_ptr = (flt.block_start + flt.block_length) & RAR29_WINDOW_MASK;
-            self.queued_filters.remove(i);
-            // Keep i = 0 since we removed element i.
-            i = 0;
+            self.wr_stream_pos = flt_end;
+            self.wr_ptr = (self.wr_stream_pos as usize) & RAR29_WINDOW_MASK;
+            self.queued_filters.remove(0);
+            if *remaining == 0 {
+                break;
+            }
+        }
+        if self.queued_filters.is_empty() && *remaining > 0 && self.wr_stream_pos < self.unp_stream_pos {
+            let tail = self.unp_stream_pos.saturating_sub(self.wr_stream_pos) as usize;
+            self.emit_window_bytes(tail, remaining, sink)?;
         }
         Ok(())
     }
@@ -1985,11 +2088,19 @@ impl Rar29Decoder {
             if remaining == 0 {
                 break;
             }
-            let buffered = self.unp_ptr.wrapping_sub(self.wr_ptr) & RAR29_WINDOW_MASK;
+            let buffered = self.unp_stream_pos.saturating_sub(self.wr_stream_pos) as usize;
             if buffered >= FLUSH_THRESHOLD {
                 self.flush_window(&mut remaining, sink)?;
                 if remaining == 0 {
                     break;
+                }
+                let buffered_after =
+                    self.unp_stream_pos.saturating_sub(self.wr_stream_pos) as usize;
+                if buffered_after >= RAR29_WINDOW_SIZE - FILTER_WINDOW_MARGIN / 2 {
+                    return Err(ZiprError::Codec {
+                        codec: "RAR4-VM".into(),
+                        message: "queued VM filter would overflow circular window".into(),
+                    });
                 }
             }
 
@@ -1998,6 +2109,7 @@ impl Rar29Decoder {
                 if c != self.ppmd.esc_char {
                     self.window[self.unp_ptr] = c;
                     self.unp_ptr = (self.unp_ptr + 1) & RAR29_WINDOW_MASK;
+                    self.unp_stream_pos = self.unp_stream_pos.wrapping_add(1);
                     continue;
                 }
                 let sub = self.ppmd.decode_char(&mut br)?;
@@ -2030,6 +2142,7 @@ impl Rar29Decoder {
                     _ => {
                         self.window[self.unp_ptr] = self.ppmd.esc_char;
                         self.unp_ptr = (self.unp_ptr + 1) & RAR29_WINDOW_MASK;
+                        self.unp_stream_pos = self.unp_stream_pos.wrapping_add(1);
                     }
                 }
                 continue;
@@ -2043,6 +2156,7 @@ impl Rar29Decoder {
             if sym < 256 {
                 self.window[self.unp_ptr] = sym as u8;
                 self.unp_ptr = (self.unp_ptr + 1) & RAR29_WINDOW_MASK;
+                self.unp_stream_pos = self.unp_stream_pos.wrapping_add(1);
                 continue;
             }
             if sym >= 271 {
@@ -2198,6 +2312,17 @@ impl Rar29Decoder {
             self.queued_filters.clear();
             self.flush_window(&mut remaining, sink)?;
         }
+        if remaining > 0 {
+            return Err(ZiprError::Codec {
+                codec: if self.ppmd_active {
+                    "RAR4-PPMd"
+                } else {
+                    "RAR4-LZ"
+                }
+                .into(),
+                message: format!("compressed stream ended early with {remaining} bytes remaining"),
+            });
+        }
         Ok(())
     }
 }
@@ -2240,6 +2365,7 @@ pub struct Rar20Decoder {
     ld: Option<HuffTable>,
     dd: Option<HuffTable>,
     rd: Option<HuffTable>,
+    tables_read: bool,
 }
 
 impl Rar20Decoder {
@@ -2255,6 +2381,7 @@ impl Rar20Decoder {
             ld: None,
             dd: None,
             rd: None,
+            tables_read: false,
         }
     }
 
@@ -2268,6 +2395,7 @@ impl Rar20Decoder {
         self.ld = None;
         self.dd = None;
         self.rd = None;
+        self.tables_read = false;
     }
 
     /// Append uncompressed (method 0x30) bytes into the circular window without
@@ -2328,6 +2456,7 @@ impl Rar20Decoder {
         self.ld = Some(HuffTable::from_lengths(&table[0..RAR20_NC])?);
         self.dd = Some(HuffTable::from_lengths(&table[RAR20_NC..RAR20_NC + RAR20_DC])?);
         self.rd = Some(HuffTable::from_lengths(&table[RAR20_NC + RAR20_DC..RAR20_HUFF_SIZE])?);
+        self.tables_read = true;
         Ok(())
     }
 
@@ -2346,7 +2475,9 @@ impl Rar20Decoder {
             return Ok(());
         }
         let mut br = BitReader::new(packed);
-        self.read_tables(&mut br)?;
+        if !is_solid || !self.tables_read {
+            self.read_tables(&mut br)?;
+        }
         let mut wr_ptr = self.unp_ptr;
         let mut remaining = unpacked_size;
         let mut iter = 0u64;
@@ -2503,6 +2634,7 @@ impl Rar20Decoder {
             dst = (dst + 1) & RAR20_WINDOW_MASK;
         }
         self.unp_ptr = dst;
+        self.unp_stream_pos = self.unp_stream_pos.wrapping_add(length as u64);
     }
 }
 
@@ -2831,5 +2963,488 @@ pub(crate) mod test_enc {
         bw.write_bits(c, cl);
         bw.write_bits(0b00, 2); // end of file, keep table
         bw.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_enc::{
+        BitWriter, build_simple_rar29_table, canonical_codes, write_rar29_table,
+        write_rar29_vm_filter,
+    };
+    use super::*;
+
+    struct SimplePpmdEncoder {
+        low: u32,
+        range: u32,
+        out: Vec<u8>,
+        freqs: [u16; 256],
+        summ: u16,
+    }
+
+    impl SimplePpmdEncoder {
+        fn new() -> Self {
+            Self {
+                low: 0,
+                range: u32::MAX,
+                out: Vec::new(),
+                freqs: [1; 256],
+                summ: 257,
+            }
+        }
+
+        fn encode_symbol(&mut self, sym: u8) {
+            let mut cum = 0u32;
+            for i in 0..sym as usize {
+                cum += self.freqs[i] as u32;
+            }
+            let freq = self.freqs[sym as usize] as u32;
+            let total = self.summ as u32;
+            self.range /= total;
+            self.low = self.low.wrapping_add(cum.wrapping_mul(self.range));
+            self.range = freq.wrapping_mul(self.range);
+            self.normalize();
+            let nf = self.freqs[sym as usize].saturating_add(4);
+            self.freqs[sym as usize] = nf;
+            self.summ = self.summ.saturating_add(4);
+        }
+
+        fn normalize(&mut self) {
+            while (self.low ^ self.low.wrapping_add(self.range)) < TOP
+                || (self.range < BOT && {
+                    self.range = 0u32.wrapping_sub(self.low) & (BOT - 1);
+                    true
+                })
+            {
+                self.out.push((self.low >> 24) as u8);
+                self.range <<= 8;
+                self.low <<= 8;
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..4 {
+                self.out.push((self.low >> 24) as u8);
+                self.low <<= 8;
+            }
+            self.out
+        }
+    }
+
+    fn build_simple_rar20_table() -> [u8; RAR20_HUFF_SIZE] {
+        let mut t = [0u8; RAR20_HUFF_SIZE];
+        for slot in &mut t[0..256] {
+            *slot = 9;
+        }
+        for s in [256usize, 257, 258, 262, 270, 271, 272, 273] {
+            t[s] = 10;
+        }
+        for slot in &mut t[RAR20_NC..RAR20_NC + 16] {
+            *slot = 4;
+        }
+        for slot in &mut t[RAR20_NC + RAR20_DC..RAR20_NC + RAR20_DC + 16] {
+            *slot = 4;
+        }
+        t
+    }
+
+    fn write_rar20_table(bw: &mut BitWriter, reset_old: bool, table: &[u8; RAR20_HUFF_SIZE]) {
+        bw.align_byte();
+        let mut bd_ops: Vec<(u8, u32, u8)> = Vec::new();
+        let mut i = 0usize;
+        while i < RAR20_HUFF_SIZE {
+            let v = table[i];
+            if v == 0 {
+                let mut run = 1usize;
+                while i + run < RAR20_HUFF_SIZE && table[i + run] == 0 && run < 138 {
+                    run += 1;
+                }
+                if run >= 11 {
+                    bd_ops.push((18, (run - 11) as u32, 7));
+                    i += run;
+                } else if run >= 3 {
+                    bd_ops.push((17, (run - 3) as u32, 3));
+                    i += run;
+                } else {
+                    bd_ops.push((0, 0, 0));
+                    i += 1;
+                }
+            } else {
+                bd_ops.push((v, 0, 0));
+                i += 1;
+            }
+        }
+        let mut used = [false; RAR20_BC];
+        for &(sym, _, _) in &bd_ops {
+            used[sym as usize] = true;
+        }
+        let used_list: Vec<usize> = (0..RAR20_BC).filter(|&s| used[s]).collect();
+        let bd_len = (used_list.len().next_power_of_two().trailing_zeros() as u8).max(1);
+        let mut bd_lengths = [0u8; RAR20_BC];
+        for s in used_list {
+            bd_lengths[s] = bd_len;
+        }
+        let bd_codes = canonical_codes(&bd_lengths);
+
+        bw.write_bits(0, 1); // audio = false
+        bw.write_bits(u32::from(reset_old), 1);
+        for &l in &bd_lengths {
+            bw.write_bits(l as u32, 4);
+        }
+        for (sym, extra, ebits) in bd_ops {
+            let (c, cl) = bd_codes[sym as usize];
+            bw.write_bits(c, cl);
+            if ebits > 0 {
+                bw.write_bits(extra, ebits);
+            }
+        }
+    }
+
+    #[test]
+    fn suballocator_split_block_uses_exact_free_list_index() {
+        let mut alloc = SubAllocator::new();
+        alloc.start(1).unwrap();
+        let base = alloc.lo_unit;
+        alloc.lo_unit += 28 * (UNIT_SIZE as u32);
+
+        // udiff = 28 - 2 = 26 -> 24 units (idx 11) + 2 units (idx 1, NOT idx 0).
+        alloc.split_block(base, 12, 1);
+        assert_eq!(alloc.free_list[11], base + 2 * (UNIT_SIZE as u32));
+        assert_eq!(alloc.free_list[1], base + 26 * (UNIT_SIZE as u32));
+        assert_eq!(alloc.free_list[0], 0);
+
+        // udiff = 28 - 1 = 27 -> 24 units (idx 11) + 3 units (idx 2, NOT idx 0).
+        alloc.free_list = [0; N_INDEXES];
+        alloc.split_block(base, 12, 0);
+        assert_eq!(alloc.free_list[11], base + (UNIT_SIZE as u32));
+        assert_eq!(alloc.free_list[2], base + 25 * (UNIT_SIZE as u32));
+        assert_eq!(alloc.free_list[0], 0);
+
+        // udiff = 12 - 1 = 11 -> 10 units (idx 6) + 1 unit (idx 0).
+        alloc.free_list = [0; N_INDEXES];
+        alloc.split_block(base, 7, 0);
+        assert_eq!(alloc.free_list[6], base + (UNIT_SIZE as u32));
+        assert_eq!(alloc.free_list[0], base + 11 * (UNIT_SIZE as u32));
+    }
+
+    #[test]
+    fn rar20_solid_entry_reuses_prior_tables() {
+        let table = build_simple_rar20_table();
+        let ld = canonical_codes(&table[0..RAR20_NC]);
+        let dd = canonical_codes(&table[RAR20_NC..RAR20_NC + RAR20_DC]);
+
+        let file1 = b"SOLID_V20!";
+        let mut bw1 = BitWriter::new();
+        write_rar20_table(&mut bw1, true, &table);
+        for &b in file1 {
+            let (c, cl) = ld[b as usize];
+            bw1.write_bits(c, cl);
+        }
+        let packed1 = bw1.finish();
+
+        // Solid entry 2 carries no Huffman table header; references "SOLID_" at dist=11.
+        let mut bw2 = BitWriter::new();
+        let (dash_c, dash_l) = ld[b'-' as usize];
+        bw2.write_bits(dash_c, dash_l);
+        // sym 273 -> l_idx=3 -> len=6; d_idx=6 -> base=8, bits=2, extra=2 -> dist=11.
+        let (m_c, m_l) = ld[273];
+        bw2.write_bits(m_c, m_l);
+        let (d_c, d_l) = dd[6];
+        bw2.write_bits(d_c, d_l);
+        bw2.write_bits(2, 2);
+        for &b in b"OK" {
+            let (c, cl) = ld[b as usize];
+            bw2.write_bits(c, cl);
+        }
+        let packed2 = bw2.finish();
+        let file2 = b"-SOLID_OK";
+
+        let mut dec = Rar20Decoder::new();
+        let mut out1 = Vec::new();
+        dec.decode_entry(&packed1, file1.len() as u64, false, None, &mut |chunk| {
+            out1.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out1, file1);
+        assert!(dec.tables_read);
+
+        let mut out2 = Vec::new();
+        dec.decode_entry(&packed2, file2.len() as u64, true, None, &mut |chunk| {
+            out2.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out2, file2);
+
+        dec.reset_for_non_solid();
+        assert!(!dec.tables_read);
+    }
+
+    #[test]
+    fn rar29_early_eob_returns_codec_error() {
+        // LZ early EOB with 8 bytes still remaining.
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let mut bw = BitWriter::new();
+        write_rar29_table(&mut bw, true, &table);
+        for &b in b"HI" {
+            let (c, cl) = ld[b as usize];
+            bw.write_bits(c, cl);
+        }
+        let (eob_c, eob_l) = ld[256];
+        bw.write_bits(eob_c, eob_l);
+        bw.write_bits(0b00, 2);
+        let lz_packed = bw.finish();
+
+        let mut dec = Rar29Decoder::new();
+        let lz_err = dec
+            .decode_entry(&lz_packed, 10, false, None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(lz_err, ZiprError::Codec { ref codec, .. } if codec == "RAR4-LZ"),
+            "expected RAR4-LZ early EOB error, got: {lz_err}"
+        );
+
+        // PPMd early EOB (esc 2 + sub 2) with 8 bytes still remaining.
+        let mut enc = SimplePpmdEncoder::new();
+        for &b in b"OK\x02\x02" {
+            enc.encode_symbol(b);
+        }
+        let mut ppmd_packed = vec![0x80 | 0x20 | 0x03, 0x00];
+        ppmd_packed.extend_from_slice(&enc.finish());
+        let ppmd_err = dec
+            .decode_entry(&ppmd_packed, 10, false, None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(ppmd_err, ZiprError::Codec { ref codec, .. } if codec == "RAR4-PPMd"),
+            "expected RAR4-PPMd early EOB error, got: {ppmd_err}"
+        );
+    }
+
+    #[test]
+    fn rar29_rejects_oversized_wrapping_and_overlapping_vm_filters() {
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let (eob_c, eob_l) = ld[256];
+
+        // Oversized filter block_length (full 4 MiB window) must be rejected.
+        let mut bw_len = BitWriter::new();
+        write_rar29_table(&mut bw_len, true, &table);
+        write_rar29_vm_filter(&mut bw_len, &ld, 0, RAR29_WINDOW_SIZE as u32, None, b"x");
+        bw_len.write_bits(eob_c, eob_l);
+        bw_len.write_bits(0b00, 2);
+        let mut dec = Rar29Decoder::new();
+        let err_len = dec
+            .decode_entry(&bw_len.finish(), 16, false, None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(err_len, ZiprError::Codec { ref codec, .. } if codec == "RAR4-VM"));
+
+        // Wrapping filter block_start (>= window - margin) must be rejected.
+        let mut bw_start = BitWriter::new();
+        write_rar29_table(&mut bw_start, true, &table);
+        write_rar29_vm_filter(&mut bw_start, &ld, RAR29_WINDOW_SIZE as u32, 16, None, b"x");
+        bw_start.write_bits(eob_c, eob_l);
+        bw_start.write_bits(0b00, 2);
+        let err_start = dec
+            .decode_entry(&bw_start.finish(), 16, false, None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(err_start, ZiprError::Codec { ref codec, .. } if codec == "RAR4-VM"));
+
+        // Overlapping queued filter must be rejected before bytecode inspection.
+        dec.reset_for_non_solid();
+        dec.unp_stream_pos = 8;
+        dec.unp_ptr = 8;
+        dec.queued_filters.push(QueuedFilter {
+            kind: StandardFilter::Delta,
+            abs_start: 4,
+            block_length: 8,
+            init_r: [1, 0, 0, 0, 0, 0, 0],
+        });
+        let mut vbw = BitWriter::new();
+        test_enc::encode_vm_data(&mut vbw, 0); // new filter
+        test_enc::encode_vm_data(&mut vbw, 0); // block_start = 0 -> abs_start = 8 < prev_end (12)
+        test_enc::encode_vm_data(&mut vbw, 4); // block_length = 4
+        test_enc::encode_vm_data(&mut vbw, 1); // code_size = 1
+        vbw.write_byte(0);
+        let vm_err = dec.add_vm_code(0x80, &vbw.finish()).unwrap_err();
+        assert!(
+            matches!(vm_err, ZiprError::Codec { ref codec, ref message } if codec == "RAR4-VM" && message.contains("overlapping")),
+            "unexpected overlapping filter error: {vm_err}"
+        );
+
+        // Flush emits safe prefix when filter starts past unp_stream_pos, and emits
+        // prefix + filtered block + post-filter tail across circular window wraparound.
+        dec.reset_for_non_solid();
+        let wrap_base = (RAR29_WINDOW_SIZE - 4) as u64;
+        dec.wr_stream_pos = wrap_base;
+        dec.wr_ptr = (wrap_base as usize) & RAR29_WINDOW_MASK;
+        dec.unp_stream_pos = wrap_base;
+        dec.unp_ptr = dec.wr_ptr;
+        let pre = b"AB";
+        let raw_delta = [0u8.wrapping_sub(10), 0u8.wrapping_sub(3), 0u8.wrapping_sub(20), 0u8.wrapping_sub(5)];
+        let post = b"YZ";
+        for &b in pre.iter().chain(raw_delta.iter()).chain(post.iter()) {
+            dec.window[dec.unp_ptr] = b;
+            dec.unp_ptr = (dec.unp_ptr + 1) & RAR29_WINDOW_MASK;
+            dec.unp_stream_pos += 1;
+        }
+        // First check safe prefix flushing when filter is ahead of unp_stream_pos.
+        dec.queued_filters.push(QueuedFilter {
+            kind: StandardFilter::Delta,
+            abs_start: dec.unp_stream_pos + 10,
+            block_length: 4,
+            init_r: [1, 0, 0, 0, 0, 0, 0],
+        });
+        let mut out_prefix = Vec::new();
+        let mut rem_prefix = 16u64;
+        dec.flush_window(&mut rem_prefix, &mut |chunk| {
+            out_prefix.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out_prefix.len(), 8);
+        assert_eq!(dec.wr_stream_pos, dec.unp_stream_pos);
+
+        // Now test prefix + wrapped 2-channel DELTA filter + post-filter tail.
+        dec.reset_for_non_solid();
+        dec.wr_stream_pos = wrap_base;
+        dec.wr_ptr = (wrap_base as usize) & RAR29_WINDOW_MASK;
+        dec.unp_stream_pos = wrap_base;
+        dec.unp_ptr = dec.wr_ptr;
+        for &b in pre.iter().chain(raw_delta.iter()).chain(post.iter()) {
+            dec.window[dec.unp_ptr] = b;
+            dec.unp_ptr = (dec.unp_ptr + 1) & RAR29_WINDOW_MASK;
+            dec.unp_stream_pos += 1;
+        }
+        let mut init_r = [0u32; 7];
+        init_r[0] = 2; // 2 channels
+        dec.queued_filters.push(QueuedFilter {
+            kind: StandardFilter::Delta,
+            abs_start: wrap_base + 2,
+            block_length: 4,
+            init_r,
+        });
+        let mut out = Vec::new();
+        let mut remaining = 8u64;
+        dec.flush_window(&mut remaining, &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(out, [b'A', b'B', 10, 20, 13, 25, b'Y', b'Z']);
+    }
+
+    #[test]
+    fn rar3_rgb_and_audio_filters_match_unrar_equations() {
+        // VMSF_RGB uses Width = init_r[0] - 3 and PosR = init_r[1].
+        let mut rgb1 = vec![10u8, 20, 30, 5, 15, 25, 1, 2, 3, 4, 5, 6];
+        let mut regs1 = [0u32; 7];
+        regs1[0] = 6; // width = 3
+        regs1[1] = 0; // pos_r = 0
+        apply_standard_filter(StandardFilter::Rgb, &mut rgb1, &regs1).unwrap();
+        assert_eq!(
+            rgb1,
+            vec![231, 241, 238, 186, 216, 209, 155, 215, 203, 148, 213, 195]
+        );
+
+        let mut rgb2 = vec![
+            7u8, 13, 19, 250, 2, 9, 100, 50, 25, 11, 22, 33, 44, 55, 66, 77, 88, 99,
+        ];
+        let mut regs2 = [0u32; 7];
+        regs2[0] = 9; // width = 6
+        regs2[1] = 2; // pos_r = 2
+        apply_standard_filter(StandardFilter::Rgb, &mut rgb2, &regs2).unwrap();
+        assert_eq!(
+            rgb2,
+            vec![
+                249, 156, 192, 236, 86, 118, 217, 42, 58, 223, 37, 229, 215, 7, 140, 214, 229, 248
+            ]
+        );
+
+        // Degenerate init_r values (init_r[0] <= 3 or init_r[1] >= 3) must be safe no-ops.
+        let orig = vec![1u8, 2, 3, 4, 5, 6];
+        for (r0, r1) in [(2u32, 0u32), (3, 0), (6, 3)] {
+            let mut buf = orig.clone();
+            let mut r = [0u32; 7];
+            r[0] = r0;
+            r[1] = r1;
+            apply_standard_filter(StandardFilter::Rgb, &mut buf, &r).unwrap();
+            assert_eq!(buf, orig);
+        }
+
+        // VMSF_AUDIO 1ch and 2ch deterministic outputs exercising k[0..3] adaptation.
+        let det_in: Vec<u8> = (0..96).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let mut a1 = det_in.clone();
+        apply_rar3_audio(&mut a1, 1).unwrap();
+        assert_eq!(
+            &a1[..16],
+            &[243, 193, 106, 238, 77, 135, 156, 140, 87, 253, 126, 218, 17, 35, 16, 216]
+        );
+        assert_eq!(&a1[90..], &[108, 41, 197, 62, 178, 5]);
+
+        let mut a2 = det_in;
+        let mut audio_regs = [0u32; 7];
+        audio_regs[0] = 2;
+        apply_standard_filter(StandardFilter::Audio, &mut a2, &audio_regs).unwrap();
+        assert_eq!(
+            &a2[..16],
+            &[243, 3, 193, 225, 106, 154, 238, 46, 77, 157, 135, 231, 156, 12, 140, 12]
+        );
+        assert_eq!(&a2[90..], &[240, 239, 88, 103, 127, 158]);
+
+        assert!(matches!(
+            apply_rar3_audio(&mut [1, 2, 3], 0),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "RAR4-VM"
+        ));
+        assert!(matches!(
+            apply_rar3_audio(&mut [1, 2, 3], 257),
+            Err(ZiprError::Codec { ref codec, .. }) if codec == "RAR4-VM"
+        ));
+    }
+
+    #[test]
+    fn ppmd_normalize_propagates_eof_and_rescale_computes_exact_esc_freq() {
+        let mut coder = RangeCoder::new();
+        coder.low = 0x1200_0000;
+        coder.range = 0x0010_0000; // (low ^ (low + range)) < TOP -> needs input byte
+        let mut empty = BitReader::new(&[]);
+        assert!(matches!(
+            coder.normalize(&mut empty),
+            Err(ZiprError::Codec { .. })
+        ));
+
+        let mut model = PpmdModelH::new();
+        model.alloc.start(1).unwrap();
+        model.start_model_rare(4).unwrap();
+        let root = model.min_context;
+        let stats = model.alloc.get_u32(root + 4);
+        // Raise stats[0].freq from 1 to 128 and update summ_freq accordingly (257 + 127 = 384).
+        model.alloc.set_u8(stats + 1, 128);
+        model.alloc.set_u16(root + 2, 384);
+        model.found_state = stats;
+        model.rescale(root);
+        // f0 = (128 + 4 + 1) >> 1 = 66; 255 remaining symbols stay 1; esc_freq = 1 -> 1.
+        assert_eq!(model.alloc.get_u8(stats + 1), 66);
+        assert_eq!(model.alloc.get_u16(root + 2), 322);
+
+        // Two-state context with esc_freq = 3 before rescale -> esc_keep = 3 - (3 >> 1) = 2.
+        let ctx = model.alloc.alloc_context();
+        let st = model.alloc.alloc_units(1);
+        model.alloc.set_u16(ctx, 2);
+        model.alloc.set_u16(ctx + 2, 135); // 128 + 4 + 3
+        model.alloc.set_u32(ctx + 4, st);
+        model.alloc.set_u8(st, b'a');
+        model.alloc.set_u8(st + 1, 128);
+        model.alloc.set_u32(st + 2, 0);
+        model.alloc.set_u8(st + 6, b'b');
+        model.alloc.set_u8(st + 7, 4);
+        model.alloc.set_u32(st + 8, 0);
+        model.found_state = st;
+        model.rescale(ctx);
+        assert_eq!(model.alloc.get_u8(st + 1), 66);
+        assert_eq!(model.alloc.get_u8(st + 7), 2);
+        assert_eq!(model.alloc.get_u16(ctx + 2), 70);
     }
 }

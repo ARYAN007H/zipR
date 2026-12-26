@@ -8,6 +8,9 @@ pub fn read_vint(data: &[u8], pos: &mut usize) -> Result<u64> {
             .get(*pos)
             .ok_or_else(|| ZiprError::CorruptHeader("unexpected EOF in RAR5 vint".into()))?;
         *pos += 1;
+        if shift == 63 && (b & 0x7F) > 1 {
+            return Err(ZiprError::CorruptHeader("RAR5 vint overflow".into()));
+        }
         val |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
@@ -276,8 +279,11 @@ impl HuffTable {
             let peek = br.peek_bits(QUICK_BITS) as usize;
             let q = self.quick[peek];
             if q != 0 {
-                br.skip_bits((q >> 16) as u8);
-                return Ok(q as u16);
+                let len = (q >> 16) as u8;
+                if len <= br.bit_count {
+                    br.skip_bits(len);
+                    return Ok(q as u16);
+                }
             }
         }
 
@@ -309,5 +315,72 @@ mod tests {
         assert!(HuffTable::from_lengths(&[1, 1, 1]).is_err());
         // Empty table remains allowed for unused RAR5 sub-tables.
         assert!(HuffTable::from_lengths(&[0, 0, 0]).is_ok());
+    }
+
+    #[test]
+    fn huffman_quick_table_rejects_eof_phantom_zero_bits() {
+        // Canonical codes: sym 3 = 0 (len 1), sym 1 = 10 (len 2), sym 2 = 11 (len 2).
+        let tbl = HuffTable::from_lengths(&[0, 2, 2, 1]).unwrap();
+
+        // Empty stream must error instead of matching code 0 from zero-padding.
+        let mut empty = BitReader::new(&[]);
+        assert!(matches!(tbl.decode(&mut empty), Err(ZiprError::Codec { .. })));
+
+        // Single remaining bit `1` cannot complete 2-bit code `10` with a phantom zero bit.
+        let mut one_bit_hi = BitReader::new(&[0b0000_0001]);
+        assert_eq!(one_bit_hi.read_bits(7).unwrap(), 0);
+        assert!(matches!(
+            tbl.decode(&mut one_bit_hi),
+            Err(ZiprError::Codec { .. })
+        ));
+
+        // Single remaining bit `0` matches valid 1-bit code `0` (sym 3), then next decode EOFs.
+        let mut one_bit_lo = BitReader::new(&[0b0000_0000]);
+        assert_eq!(one_bit_lo.read_bits(7).unwrap(), 0);
+        assert_eq!(tbl.decode(&mut one_bit_lo).unwrap(), 3);
+        assert!(matches!(
+            tbl.decode(&mut one_bit_lo),
+            Err(ZiprError::Codec { .. })
+        ));
+
+        // Two remaining bits `10` match valid 2-bit code `10` (sym 1), then next decode EOFs.
+        let mut two_bits = BitReader::new(&[0b0000_0010]);
+        assert_eq!(two_bits.read_bits(6).unwrap(), 0);
+        assert_eq!(tbl.decode(&mut two_bits).unwrap(), 1);
+        assert!(matches!(
+            tbl.decode(&mut two_bits),
+            Err(ZiprError::Codec { .. })
+        ));
+    }
+
+    #[test]
+    fn read_vint_accepts_u64_max_and_rejects_tenth_byte_overflow() {
+        let max_bytes = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let mut pos = 0;
+        assert_eq!(read_vint(&max_bytes, &mut pos).unwrap(), u64::MAX);
+        assert_eq!(pos, 10);
+
+        let overflow_bit1 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        pos = 0;
+        assert!(matches!(
+            read_vint(&overflow_bit1, &mut pos),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        let overflow_max = [0xFF; 10];
+        pos = 0;
+        assert!(matches!(
+            read_vint(&overflow_max, &mut pos),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        let overflow_cont = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81, 0x00,
+        ];
+        pos = 0;
+        assert!(matches!(
+            read_vint(&overflow_cont, &mut pos),
+            Err(ZiprError::CorruptHeader(_))
+        ));
     }
 }
