@@ -2015,10 +2015,15 @@ impl Rar29Decoder {
             }
             // Copy block from circular window, apply safe built-in filter, emit result.
             let mut block = Vec::new();
-            block.try_reserve_exact(flt.block_length).map_err(|_| ZiprError::Codec {
-                codec: "RAR4-VM".into(),
-                message: format!("failed to reserve {} bytes for VM filter block", flt.block_length),
-            })?;
+            block
+                .try_reserve_exact(flt.block_length)
+                .map_err(|_| ZiprError::Codec {
+                    codec: "RAR4-VM".into(),
+                    message: format!(
+                        "failed to reserve {} bytes for VM filter block",
+                        flt.block_length
+                    ),
+                })?;
             let start_idx = (flt.abs_start as usize) & RAR29_WINDOW_MASK;
             let first = (RAR29_WINDOW_SIZE - start_idx).min(flt.block_length);
             block.extend_from_slice(&self.window[start_idx..start_idx + first]);
@@ -2041,7 +2046,10 @@ impl Rar29Decoder {
                 break;
             }
         }
-        if self.queued_filters.is_empty() && *remaining > 0 && self.wr_stream_pos < self.unp_stream_pos {
+        if self.queued_filters.is_empty()
+            && *remaining > 0
+            && self.wr_stream_pos < self.unp_stream_pos
+        {
             let tail = self.unp_stream_pos.saturating_sub(self.wr_stream_pos) as usize;
             self.emit_window_bytes(tail, remaining, sink)?;
         }
@@ -2634,7 +2642,6 @@ impl Rar20Decoder {
             dst = (dst + 1) & RAR20_WINDOW_MASK;
         }
         self.unp_ptr = dst;
-        self.unp_stream_pos = self.unp_stream_pos.wrapping_add(length as u64);
     }
 }
 
@@ -3269,7 +3276,11 @@ mod tests {
         vbw.write_byte(0);
         let vm_err = dec.add_vm_code(0x80, &vbw.finish()).unwrap_err();
         assert!(
-            matches!(vm_err, ZiprError::Codec { ref codec, ref message } if codec == "RAR4-VM" && message.contains("overlapping")),
+            matches!(
+                vm_err,
+                ZiprError::Codec { ref codec, ref message }
+                    if codec == "RAR4-VM" && message.contains("overlapping")
+            ),
             "unexpected overlapping filter error: {vm_err}"
         );
 
@@ -3282,7 +3293,12 @@ mod tests {
         dec.unp_stream_pos = wrap_base;
         dec.unp_ptr = dec.wr_ptr;
         let pre = b"AB";
-        let raw_delta = [0u8.wrapping_sub(10), 0u8.wrapping_sub(3), 0u8.wrapping_sub(20), 0u8.wrapping_sub(5)];
+        let raw_delta = [
+            0u8.wrapping_sub(10),
+            0u8.wrapping_sub(3),
+            0u8.wrapping_sub(20),
+            0u8.wrapping_sub(5),
+        ];
         let post = b"YZ";
         for &b in pre.iter().chain(raw_delta.iter()).chain(post.iter()) {
             dec.window[dec.unp_ptr] = b;
