@@ -45,10 +45,22 @@ fn read_to_end_bounded<R: Read>(reader: R, out: &mut Vec<u8>, codec: &str, limit
 /// Starts from `bounded_prealloc` so untrusted tiny inputs cannot trigger OOM preallocation,
 /// while keeping the reusable `zlib-rs` context active even when genuine compression ratios
 /// exceed 256:1 (e.g., repetitive logs, JSON, or nested archive shards).
+/// Enforces exact output length when `expected_size` is `Some(exp)`.
 #[inline]
 pub fn decompress_raw_deflate_into(
     input: &[u8],
     expected_size: Option<usize>,
+    dec: &mut Decompress,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    decompress_raw_deflate_inner(input, expected_size, true, dec, out)
+}
+
+#[inline]
+fn decompress_raw_deflate_inner(
+    input: &[u8],
+    expected_size: Option<usize>,
+    exact: bool,
     dec: &mut Decompress,
     out: &mut Vec<u8>,
 ) -> Result<()> {
@@ -81,6 +93,16 @@ pub fn decompress_raw_deflate_into(
             let produced = out.len().saturating_sub(prev_out);
             in_off = in_off.saturating_add(consumed);
             if matches!(status, Status::StreamEnd) {
+                if exact && out.len() != cap {
+                    let got = out.len();
+                    out.clear();
+                    return Err(ZiprError::Codec {
+                        codec: "Deflate(zlib-rs)".into(),
+                        message: format!(
+                            "decompressed size mismatch: expected {cap} bytes, got {got}"
+                        ),
+                    });
+                }
                 return Ok(());
             }
             if matches!(status, Status::Ok) && out.len() < limit && (consumed > 0 || produced > 0) {
@@ -124,11 +146,25 @@ pub fn decompress_raw_deflate_into(
         .map(|s| s.saturating_add(1024).min(MAX_DECOMPRESS_LIMIT))
         .unwrap_or(MAX_DECOMPRESS_LIMIT);
     let reader = DeflateDecoder::new(input);
-    read_to_end_bounded(reader, out, "Deflate(zlib-rs)", limit)
+    read_to_end_bounded(reader, out, "Deflate(zlib-rs)", limit)?;
+    if exact
+        && let Some(exp) = expected_size
+        && out.len() != exp
+    {
+        let got = out.len();
+        out.clear();
+        return Err(ZiprError::Codec {
+            codec: "Deflate(zlib-rs)".into(),
+            message: format!("decompressed size mismatch: expected {exp} bytes, got {got}"),
+        });
+    }
+    Ok(())
 }
 
 /// Fast raw Deflate decompression backed by SIMD `zlib-rs` (via `flate2`), pre-allocating
 /// safely using `bounded_prealloc` so untrusted sizes cannot trigger OOM.
+/// Treats `expected_size` as an upper-bound hint so callers with loose caps (e.g. QCOW2
+/// compressed clusters) can zero-pad or validate length themselves.
 #[inline]
 pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
     if expected_size == Some(0) {
@@ -137,7 +173,7 @@ pub fn decompress_raw_deflate(input: &[u8], expected_size: Option<usize>) -> Res
     let cap = bounded_prealloc(input.len(), expected_size);
     let mut out = Vec::with_capacity(cap);
     let mut dec = Decompress::new(false);
-    decompress_raw_deflate_into(input, expected_size, &mut dec, &mut out)?;
+    decompress_raw_deflate_inner(input, expected_size, false, &mut dec, &mut out)?;
     Ok(out)
 }
 
@@ -432,6 +468,15 @@ pub fn decompress_lz4_into(
                 message: e.to_string(),
             }
         })?;
+        if written != exp {
+            out.clear();
+            return Err(ZiprError::Codec {
+                codec: "LZ4".into(),
+                message: format!(
+                    "ZRL4 block decompressed size mismatch: expected {exp} bytes, got {written}"
+                ),
+            });
+        }
         out.truncate(written);
         return Ok(());
     }
@@ -464,6 +509,17 @@ pub fn decompress_lz4_into(
         }
         match dec.read(&mut out[pos..]) {
             Ok(0) => {
+                if let Some(exp) = expected_size
+                    && pos != exp
+                {
+                    out.clear();
+                    return Err(ZiprError::Codec {
+                        codec: "LZ4".into(),
+                        message: format!(
+                            "LZ4 frame decompressed size mismatch: expected {exp} bytes, got {pos}"
+                        ),
+                    });
+                }
                 out.truncate(pos);
                 return Ok(());
             }
@@ -1172,5 +1228,55 @@ mod security_tests {
         let err = decompress_lz4_into(&payload, Some(1024 * 1024), &mut out).unwrap_err();
         assert!(err.to_string().contains("plausible bound"), "{err}");
         assert_eq!(out.capacity(), 0, "buffer must not be allocated on rejected ZRL4");
+    }
+
+    #[test]
+    fn decompress_raw_deflate_into_rejects_size_mismatch() {
+        let payload = b"zipR deflate exact size check!".repeat(60);
+        let packed = compress_bytes(CodecId::Deflate, &payload, 6).unwrap();
+        let mut dec = Decompress::new(false);
+        let mut out = Vec::new();
+
+        decompress_raw_deflate_into(&packed, Some(payload.len()), &mut dec, &mut out).unwrap();
+        assert_eq!(out, payload);
+
+        let err = decompress_raw_deflate_into(&packed, Some(payload.len() + 10), &mut dec, &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(out.is_empty());
+
+        let mut fresh = Vec::new();
+        let err =
+            decompress_raw_deflate_into(&packed, Some(payload.len() - 5), &mut dec, &mut fresh)
+                .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn decompress_lz4_into_rejects_size_mismatch() {
+        let payload = b"zipR lz4 exact size check payload!".repeat(40);
+        let mut out = Vec::new();
+
+        let mut packed_block = Vec::new();
+        compress_lz4_block_into(&payload, &mut packed_block).unwrap();
+        decompress_lz4_into(&packed_block, Some(payload.len()), &mut out).unwrap();
+        assert_eq!(out, payload);
+        let err = decompress_lz4_into(&packed_block, Some(payload.len() + 10), &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(out.is_empty());
+
+        let packed_frame = compress_bytes(CodecId::Lz4, &payload, 1).unwrap();
+        decompress_lz4_into(&packed_frame, Some(payload.len()), &mut out).unwrap();
+        assert_eq!(out, payload);
+        let err = decompress_lz4_into(&packed_frame, Some(payload.len() + 10), &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(out.is_empty());
+        let err = decompress_lz4_into(&packed_frame, Some(payload.len() - 5), &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(out.is_empty());
     }
 }
