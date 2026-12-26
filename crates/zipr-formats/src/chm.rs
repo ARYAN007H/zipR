@@ -498,10 +498,10 @@ fn read_encint(data: &[u8], pos: &mut usize) -> Result<u64> {
             .get(*pos)
             .ok_or_else(|| ZiprError::CorruptHeader("truncated CHM encint".into()))?;
         *pos += 1;
-        val = val
-            .checked_shl(7)
-            .ok_or_else(|| ZiprError::CorruptHeader("CHM encint overflow".into()))?
-            | u64::from(b & 0x7F);
+        if val > (u64::MAX >> 7) {
+            return Err(ZiprError::CorruptHeader("CHM encint overflow".into()));
+        }
+        val = (val << 7) | u64::from(b & 0x7F);
         if (b & 0x80) == 0 {
             return Ok(val);
         }
@@ -604,7 +604,9 @@ fn parse_chm(bytes: &[u8]) -> Result<(u64, Vec<VfsEntry>, Vec<ChmSpan>, Option<M
             if entries.len() >= MAX_ENTRIES {
                 return Err(ZiprError::CorruptHeader("CHM entry count exceeds safety limit".into()));
             }
-            let name_len = read_encint(chunk, &mut pos)? as usize;
+            let name_len = usize::try_from(read_encint(chunk, &mut pos)?).map_err(|_| {
+                ZiprError::CorruptHeader("CHM entry name length overflow".into())
+            })?;
             let name_end = pos
                 .checked_add(name_len)
                 .filter(|&e| e <= entries_end)
@@ -1007,5 +1009,101 @@ mod tests {
         let c_evil = ChmContainer::open(ArchiveSource::from_bytes("evil.chm", chm_evil)).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         assert!(c_evil.extract_to(&ExtractOptions::new(tmp.path()), None).is_err());
+    }
+
+    #[test]
+    fn chm_read_encint_bounds_and_u64_max() {
+        // Exact u64::MAX (10 bytes: 0x81, 8x 0xFF, 0x7F) must round-trip cleanly.
+        let mut max_buf = Vec::new();
+        write_encint(&mut max_buf, u64::MAX);
+        assert_eq!(
+            max_buf,
+            vec![0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]
+        );
+        let mut pos = 0;
+        assert_eq!(read_encint(&max_buf, &mut pos).unwrap(), u64::MAX);
+        assert_eq!(pos, 10);
+
+        // u64::MAX + 1 (10 bytes: 0x82, 8x 0x80, 0x00) must report overflow.
+        let overflow_bytes = [0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+        pos = 0;
+        assert!(matches!(
+            read_encint(&overflow_bytes, &mut pos),
+            Err(ZiprError::CorruptHeader(ref msg)) if msg.contains("overflow")
+        ));
+
+        // 70-bit all-ones terminating 10-byte encint must also report overflow.
+        let all_ones = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+        pos = 0;
+        assert!(matches!(
+            read_encint(&all_ones, &mut pos),
+            Err(ZiprError::CorruptHeader(ref msg)) if msg.contains("overflow")
+        ));
+
+        // Unterminated 10-byte encint (continuation bit set on 10th byte) must fail.
+        let unterminated = [0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80];
+        pos = 0;
+        assert!(matches!(
+            read_encint(&unterminated, &mut pos),
+            Err(ZiprError::CorruptHeader(ref msg)) if msg.contains("10 bytes")
+        ));
+
+        // Truncated encint must fail.
+        pos = 0;
+        assert!(matches!(
+            read_encint(&[0x81], &mut pos),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+
+        // End-to-end: PMGL entry with overflowing length encint must fail ChmContainer::open.
+        let chunk_size = 4096usize;
+        let mut pmgl = vec![0u8; chunk_size];
+        let mut body = Vec::new();
+        let name = "/a.txt";
+        write_encint(&mut body, name.len() as u64);
+        body.extend_from_slice(name.as_bytes());
+        write_encint(&mut body, 0); // section
+        write_encint(&mut body, 0); // offset
+        body.extend_from_slice(&overflow_bytes); // length overflows u64
+        let free_space = chunk_size - PMGL_HEADER_LEN - body.len();
+        pmgl[0..4].copy_from_slice(PMGL_MAGIC);
+        pmgl[4..8].copy_from_slice(&(free_space as u32).to_le_bytes());
+        pmgl[0x0C..0x10].copy_from_slice(&(-1i32).to_le_bytes());
+        pmgl[0x10..0x14].copy_from_slice(&(-1i32).to_le_bytes());
+        pmgl[PMGL_HEADER_LEN..PMGL_HEADER_LEN + body.len()].copy_from_slice(&body);
+
+        let mut itsp = vec![0u8; ITSP_MIN_LEN];
+        itsp[0..4].copy_from_slice(ITSP_MAGIC);
+        itsp[4..8].copy_from_slice(&1u32.to_le_bytes());
+        itsp[8..12].copy_from_slice(&(ITSP_MIN_LEN as u32).to_le_bytes());
+        itsp[0x10..0x14].copy_from_slice(&(chunk_size as u32).to_le_bytes());
+        itsp[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+        itsp[0x1C..0x20].copy_from_slice(&(-1i32).to_le_bytes());
+        itsp[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+        itsp[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        itsp[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+
+        let hdr_len = ITSF_V3_MIN_LEN;
+        let dir_offset = hdr_len as u64;
+        let dir_len = (itsp.len() + pmgl.len()) as u64;
+        let data_offset = dir_offset + dir_len;
+
+        let mut chm = vec![0u8; hdr_len];
+        chm[0..4].copy_from_slice(ITSF_MAGIC);
+        chm[4..8].copy_from_slice(&3u32.to_le_bytes());
+        chm[8..12].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+        chm[0x48..0x50].copy_from_slice(&dir_offset.to_le_bytes());
+        chm[0x50..0x58].copy_from_slice(&dir_len.to_le_bytes());
+        chm[0x58..0x60].copy_from_slice(&data_offset.to_le_bytes());
+        chm.extend_from_slice(&itsp);
+        chm.extend_from_slice(&pmgl);
+
+        let err = ChmContainer::open(ArchiveSource::from_bytes("encint_overflow.chm", chm))
+            .err()
+            .expect("overflowing encint must be rejected");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("overflow")),
+            "expected CHM encint overflow error, got {err:?}"
+        );
     }
 }
