@@ -33,9 +33,9 @@ use zipr_codecs::{crc32_hash, decompress_raw_deflate_into};
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombLimits, CodecId, ConflictPolicy, ExtractOptions,
     ExtractSummary, FormatId, FormatSupport, OutputCacheFlusher, ProgressUpdate, Result, ZiprError,
-    is_clean_rel_vfs, is_tight_memory_budget, normalize_vfs_path, open_or_replace_safe_file,
-    open_target_for_policy_checked, read_to_end_capped, sanitize_extract_path,
-    set_file_mtime_safe, set_file_permissions_safe, unique_rename_path,
+    has_unsafe_path_chars, is_clean_rel_vfs, is_tight_memory_budget, normalize_vfs_path,
+    open_or_replace_safe_file, open_target_for_policy_checked, sanitize_extract_path,
+    set_file_mtime_safe, set_file_permissions_safe, strip_vfs_components, unique_rename_path,
     verify_existing_dir_not_symlink,
 };
 use zipr_format::{ZiprContainer, ZiprPackOptions, ZiprPackStats};
@@ -363,8 +363,13 @@ impl ZiprRegistry {
         let stem = strip_nested_ext(source.name());
         let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
         let base_dest = options.dest_dir.join(stem_tar);
-        fs::create_dir_all(&base_dest)?;
-        verify_existing_dir_not_symlink(&base_dest)?;
+        let base_created = ensure_dir_no_symlink(&options.dest_dir, &base_dest)?;
+        let source_packed = source.len() as u64;
+        let strip_n = if depth == 0 {
+            options.strip_components
+        } else {
+            0
+        };
 
         let mut created_dirs_vfs: HashSet<String> = HashSet::new();
         let mut created_dirs_path: HashSet<PathBuf> = HashSet::new();
@@ -374,7 +379,7 @@ impl ZiprRegistry {
         let mut last_parent_path = base_dest.clone();
 
         let files_extracted = AtomicU64::new(0);
-        let dirs_created = AtomicU64::new(1);
+        let dirs_created = AtomicU64::new(base_created);
         let bytes_written = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
@@ -474,6 +479,7 @@ impl ZiprRegistry {
                 let mut pax_scratch: Vec<u8> = Vec::with_capacity(512);
                 let mut pax_path: Option<String> = None;
                 let mut pax_size: Option<u64> = None;
+                let mut pax_sparse = false;
                 let mut gnu_longname: Option<String> = None;
                 let mut any_written = false;
                 let mut batch: Vec<TarWriteItem> = Vec::with_capacity(BATCH_SIZE);
@@ -555,18 +561,42 @@ impl ZiprRegistry {
                                 need_fallback.store(true, Ordering::Relaxed);
                                 return Ok(());
                             }
-                        } else if core_archives::parse_pax_block(
-                            &pax_scratch,
-                            &mut pax_path,
-                            &mut pax_size,
-                        )
-                        .is_none()
-                        {
-                            if !any_written {
-                                need_fallback.store(true, Ordering::Relaxed);
-                                return Ok(());
+                            if meta_size > 0 {
+                                let mut g_path = None;
+                                let mut g_size = None;
+                                if parse_pax_block_strict(&pax_scratch, &mut g_path, &mut g_size)
+                                    .is_err()
+                                {
+                                    return Err(ZiprError::CorruptHeader(
+                                        "invalid PAX record".into(),
+                                    ));
+                                }
                             }
-                            return Err(ZiprError::CorruptHeader("invalid PAX record".into()));
+                        } else {
+                            match parse_pax_block_strict(
+                                &pax_scratch,
+                                &mut pax_path,
+                                &mut pax_size,
+                            ) {
+                                Ok(has_sparse) => {
+                                    if has_sparse {
+                                        if !any_written {
+                                            need_fallback.store(true, Ordering::Relaxed);
+                                            return Ok(());
+                                        }
+                                        pax_sparse = true;
+                                    }
+                                }
+                                Err(()) => {
+                                    if !any_written {
+                                        need_fallback.store(true, Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                    return Err(ZiprError::CorruptHeader(
+                                        "invalid PAX record".into(),
+                                    ));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -600,15 +630,19 @@ impl ZiprRegistry {
                     let pax_p = pax_path.take();
                     let gnu_p = gnu_longname.take();
                     let overridden_size = pax_size.take();
+                    let is_sparse = std::mem::take(&mut pax_sparse);
 
-                    if !matches!(typeflag, b'0' | 0 | b'5') {
-                        // Skip symlinks/hardlinks cleanly, or fall back if first header is exotic
+                    if is_sparse || !matches!(typeflag, b'0' | 0 | b'5') {
+                        // Skip symlinks/hardlinks/sparse entries cleanly.
                         if let Some(sz) = overridden_size
                             .or_else(|| core_archives::parse_tar_octal(&hdr[124..136]))
                             && sz > 0
                         {
                             let skip_bytes = sz.div_ceil(512).saturating_mul(512);
                             io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                        }
+                        if is_sparse {
+                            skipped.fetch_add(1, Ordering::Relaxed);
                         }
                         continue;
                     }
@@ -627,7 +661,6 @@ impl ZiprRegistry {
                         }
                     };
 
-                    let vfs_path = normalize_vfs_path(&raw_name);
                     let is_dir = typeflag == b'5' || raw_name.ends_with('/');
                     let raw_size = if is_dir {
                         0
@@ -646,13 +679,15 @@ impl ZiprRegistry {
                         }
                     };
 
-                    if vfs_path.is_empty() {
+                    let Some(vfs_path) =
+                        validate_raw_and_strip_path(&base_dest, &raw_name, strip_n)?
+                    else {
                         if raw_size > 0 {
                             let skip_bytes = raw_size.div_ceil(512).saturating_mul(512);
                             io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
                         }
                         continue;
-                    }
+                    };
 
                     if is_dir {
                         if seen_files_vfs.contains(&vfs_path) {
@@ -669,19 +704,16 @@ impl ZiprRegistry {
                             sanitize_extract_path(&base_dest, &vfs_path)?
                         };
                         if !created_dirs_path.contains(&dir_target) {
-                            fs::create_dir_all(&dir_target)?;
-                            let mut cur = dir_target.as_path();
-                            while cur != base_dest {
-                                verify_existing_dir_not_symlink(cur)?;
-                                created_dirs_path.insert(cur.to_path_buf());
-                                match cur.parent() {
-                                    Some(p) => cur = p,
-                                    None => break,
-                                }
+                            let added = ensure_dir_no_symlink_cached(
+                                &base_dest,
+                                &dir_target,
+                                &mut created_dirs_path,
+                            )?;
+                            if added > 0 {
+                                dirs_created.fetch_add(added, Ordering::Relaxed);
                             }
-                            created_dirs_vfs.insert(vfs_path);
-                            dirs_created.fetch_add(1, Ordering::Relaxed);
                         }
+                        created_dirs_vfs.insert(vfs_path);
                         continue;
                     }
 
@@ -697,18 +729,15 @@ impl ZiprRegistry {
                             if parent_vfs != last_parent_vfs {
                                 if !created_dirs_vfs.contains(parent_vfs) {
                                     let p_dir = base_dest.join(parent_vfs);
-                                    fs::create_dir_all(&p_dir)?;
-                                    let mut cur = p_dir.as_path();
-                                    while cur != base_dest {
-                                        verify_existing_dir_not_symlink(cur)?;
-                                        created_dirs_path.insert(cur.to_path_buf());
-                                        match cur.parent() {
-                                            Some(p) => cur = p,
-                                            None => break,
-                                        }
+                                    let added = ensure_dir_no_symlink_cached(
+                                        &base_dest,
+                                        &p_dir,
+                                        &mut created_dirs_path,
+                                    )?;
+                                    if added > 0 {
+                                        dirs_created.fetch_add(added, Ordering::Relaxed);
                                     }
                                     created_dirs_vfs.insert(parent_vfs.to_string());
-                                    dirs_created.fetch_add(1, Ordering::Relaxed);
                                     last_parent_path = p_dir;
                                 } else {
                                     last_parent_path.clone_from(&base_dest);
@@ -730,17 +759,14 @@ impl ZiprRegistry {
                             && parent != last_parent_path.as_path()
                         {
                             if !created_dirs_path.contains(parent) {
-                                fs::create_dir_all(parent)?;
-                                let mut cur = parent;
-                                while cur != base_dest {
-                                    verify_existing_dir_not_symlink(cur)?;
-                                    created_dirs_path.insert(cur.to_path_buf());
-                                    match cur.parent() {
-                                        Some(p) => cur = p,
-                                        None => break,
-                                    }
+                                let added = ensure_dir_no_symlink_cached(
+                                    &base_dest,
+                                    parent,
+                                    &mut created_dirs_path,
+                                )?;
+                                if added > 0 {
+                                    dirs_created.fetch_add(added, Ordering::Relaxed);
                                 }
-                                dirs_created.fetch_add(1, Ordering::Relaxed);
                             }
                             last_parent_path.clear();
                             last_parent_path.push(parent);
@@ -749,23 +775,20 @@ impl ZiprRegistry {
                         t
                     };
 
-                    if depth < max_depth
-                        && looks_like_archive_ext(&vfs_path)
-                        && raw_size > MAX_NESTED_ARCHIVE_BYTES
-                    {
+                    let maybe_nested_archive =
+                        depth < max_depth && looks_like_archive_ext(&vfs_path);
+                    if maybe_nested_archive && raw_size > MAX_NESTED_ARCHIVE_BYTES {
                         return Err(ZiprError::CorruptHeader(
                             "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
                         ));
                     }
+                    guard.check_entry_ratio(&vfs_path, raw_size, source_packed)?;
 
                     let target = target_base;
                     seen_files_vfs.insert(vfs_path.clone());
 
-                    let len = raw_size as usize;
-                    let maybe_nested_archive =
-                        depth < max_depth && looks_like_archive_ext(&vfs_path);
-                    const STREAM_DIRECT_THRESHOLD: usize = 4 * 1024 * 1024;
-                    if len > STREAM_DIRECT_THRESHOLD && !maybe_nested_archive {
+                    const STREAM_DIRECT_THRESHOLD: u64 = 4 * 1024 * 1024;
+                    if raw_size > STREAM_DIRECT_THRESHOLD && !maybe_nested_archive {
                         if !batch.is_empty() {
                             let send_batch = std::mem::replace(
                                 &mut batch,
@@ -775,6 +798,16 @@ impl ZiprRegistry {
                             if tx.send(send_batch).is_err() {
                                 break;
                             }
+                        }
+                        if options.conflict != ConflictPolicy::Skip
+                            || fs::symlink_metadata(&target).is_err()
+                        {
+                            guard.check_budget_before_read(
+                                depth,
+                                &vfs_path,
+                                raw_size,
+                                source_packed,
+                            )?;
                         }
                         let mode = core_archives::parse_tar_octal(&hdr[100..108]).map(|m| m as u32);
                         let mtime = core_archives::parse_tar_octal(&hdr[136..148]).map(|m| m as i64);
@@ -790,15 +823,17 @@ impl ZiprRegistry {
                         if opened_opt.is_none() {
                             skipped.fetch_add(1, Ordering::Relaxed);
                             skip_body = true;
-                        } else {
-                            guard.reserve_files_and_bytes(depth, 1, 0)?;
                         }
                         let mut stream_buf = pool_rx.try_recv().unwrap_or_default();
                         stream_buf.resize(256 * 1024, 0);
                         let mut flusher = OutputCacheFlusher::new();
                         let mut remaining = raw_size;
                         let mut pending_guard = 0u64;
+                        let has_total_cap = guard.limits.max_total_bytes.is_some();
                         let stream_res = (|| -> Result<()> {
+                            if !skip_body {
+                                guard.reserve_files_and_bytes(depth, 1, 0)?;
+                            }
                             while remaining > 0 {
                                 if options.cancel_flag.load(Ordering::Relaxed) {
                                     return Err(ZiprError::Cancelled);
@@ -814,7 +849,10 @@ impl ZiprRegistry {
                                 }
                                 if !skip_body {
                                     pending_guard = pending_guard.saturating_add(n as u64);
-                                    if pending_guard >= 4 * 1024 * 1024 {
+                                    if has_total_cap
+                                        || depth > 0
+                                        || pending_guard >= 4 * 1024 * 1024
+                                    {
                                         guard.reserve_files_and_bytes(depth, 0, pending_guard)?;
                                         pending_guard = 0;
                                     }
@@ -829,7 +867,7 @@ impl ZiprRegistry {
                             if !skip_body && pending_guard > 0 {
                                 guard.reserve_files_and_bytes(depth, 0, pending_guard)?;
                             }
-                            let pad = (512 - (len & 511)) & 511;
+                            let pad = ((512 - (raw_size & 511)) & 511) as usize;
                             if pad > 0 {
                                 reader.read_exact(&mut pad_buf[..pad]).map_err(|e| {
                                     ZiprError::CorruptHeader(format!("TAR entry pad: {e}"))
@@ -872,19 +910,32 @@ impl ZiprRegistry {
                         continue;
                     }
 
+                    let len = usize::try_from(raw_size).map_err(|_| {
+                        ZiprError::CorruptHeader("TAR entry exceeds addressable memory".into())
+                    })?;
+                    let reserved_before_read = if !maybe_nested_archive {
+                        guard.check_budget_before_read(depth, &vfs_path, raw_size, source_packed)?;
+                        guard.reserve_files_and_bytes(depth, 1, raw_size)?;
+                        true
+                    } else {
+                        false
+                    };
                     let mut buf = pool_rx.try_recv().unwrap_or_default();
                     buf.clear();
                     if len > 0 {
                         if len <= 16 * 1024 * 1024 {
                             buf.resize(len, 0);
-                            reader
-                                .read_exact(&mut buf[..len])
-                                .map_err(|e| ZiprError::CorruptHeader(format!("TAR entry body: {e}")))?;
+                            reader.read_exact(&mut buf[..len]).map_err(|e| {
+                                ZiprError::CorruptHeader(format!("TAR entry body: {e}"))
+                            })?;
                         } else {
+                            buf.reserve(len.min(64 * 1024));
                             (&mut reader)
                                 .take(raw_size)
                                 .read_to_end(&mut buf)
-                                .map_err(|e| ZiprError::CorruptHeader(format!("TAR entry body: {e}")))?;
+                                .map_err(|e| {
+                                    ZiprError::CorruptHeader(format!("TAR entry body: {e}"))
+                                })?;
                             if buf.len() != len {
                                 return Err(ZiprError::CorruptHeader("truncated TAR entry".into()));
                             }
@@ -946,7 +997,9 @@ impl ZiprRegistry {
                         continue;
                     }
 
-                    guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
+                    if !reserved_before_read {
+                        guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
+                    }
                     batch_bytes += buf.len();
                     batch.push(TarWriteItem {
                         target,
@@ -1035,8 +1088,13 @@ impl ZiprRegistry {
         let stem = strip_nested_ext(source.name());
         let stem_tar = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
         let base_dest = options.dest_dir.join(stem_tar);
-        fs::create_dir_all(&base_dest)?;
-        verify_existing_dir_not_symlink(&base_dest)?;
+        let base_created = ensure_dir_no_symlink(&options.dest_dir, &base_dest)?;
+        let source_packed = source.len() as u64;
+        let strip_n = if depth == 0 {
+            options.strip_components
+        } else {
+            0
+        };
 
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
@@ -1044,7 +1102,7 @@ impl ZiprRegistry {
         let mut last_parent = base_dest.clone();
 
         let files_extracted = AtomicU64::new(0);
-        let dirs_created = AtomicU64::new(1);
+        let dirs_created = AtomicU64::new(base_created);
         let bytes_written = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let first_err: Mutex<Option<ZiprError>> = Mutex::new(None);
@@ -1119,38 +1177,41 @@ impl ZiprRegistry {
                     if aborted.load(Ordering::Relaxed) {
                         break;
                     }
-                    let entry =
+                    let mut entry =
                         item_res.map_err(|e| ZiprError::CorruptHeader(format!("TAR entry: {e}")))?;
-                    let path_cow = entry
-                        .path()
-                        .map_err(|e| ZiprError::CorruptHeader(format!("TAR path: {e}")))?;
-                    let vfs_path = normalize_vfs_path(&path_cow.to_string_lossy());
-                    if vfs_path.is_empty() {
+                    let entry_type = entry.header().entry_type();
+                    let is_dir = entry_type.is_dir();
+                    let is_file = entry_type.is_file();
+                    if !is_dir && !is_file {
                         continue;
                     }
+                    let raw_path = entry
+                        .path()
+                        .map_err(|e| ZiprError::CorruptHeader(format!("TAR path: {e}")))?
+                        .to_string_lossy()
+                        .into_owned();
+                    let Some(vfs_path) =
+                        validate_raw_and_strip_path(&base_dest, &raw_path, strip_n)?
+                    else {
+                        continue;
+                    };
                     let target_base = sanitize_extract_path(&base_dest, &vfs_path)?;
-                    if entry.header().entry_type().is_dir() {
+                    if is_dir {
                         if seen_files.contains(&target_base) {
                             return Err(ZiprError::CorruptHeader(format!(
                                 "conflicting file and directory path in archive: {vfs_path}"
                             )));
                         }
                         if !created_dirs.contains(&target_base) {
-                            fs::create_dir_all(&target_base)?;
-                            let mut cur = target_base.as_path();
-                            while cur != base_dest {
-                                verify_existing_dir_not_symlink(cur)?;
-                                created_dirs.insert(cur.to_path_buf());
-                                match cur.parent() {
-                                    Some(p) => cur = p,
-                                    None => break,
-                                }
+                            let added = ensure_dir_no_symlink_cached(
+                                &base_dest,
+                                &target_base,
+                                &mut created_dirs,
+                            )?;
+                            if added > 0 {
+                                dirs_created.fetch_add(added, Ordering::Relaxed);
                             }
-                            dirs_created.fetch_add(1, Ordering::Relaxed);
                         }
-                        continue;
-                    }
-                    if !entry.header().entry_type().is_file() {
                         continue;
                     }
                     if created_dirs.contains(&target_base) {
@@ -1164,20 +1225,122 @@ impl ZiprRegistry {
                         && parent != last_parent.as_path()
                     {
                         if !created_dirs.contains(parent) {
-                            fs::create_dir_all(parent)?;
-                            let mut cur = parent;
-                            while cur != base_dest {
-                                verify_existing_dir_not_symlink(cur)?;
-                                created_dirs.insert(cur.to_path_buf());
-                                match cur.parent() {
-                                    Some(p) => cur = p,
-                                    None => break,
-                                }
+                            let added = ensure_dir_no_symlink_cached(
+                                &base_dest,
+                                parent,
+                                &mut created_dirs,
+                            )?;
+                            if added > 0 {
+                                dirs_created.fetch_add(added, Ordering::Relaxed);
                             }
-                            dirs_created.fetch_add(1, Ordering::Relaxed);
                         }
                         last_parent.clear();
                         last_parent.push(parent);
+                    }
+
+                    let raw_size = entry.size();
+                    let maybe_nested_archive =
+                        depth < max_depth && looks_like_archive_ext(&vfs_path);
+                    if maybe_nested_archive && raw_size > MAX_NESTED_ARCHIVE_BYTES {
+                        return Err(ZiprError::CorruptHeader(
+                            "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
+                        ));
+                    }
+                    guard.check_entry_ratio(&vfs_path, raw_size, source_packed)?;
+
+                    const STREAM_DIRECT_THRESHOLD: u64 = 4 * 1024 * 1024;
+                    if raw_size > STREAM_DIRECT_THRESHOLD && !maybe_nested_archive {
+                        if options.conflict != ConflictPolicy::Skip
+                            || fs::symlink_metadata(&target_base).is_err()
+                        {
+                            guard.check_budget_before_read(
+                                depth,
+                                &vfs_path,
+                                raw_size,
+                                source_packed,
+                            )?;
+                        }
+                        let mode = entry.header().mode().ok();
+                        let req_mode = if options.preserve_permissions {
+                            mode
+                        } else {
+                            None
+                        };
+                        let Some(mut opened) =
+                            open_target_for_policy_checked(&target_base, options.conflict, req_mode)?
+                        else {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let mut stream_buf = pool_rx.try_recv().unwrap_or_default();
+                        stream_buf.resize(256 * 1024, 0);
+                        let mut flusher = OutputCacheFlusher::new();
+                        let mut remaining = raw_size;
+                        let mut pending_guard = 0u64;
+                        let has_total_cap = guard.limits.max_total_bytes.is_some();
+                        let stream_res = (|| -> Result<()> {
+                            guard.reserve_files_and_bytes(depth, 1, 0)?;
+                            while remaining > 0 {
+                                if options.cancel_flag.load(Ordering::Relaxed) {
+                                    return Err(ZiprError::Cancelled);
+                                }
+                                let want = stream_buf.len().min(remaining as usize);
+                                let n = match entry.read(&mut stream_buf[..want]) {
+                                    Ok(n) => n,
+                                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                                    Err(e) => return Err(ZiprError::Io(e)),
+                                };
+                                if n == 0 {
+                                    return Err(ZiprError::CorruptHeader(
+                                        "truncated TAR stream entry".into(),
+                                    ));
+                                }
+                                pending_guard = pending_guard.saturating_add(n as u64);
+                                if has_total_cap
+                                    || depth > 0
+                                    || pending_guard >= 4 * 1024 * 1024
+                                {
+                                    guard.reserve_files_and_bytes(depth, 0, pending_guard)?;
+                                    pending_guard = 0;
+                                }
+                                opened.file.write_all(&stream_buf[..n])?;
+                                flusher.on_write(&opened.file, n as u64);
+                                bytes_written.fetch_add(n as u64, Ordering::Relaxed);
+                                remaining -= n as u64;
+                            }
+                            if pending_guard > 0 {
+                                guard.reserve_files_and_bytes(depth, 0, pending_guard)?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = stream_res {
+                            let created_new = opened.created_new;
+                            let opened_path = opened.path;
+                            drop(opened.file);
+                            if created_new {
+                                let _ = fs::remove_file(&opened_path);
+                            }
+                            return Err(e);
+                        }
+                        #[cfg(unix)]
+                        if opened.needs_fchmod
+                            && let Some(m) = req_mode
+                        {
+                            set_file_permissions_safe(&opened.file, m);
+                        }
+                        let done_f = files_extracted.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(p_tx) = progress
+                            && done_f.is_multiple_of(16)
+                        {
+                            let _ = p_tx.try_send(ProgressUpdate {
+                                completed_files: done_f,
+                                total_files: 0,
+                                processed_bytes: bytes_written.load(Ordering::Relaxed),
+                                total_bytes: 0,
+                                current_entry: vfs_path,
+                            });
+                        }
+                        continue;
                     }
 
                     let target = if options.conflict != ConflictPolicy::Overwrite
@@ -1195,29 +1358,25 @@ impl ZiprRegistry {
                         target_base
                     };
 
-                    let raw_size = entry.size();
-                    if depth < max_depth
-                        && looks_like_archive_ext(&vfs_path)
-                        && raw_size > MAX_NESTED_ARCHIVE_BYTES
-                    {
-                        return Err(ZiprError::CorruptHeader(
-                            "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
-                        ));
-                    }
+                    let len = usize::try_from(raw_size).map_err(|_| {
+                        ZiprError::CorruptHeader("TAR entry exceeds addressable memory".into())
+                    })?;
+                    let reserved_before_read = if !maybe_nested_archive {
+                        guard.check_budget_before_read(depth, &vfs_path, raw_size, source_packed)?;
+                        guard.reserve_files_and_bytes(depth, 1, raw_size)?;
+                        true
+                    } else {
+                        false
+                    };
                     let mode = entry.header().mode().ok();
                     let mut buf = pool_rx.try_recv().unwrap_or_default();
                     buf.clear();
-                    if raw_size <= 16 * 1024 * 1024 {
-                        let len = raw_size as usize;
-                        buf.reserve(len);
-                        std::io::Read::take(entry, raw_size).read_to_end(&mut buf)?;
-                        if buf.len() != len {
-                            return Err(ZiprError::CorruptHeader(
-                                "truncated TAR stream entry".into(),
-                            ));
-                        }
-                    } else {
-                        buf = read_to_end_capped(entry, None)?;
+                    buf.reserve(len.min(64 * 1024));
+                    std::io::Read::take(entry, raw_size).read_to_end(&mut buf)?;
+                    if buf.len() != len {
+                        return Err(ZiprError::CorruptHeader(
+                            "truncated TAR stream entry".into(),
+                        ));
                     }
 
                     if depth < max_depth
@@ -1254,7 +1413,9 @@ impl ZiprRegistry {
                         skipped.fetch_add(sum.skipped, Ordering::Relaxed);
                         continue;
                     }
-                    guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
+                    if !reserved_before_read {
+                        guard.reserve_files_and_bytes(depth, 1, buf.len() as u64)?;
+                    }
 
                     if tx
                         .send(TarWriteItem {
@@ -1320,12 +1481,20 @@ impl ZiprRegistry {
         // Pre-create unique parent directories locally (zero cross-thread mutex contention).
         let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
         let mut work_items: Vec<(usize, PathBuf)> = Vec::with_capacity(entries.len());
+        let strip_n = if depth == 0 {
+            options.strip_components
+        } else {
+            0
+        };
 
         for (idx, e) in entries.iter().enumerate() {
             if e.path.is_empty() || e.is_symlink {
                 continue;
             }
-            let target = sanitize_extract_path(layer_dest, &e.path)?;
+            let Some(eff_path) = validate_raw_and_strip_path(layer_dest, &e.path, strip_n)? else {
+                continue;
+            };
+            let target = sanitize_extract_path(layer_dest, &eff_path)?;
             if e.is_dir {
                 unique_dirs.insert(target);
             } else {
@@ -1347,25 +1516,15 @@ impl ZiprRegistry {
 
         if !unique_dirs.is_empty() {
             let mut dirs_vec: Vec<PathBuf> = unique_dirs.into_iter().collect();
-            dirs_vec.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+            dirs_vec.sort();
             let mut created_local: HashSet<PathBuf> = HashSet::new();
             let mut count = 0u64;
             for d in dirs_vec {
-                if !created_local.contains(&d) {
-                    fs::create_dir_all(&d)?;
-                    let mut cur = d.as_path();
-                    while cur != layer_dest {
-                        verify_existing_dir_not_symlink(cur)?;
-                        created_local.insert(cur.to_path_buf());
-                        match cur.parent() {
-                            Some(p) => cur = p,
-                            None => break,
-                        }
-                    }
-                    count += 1;
-                }
+                count += ensure_dir_no_symlink_cached(layer_dest, &d, &mut created_local)?;
             }
-            dirs_created.fetch_add(count, Ordering::Relaxed);
+            if count > 0 {
+                dirs_created.fetch_add(count, Ordering::Relaxed);
+            }
         }
 
         let total_files = work_items.len() as u64;
@@ -1386,18 +1545,69 @@ impl ZiprRegistry {
                     return Err(ZiprError::Cancelled);
                 }
                 let entry = &entries[*idx];
+                let maybe_nested_archive =
+                    depth < max_depth && looks_like_archive_ext(&entry.name);
 
                 // Zero-copy fast path for Store entries (e.g., nested ZIP shards inside an outer archive).
                 let owned_arc: Option<Arc<Vec<u8>>>;
                 let data: &[u8] = if let Some(borrowed) = container.try_borrow_store_slice(entry.id)
                 {
+                    guard.check_entry_ratio(&entry.path, entry.size, entry.packed_size)?;
+                    guard.check_entry_ratio(
+                        &entry.path,
+                        borrowed.len() as u64,
+                        entry.packed_size,
+                    )?;
+                    if !maybe_nested_archive {
+                        guard.check_budget_before_read(
+                            depth,
+                            &entry.path,
+                            borrowed.len() as u64,
+                            entry.packed_size,
+                        )?;
+                    }
                     owned_arc = None;
                     borrowed
                 } else {
-                    let arc = container.read_entry_arc(entry.id, options.password.as_deref())?;
-                    owned_arc = Some(arc);
+                    guard.check_entry_ratio(&entry.path, entry.size, entry.packed_size)?;
+                    if maybe_nested_archive && entry.size > MAX_NESTED_ARCHIVE_BYTES {
+                        return Err(ZiprError::CorruptHeader(
+                            "nested archive exceeds 2 GiB RAM inspection safety limit".into(),
+                        ));
+                    }
+                    if !maybe_nested_archive {
+                        guard.check_budget_before_read(
+                            depth,
+                            &entry.path,
+                            entry.size,
+                            entry.packed_size,
+                        )?;
+                    }
+                    if entry.solid_group.is_some() {
+                        let arc = container.read_entry_arc(entry.id, options.password.as_deref())?;
+                        owned_arc = Some(arc);
+                    } else {
+                        let read_limits = if maybe_nested_archive {
+                            let mut lim = guard.limits;
+                            lim.max_total_files = None;
+                            lim.max_total_bytes = Some(MAX_NESTED_ARCHIVE_BYTES);
+                            lim
+                        } else {
+                            guard.entry_limits(depth)
+                        };
+                        let mut buf = Vec::with_capacity((entry.size.min(64 * 1024)) as usize);
+                        container.write_entry_to(
+                            entry.id,
+                            options.password.as_deref(),
+                            &read_limits,
+                            Some(&options.cancel_flag),
+                            &mut buf,
+                        )?;
+                        owned_arc = Some(Arc::new(buf));
+                    }
                     owned_arc.as_ref().expect("just set").as_slice()
                 };
+                guard.check_entry_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
 
                 if options.verify_checksums {
                     if let Some(expected_crc) = entry.crc32 {
@@ -1446,6 +1656,7 @@ impl ZiprRegistry {
                         push_strip_nested_ext(nested_dest_buf, &entry.name);
                         if let Some((f_cnt, d_cnt, b_cnt, s_cnt)) = try_fast_unwrap_nested_zip(
                             data,
+                            layer_dest,
                             nested_dest_buf,
                             options,
                             guard,
@@ -1474,25 +1685,28 @@ impl ZiprRegistry {
                             .parent()
                             .unwrap_or(layer_dest)
                             .join(nested_dir_name);
-                        fs::create_dir_all(&nested_dest)?;
-                        verify_existing_dir_not_symlink(&nested_dest)?;
                         let sub_has_archives = (depth + 1 < max_depth)
                             && nested
                                 .entries()
                                 .iter()
                                 .any(|e| !e.is_dir && looks_like_archive_ext(&e.name));
                         if !sub_has_archives && nested.entries().len() >= 8 {
-                            let sub_bytes: u64 = nested
-                                .entries()
-                                .iter()
-                                .filter(|e| !e.is_dir)
-                                .map(|e| e.size)
-                                .fold(0u64, u64::saturating_add);
-                            guard.reserve_files_and_bytes(
-                                depth + 1,
-                                nested.entries().iter().filter(|e| !e.is_dir).count() as u64,
-                                sub_bytes,
-                            )?;
+                            let mut sub_files = 0u64;
+                            let mut sub_bytes = 0u64;
+                            for e in nested.entries() {
+                                if e.is_dir || e.is_symlink {
+                                    continue;
+                                }
+                                guard.check_entry_ratio(&e.path, e.size, e.packed_size)?;
+                                sub_files = sub_files.saturating_add(1);
+                                sub_bytes = sub_bytes.saturating_add(e.size);
+                            }
+                            let sub_limits = guard.entry_limits(depth + 1);
+                            guard.reserve_files_and_bytes(depth + 1, sub_files, sub_bytes)?;
+                            dirs_created.fetch_add(
+                                ensure_dir_no_symlink(layer_dest, &nested_dest)?,
+                                Ordering::Relaxed,
+                            );
                             let sub_opts = ExtractOptions {
                                 dest_dir: nested_dest,
                                 password: options.password.clone(),
@@ -1502,15 +1716,26 @@ impl ZiprRegistry {
                                 selected_ids: None,
                                 strip_components: 0,
                                 cancel_flag: options.cancel_flag.clone(),
-                                bomb_limits: options.bomb_limits,
+                                bomb_limits: sub_limits,
                             };
                             let sum = nested.extract_to(&sub_opts, None)?;
+                            if sum.bytes_written > sub_bytes || sum.files_extracted > sub_files {
+                                guard.reserve_files_and_bytes(
+                                    depth + 1,
+                                    sum.files_extracted.saturating_sub(sub_files),
+                                    sum.bytes_written.saturating_sub(sub_bytes),
+                                )?;
+                            }
                             files_extracted.fetch_add(sum.files_extracted, Ordering::Relaxed);
                             dirs_created.fetch_add(sum.dirs_created, Ordering::Relaxed);
                             bytes_written.fetch_add(sum.bytes_written, Ordering::Relaxed);
                             skipped.fetch_add(sum.skipped, Ordering::Relaxed);
                             return Ok(());
                         }
+                        dirs_created.fetch_add(
+                            ensure_dir_no_symlink(layer_dest, &nested_dest)?,
+                            Ordering::Relaxed,
+                        );
                         return self.extract_layer_parallel(
                             nested.as_ref(),
                             &nested_dest,
@@ -1527,7 +1752,7 @@ impl ZiprRegistry {
                         );
                     }
                     guard.reserve_files_and_bytes(depth, 1, data.len() as u64)?;
-                    if !write_fast_file_with_policy(target, data, options.conflict)? {
+                    if !write_fast_file_with_policy(layer_dest, target, data, options.conflict)? {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
                     }
@@ -1537,7 +1762,7 @@ impl ZiprRegistry {
                 }
 
                 guard.reserve_files_and_bytes(depth, 1, data.len() as u64)?;
-                if !write_fast_file_with_policy(target, data, options.conflict)? {
+                if !write_fast_file_with_policy(layer_dest, target, data, options.conflict)? {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -1658,6 +1883,106 @@ impl RecursiveGuard {
         Ok(())
     }
 
+    fn remaining_bytes(&self, depth: usize) -> Option<u64> {
+        let mut rem: Option<u64> = self
+            .limits
+            .max_total_bytes
+            .map(|max_b| max_b.saturating_sub(self.total_bytes.load(Ordering::Relaxed)));
+        if depth > 0 {
+            let nested_rem = MAX_RECURSIVE_TOTAL_BYTES
+                .saturating_sub(self.nested_bytes.load(Ordering::Relaxed));
+            rem = Some(rem.map_or(nested_rem, |r| r.min(nested_rem)));
+        }
+        rem
+    }
+
+    fn remaining_files(&self, depth: usize) -> Option<u64> {
+        let mut rem: Option<u64> = self
+            .limits
+            .max_total_files
+            .map(|max_f| max_f.saturating_sub(self.total_files.load(Ordering::Relaxed)));
+        if depth > 0 {
+            let nested_rem = MAX_RECURSIVE_TOTAL_FILES
+                .saturating_sub(self.nested_files.load(Ordering::Relaxed));
+            rem = Some(rem.map_or(nested_rem, |r| r.min(nested_rem)));
+        }
+        rem
+    }
+
+    fn entry_limits(&self, depth: usize) -> BombLimits {
+        let mut lim = self.limits;
+        if let Some(rem_b) = self.remaining_bytes(depth) {
+            lim.max_total_bytes = Some(rem_b);
+        }
+        if let Some(rem_f) = self.remaining_files(depth) {
+            lim.max_total_files = Some(rem_f);
+        }
+        lim
+    }
+
+    fn check_budget_before_read(
+        &self,
+        depth: usize,
+        entry_name: &str,
+        declared_size: u64,
+        packed_size: u64,
+    ) -> Result<()> {
+        self.check_entry_ratio(entry_name, declared_size, packed_size)?;
+        if let Some(rem_f) = self.remaining_files(depth)
+            && rem_f == 0
+        {
+            if let Some(max_files) = self.limits.max_total_files
+                && self.total_files.load(Ordering::Relaxed) >= max_files
+            {
+                let next_f = self.total_files.load(Ordering::Relaxed).saturating_add(1);
+                return Err(ZiprError::CorruptHeader(format!(
+                    "extraction bomb limit exceeded: file count {next_f} > max {max_files}"
+                )));
+            }
+            return Err(ZiprError::CorruptHeader(
+                "recursive extraction bomb safety limit exceeded".into(),
+            ));
+        }
+        if let Some(rem_b) = self.remaining_bytes(depth)
+            && declared_size > rem_b
+        {
+            if let Some(max_bytes) = self.limits.max_total_bytes {
+                let next_b = self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(declared_size);
+                if next_b > max_bytes {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "extraction bomb limit exceeded: total bytes {next_b} > max {max_bytes}"
+                    )));
+                }
+            }
+            return Err(ZiprError::CorruptHeader(
+                "recursive extraction bomb safety limit exceeded".into(),
+            ));
+        }
+        if depth > 0
+            && self.outer_packed_bytes > 0
+            && let Some(max_ratio) = self.limits.max_compression_ratio
+        {
+            let projected_nb = self
+                .nested_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(declared_size);
+            let min_bytes = self.limits.ratio_check_min_bytes.min(1024 * 1024);
+            if projected_nb >= min_bytes {
+                let ratio = (projected_nb as f64) / (self.outer_packed_bytes.max(1) as f64);
+                if ratio > max_ratio {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "recursive decompression bomb detected: cumulative expansion ratio {ratio:.1}x exceeds limit {max_ratio:.1}x ({projected_nb} bytes from {} outer archive bytes; pass --max-ratio 0 to disable for trusted archives)",
+                        self.outer_packed_bytes
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reserve_files_and_bytes(&self, depth: usize, files: u64, bytes: u64) -> Result<()> {
         let f = self.total_files.fetch_add(files, Ordering::Relaxed).saturating_add(files);
         let b = self.total_bytes.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
@@ -1731,6 +2056,7 @@ fn push_strip_nested_ext(dest: &mut PathBuf, name: &str) {
 #[allow(clippy::too_many_arguments)]
 fn try_fast_unwrap_nested_zip(
     bytes: &[u8],
+    layer_dest: &Path,
     nested_dest: &Path,
     options: &ExtractOptions,
     guard: &RecursiveGuard,
@@ -1857,6 +2183,9 @@ fn try_fast_unwrap_nested_zip(
         if !is_dir && looks_like_archive_ext(rel_path) {
             return Ok(None);
         }
+        if !is_dir {
+            guard.check_entry_ratio(rel_path, uncomp_u32 as u64, comp_u32 as u64)?;
+        }
 
         if is_dir {
             if use_dir_set {
@@ -1921,19 +2250,7 @@ fn try_fast_unwrap_nested_zip(
     }
     guard.reserve_files_and_bytes(depth, planned_files, planned_uncomp)?;
 
-    let mut dirs_created = 0u64;
-    match fs::create_dir(nested_dest) {
-        Ok(()) => dirs_created += 1,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            verify_existing_dir_not_symlink(nested_dest)?;
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(nested_dest)?;
-            verify_existing_dir_not_symlink(nested_dest)?;
-            dirs_created += 1;
-        }
-        Err(e) => return Err(ZiprError::Io(e)),
-    }
+    let mut dirs_created = ensure_dir_no_symlink(layer_dest, nested_dest)?;
 
     let mut last_dir: &str = "";
     let mut files_extracted = 0u64;
@@ -1951,18 +2268,7 @@ fn try_fast_unwrap_nested_zip(
                 path_buf.clear();
                 path_buf.push(nested_dest);
                 path_buf.push(rel_path);
-                match fs::create_dir(&*path_buf) {
-                    Ok(()) => dirs_created += 1,
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        verify_existing_dir_not_symlink(path_buf)?;
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        fs::create_dir_all(&*path_buf)?;
-                        verify_existing_dir_not_symlink(path_buf)?;
-                        dirs_created += 1;
-                    }
-                    Err(e) => return Err(ZiprError::Io(e)),
-                }
+                dirs_created += ensure_dir_no_symlink(nested_dest, path_buf)?;
                 last_dir = rel_path;
             }
             continue;
@@ -1974,18 +2280,7 @@ fn try_fast_unwrap_nested_zip(
                 path_buf.clear();
                 path_buf.push(nested_dest);
                 path_buf.push(parent_rel);
-                match fs::create_dir(&*path_buf) {
-                    Ok(()) => dirs_created += 1,
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        verify_existing_dir_not_symlink(path_buf)?;
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        fs::create_dir_all(&*path_buf)?;
-                        verify_existing_dir_not_symlink(path_buf)?;
-                        dirs_created += 1;
-                    }
-                    Err(e) => return Err(ZiprError::Io(e)),
-                }
+                dirs_created += ensure_dir_no_symlink(nested_dest, path_buf)?;
                 last_dir = parent_rel;
             }
         }
@@ -2088,8 +2383,180 @@ fn try_fast_unwrap_nested_zip(
     )))
 }
 
+/// Creates `dir` and any missing ancestors strictly under `root` one component at a time,
+/// verifying `root` and every pre-existing component before descending so a symlink such as
+/// `out/link -> outside` is rejected without creating `outside/sub`.
+fn ensure_dir_no_symlink(root: &Path, dir: &Path) -> Result<u64> {
+    verify_existing_dir_not_symlink(root)?;
+    if dir == root {
+        return Ok(0);
+    }
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| ZiprError::PathTraversal(dir.to_path_buf()))?;
+    let mut cur = root.to_path_buf();
+    let mut created = 0u64;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::create_dir(&cur) {
+                    Ok(()) => created += 1,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        verify_existing_dir_not_symlink(&cur)?;
+                    }
+                    Err(e) => return Err(ZiprError::Io(e)),
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(ZiprError::PathTraversal(dir.to_path_buf())),
+        }
+    }
+    Ok(created)
+}
+
+fn ensure_dir_no_symlink_cached(
+    root: &Path,
+    dir: &Path,
+    verified: &mut HashSet<PathBuf>,
+) -> Result<u64> {
+    if dir == root {
+        verify_existing_dir_not_symlink(root)?;
+        verified.insert(root.to_path_buf());
+        return Ok(0);
+    }
+    if verified.contains(dir) {
+        return Ok(0);
+    }
+    if !verified.contains(root) {
+        verify_existing_dir_not_symlink(root)?;
+        verified.insert(root.to_path_buf());
+    }
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| ZiprError::PathTraversal(dir.to_path_buf()))?;
+    let mut cur = root.to_path_buf();
+    let mut created = 0u64;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if verified.contains(&cur) {
+                    continue;
+                }
+                match fs::create_dir(&cur) {
+                    Ok(()) => {
+                        created += 1;
+                        verified.insert(cur.clone());
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        verify_existing_dir_not_symlink(&cur)?;
+                        verified.insert(cur.clone());
+                    }
+                    Err(e) => return Err(ZiprError::Io(e)),
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(ZiprError::PathTraversal(dir.to_path_buf())),
+        }
+    }
+    Ok(created)
+}
+
+/// Validates a raw archive entry path against traversal, absolute prefixes, and unsafe chars
+/// BEFORE applying `strip_components`. Returns `Ok(None)` for empty entries, benign TAR root
+/// entries (`.`, `./`), or entries stripped down to nothing.
+fn validate_raw_and_strip_path(
+    root: &Path,
+    raw_path: &str,
+    strip_components: usize,
+) -> Result<Option<String>> {
+    if raw_path.is_empty() {
+        return Ok(None);
+    }
+    if !is_clean_rel_vfs(raw_path) {
+        if has_unsafe_path_chars(raw_path) {
+            return Err(ZiprError::PathTraversal(PathBuf::from(raw_path)));
+        }
+        let is_benign_root = !raw_path.starts_with(['/', '\\'])
+            && !raw_path.contains("..")
+            && raw_path.split(['/', '\\']).all(|seg| seg.is_empty() || seg == ".");
+        if is_benign_root {
+            return Ok(None);
+        }
+        let _ = sanitize_extract_path(root, raw_path)?;
+    }
+    let norm = normalize_vfs_path(raw_path);
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    if strip_components > 0 {
+        Ok(strip_vfs_components(&norm, strip_components))
+    } else {
+        Ok(Some(norm))
+    }
+}
+
+/// Strict POSIX PAX extended-header parser for batched `.tar.gz` streaming.
+/// Rejects malformed/truncated framing, non-decimal or leading-zero lengths, missing delimiters,
+/// and invalid UTF-8 on `path`/`size`/`linkpath`/`GNU.sparse.*`. Accepts valid `linkpath` records
+/// (symlinks are skipped downstream) and returns `Ok(true)` if any `GNU.sparse.*` key is present.
+fn parse_pax_block_strict(
+    data: &[u8],
+    pax_path: &mut Option<String>,
+    pax_size: &mut Option<u64>,
+) -> std::result::Result<bool, ()> {
+    let mut i = 0usize;
+    let mut has_sparse = false;
+    while i < data.len() {
+        let sp_rel = data[i..].iter().position(|&b| b == b' ').ok_or(())?;
+        let sp = i + sp_rel;
+        let len_bytes = &data[i..sp];
+        if len_bytes.is_empty()
+            || len_bytes[0] == b'0'
+            || !len_bytes.iter().all(|b| b.is_ascii_digit())
+        {
+            return Err(());
+        }
+        let len_str = std::str::from_utf8(len_bytes).map_err(|_| ())?;
+        let rec_len: usize = len_str.parse().map_err(|_| ())?;
+        if rec_len < 5 {
+            return Err(());
+        }
+        let end = i.checked_add(rec_len).ok_or(())?;
+        if end > data.len() || data[end - 1] != b'\n' || sp + 1 > end - 1 {
+            return Err(());
+        }
+        let body = &data[sp + 1..end - 1];
+        let eq = body.iter().position(|&b| b == b'=').ok_or(())?;
+        let key = &body[..eq];
+        let val = &body[eq + 1..];
+        if key.is_empty() {
+            return Err(());
+        }
+        let _ = std::str::from_utf8(key).map_err(|_| ())?;
+        if key == b"path" {
+            *pax_path = Some(std::str::from_utf8(val).map_err(|_| ())?.to_string());
+        } else if key == b"size" {
+            let s = std::str::from_utf8(val)
+                .map_err(|_| ())?
+                .parse::<u64>()
+                .map_err(|_| ())?;
+            *pax_size = Some(s);
+        } else if key == b"linkpath" {
+            let _ = std::str::from_utf8(val).map_err(|_| ())?;
+        } else if key.starts_with(b"GNU.sparse") {
+            let _ = std::str::from_utf8(val).map_err(|_| ())?;
+            has_sparse = true;
+        }
+        i = end;
+    }
+    Ok(has_sparse)
+}
+
 #[inline]
 fn write_fast_file_with_policy(
+    root: &Path,
     path: &Path,
     data: &[u8],
     conflict: ConflictPolicy,
@@ -2111,8 +2578,7 @@ fn write_fast_file_with_policy(
         Ok(None) => Ok(false),
         Err(ZiprError::Io(e)) if e.kind() == ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-                verify_existing_dir_not_symlink(parent)?;
+                ensure_dir_no_symlink(root, parent)?;
             }
             if let Some(opened) = open_target_for_policy_checked(path, conflict, None)? {
                 write_opened(opened)
@@ -5486,5 +5952,531 @@ mod chaos_and_security_tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(names, vec!["keep.txt"]);
+    }
+
+    fn append_raw_tar_entry(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+        let mut hdr = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        let copy_len = name_bytes.len().min(100);
+        hdr[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", payload.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+
+    fn finish_raw_tar(out: &mut Vec<u8>) {
+        out.resize(out.len() + 1024, 0);
+    }
+
+    fn pax_record(key: &str, val: &str) -> String {
+        let body_len = key.len() + 1 + val.len() + 1;
+        let mut total = body_len + 2;
+        loop {
+            let s = format!("{total} {key}={val}\n");
+            if s.len() == total {
+                return s;
+            }
+            total = s.len();
+        }
+    }
+
+    #[test]
+    fn recursive_strip_components_outer_only_and_validates_raw_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // 1) Outer ZIP strips 1 component; nested ZIP entries stay unstripped.
+        let inner_zip = make_minimal_zip("inner/b.txt", b"hello nested");
+        let outer_zip = {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                zw.add_directory("top/", opts).unwrap();
+                zw.start_file("top/sub/a.txt", opts).unwrap();
+                zw.write_all(b"hello zip").unwrap();
+                zw.start_file("top/nested.zip", opts).unwrap();
+                zw.write_all(&inner_zip).unwrap();
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        let out_zip = tmp.path().join("out_zip");
+        let mut zip_opts = ExtractOptions::new(&out_zip);
+        zip_opts.strip_components = 1;
+        let sum = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("bundle.zip", outer_zip),
+                &zip_opts,
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum.files_extracted, 2);
+        assert_eq!(fs::read(out_zip.join("sub/a.txt")).unwrap(), b"hello zip");
+        assert!(!out_zip.join("top").exists());
+        assert_eq!(
+            fs::read(out_zip.join("nested/inner/b.txt")).unwrap(),
+            b"hello nested"
+        );
+
+        // 2) Outer .tar.gz batched streaming path strips 1 component and skips emptied dir.
+        let mut raw_tgz = Vec::new();
+        append_raw_tar_entry(&mut raw_tgz, "top/", b'5', b"");
+        append_raw_tar_entry(&mut raw_tgz, "top/sub/a.txt", b'0', b"hello tgz");
+        finish_raw_tar(&mut raw_tgz);
+        let tgz_bytes = compress_gzip(&raw_tgz, 6).unwrap();
+
+        let out_tgz = tmp.path().join("out_tgz");
+        let mut tgz_opts = ExtractOptions::new(&out_tgz);
+        tgz_opts.strip_components = 1;
+        let sum_tgz = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("bundle.tar.gz", tgz_bytes),
+                &tgz_opts,
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum_tgz.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_tgz.join("bundle/sub/a.txt")).unwrap(),
+            b"hello tgz"
+        );
+        assert!(!out_tgz.join("bundle/top").exists());
+
+        // 3) Outer .tar.gz fallback path (forced by global PAX 'g' header) also strips 1 component.
+        let mut raw_fb = Vec::new();
+        let g_rec = pax_record("comment", "hi");
+        append_raw_tar_entry(&mut raw_fb, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut raw_fb, "top/", b'5', b"");
+        append_raw_tar_entry(&mut raw_fb, "top/sub/fb.txt", b'0', b"hello fb");
+        finish_raw_tar(&mut raw_fb);
+        let fb_bytes = compress_gzip(&raw_fb, 6).unwrap();
+
+        let out_fb = tmp.path().join("out_fb");
+        let mut fb_opts = ExtractOptions::new(&out_fb);
+        fb_opts.strip_components = 1;
+        let sum_fb = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("bundle.tar.gz", fb_bytes),
+                &fb_opts,
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum_fb.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_fb.join("bundle/sub/fb.txt")).unwrap(),
+            b"hello fb"
+        );
+        assert!(!out_fb.join("bundle/top").exists());
+
+        // 4) Traversal and absolute paths are rejected BEFORE stripping.
+        let bad_zip = make_minimal_zip("top/../escape.txt", b"nope");
+        let mut bad_zip_opts = ExtractOptions::new(tmp.path().join("bad_zip"));
+        bad_zip_opts.strip_components = 1;
+        assert!(matches!(
+            reg.extract_recursive(
+                ArchiveSource::from_bytes("bad.zip", bad_zip),
+                &bad_zip_opts,
+                4,
+                None
+            ),
+            Err(ZiprError::PathTraversal(_))
+        ));
+
+        let mut bad_tar = Vec::new();
+        append_raw_tar_entry(&mut bad_tar, "/etc/passwd", b'0', b"nope");
+        finish_raw_tar(&mut bad_tar);
+        let bad_tgz = compress_gzip(&bad_tar, 6).unwrap();
+        let mut bad_tgz_opts = ExtractOptions::new(tmp.path().join("bad_tgz"));
+        bad_tgz_opts.strip_components = 1;
+        assert!(matches!(
+            reg.extract_recursive(
+                ArchiveSource::from_bytes("bad.tar.gz", bad_tgz),
+                &bad_tgz_opts,
+                4,
+                None
+            ),
+            Err(ZiprError::PathTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn recursive_depth0_ratio_bomb_and_pre_read_budget_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // 1) Depth-0 40 MiB zero-file ZIP bomb rejected under default BombLimits.
+        let bomb_zip = tmp.path().join("bomb.zip");
+        let packed = zip_writer::write_zip_parallel(
+            &bomb_zip,
+            &[ZiprInputFile {
+                vfs_path: "zeros.bin".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: vec![0u8; 40 * 1024 * 1024],
+            }],
+            6,
+        )
+        .unwrap();
+        assert!(packed < 256 * 1024, "expected tiny deflate payload, got {packed}");
+        let out_zip = tmp.path().join("out_zip");
+        let err = reg
+            .extract_recursive(
+                ArchiveSource::open_file(&bomb_zip).unwrap(),
+                &ExtractOptions::new(&out_zip),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+        assert!(err.to_string().contains("--max-ratio 0"), "{err}");
+        assert!(!out_zip.join("zeros.bin").exists());
+
+        // 2) Depth-0 40 MiB zero-file .tar.gz bomb rejected under default BombLimits.
+        let tgz_bomb = compress_gzip(&make_minimal_tar("zeros.bin", &vec![0u8; 40 * 1024 * 1024]), 6)
+            .unwrap();
+        let out_tgz = tmp.path().join("out_tgz");
+        let err_tgz = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("bomb.tar.gz", tgz_bomb),
+                &ExtractOptions::new(&out_tgz),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(err_tgz.to_string().contains("decompression bomb"), "{err_tgz}");
+        assert!(!out_tgz.join("bomb/zeros.bin").exists());
+
+        // 3) max_compression_ratio: None cleanly disables ratio guard.
+        let small_bomb = compress_gzip(&make_minimal_tar("z.bin", &vec![0u8; 2 * 1024 * 1024]), 6)
+            .unwrap();
+        let out_strict = tmp.path().join("out_strict");
+        let mut strict_opts = ExtractOptions::new(&out_strict);
+        strict_opts.bomb_limits = BombLimits {
+            max_compression_ratio: Some(100.0),
+            ratio_check_min_bytes: 256 * 1024,
+            ..BombLimits::default()
+        };
+        assert!(
+            reg.extract_recursive(
+                ArchiveSource::from_bytes("small.tar.gz", small_bomb.clone()),
+                &strict_opts,
+                4,
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("decompression bomb")
+        );
+
+        let out_disabled = tmp.path().join("out_disabled");
+        let mut disabled_opts = ExtractOptions::new(&out_disabled);
+        disabled_opts.bomb_limits = BombLimits {
+            max_compression_ratio: None,
+            ratio_check_min_bytes: 256 * 1024,
+            ..BombLimits::default()
+        };
+        let ok_sum = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("small.tar.gz", small_bomb),
+                &disabled_opts,
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ok_sum.files_extracted, 1);
+
+        // 4) Fallback .tar.gz enforces max_total_bytes on both buffered and >4 MiB entries.
+        let g_rec = pax_record("comment", "hi");
+        let mut fb_small = Vec::new();
+        append_raw_tar_entry(&mut fb_small, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut fb_small, "small.bin", b'0', &vec![1u8; 2048]);
+        finish_raw_tar(&mut fb_small);
+        let fb_small_gz = compress_gzip(&fb_small, 6).unwrap();
+
+        let out_cap_small = tmp.path().join("out_cap_small");
+        let mut cap_opts = ExtractOptions::new(&out_cap_small);
+        cap_opts.bomb_limits = BombLimits {
+            max_total_bytes: Some(512),
+            max_compression_ratio: None,
+            ..BombLimits::default()
+        };
+        let err_small = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("cap.tar.gz", fb_small_gz),
+                &cap_opts,
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err_small.to_string().contains("extraction bomb limit exceeded"),
+            "{err_small}"
+        );
+        assert!(!out_cap_small.join("cap/small.bin").exists());
+
+        let mut fb_large = Vec::new();
+        append_raw_tar_entry(&mut fb_large, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut fb_large, "big.bin", b'0', &vec![2u8; 5 * 1024 * 1024]);
+        finish_raw_tar(&mut fb_large);
+        let fb_large_gz = compress_gzip(&fb_large, 6).unwrap();
+
+        let out_cap_large = tmp.path().join("out_cap_large");
+        let mut cap_large_opts = ExtractOptions::new(&out_cap_large);
+        cap_large_opts.bomb_limits = BombLimits {
+            max_total_bytes: Some(512),
+            max_compression_ratio: None,
+            ..BombLimits::default()
+        };
+        let err_large = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("caplarge.tar.gz", fb_large_gz),
+                &cap_large_opts,
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err_large.to_string().contains("extraction bomb limit exceeded"),
+            "{err_large}"
+        );
+        assert!(!out_cap_large.join("caplarge/big.bin").exists());
+    }
+
+    #[test]
+    fn batched_tar_gz_handles_valid_pax_linkpath_sparse_and_rejects_corrupt_pax() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // 1) Valid PAX extended header with long linkpath after a regular file succeeds in batched mode.
+        let long_target = format!("/{}", "segment/".repeat(28));
+        let pax_link_body = format!(
+            "{}{}",
+            pax_record("path", "links/long_symlink"),
+            pax_record("linkpath", &long_target)
+        );
+        let mut raw_pax = Vec::new();
+        append_raw_tar_entry(&mut raw_pax, "first.txt", b'0', b"before-link");
+        append_raw_tar_entry(
+            &mut raw_pax,
+            "PaxHeaders/link",
+            b'x',
+            pax_link_body.as_bytes(),
+        );
+        append_raw_tar_entry(&mut raw_pax, "links/long_symlink", b'2', b"");
+        append_raw_tar_entry(&mut raw_pax, "after.txt", b'0', b"after-link");
+        finish_raw_tar(&mut raw_pax);
+        let pax_gz = compress_gzip(&raw_pax, 6).unwrap();
+
+        let out_pax = tmp.path().join("out_pax");
+        fs::create_dir_all(&out_pax).unwrap();
+        let pax_src = ArchiveSource::from_bytes("pax.tar.gz", pax_gz);
+        let guard = RecursiveGuard::with_source_size(BombLimits::default(), pax_src.len() as u64);
+        let sum = reg
+            .try_stream_tar_gz_batched(
+                &pax_src,
+                &ExtractOptions::new(&out_pax),
+                0,
+                4,
+                &guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected batched streaming path to succeed without fallback");
+        assert_eq!(sum.files_extracted, 2);
+        assert_eq!(fs::read(out_pax.join("pax/first.txt")).unwrap(), b"before-link");
+        assert_eq!(fs::read(out_pax.join("pax/after.txt")).unwrap(), b"after-link");
+        assert!(!out_pax.join("pax/links/long_symlink").exists());
+
+        // 2) Valid GNU.sparse.* PAX header after partial writes skips sparse entry without failing.
+        let pax_sparse_body = format!(
+            "{}{}{}{}",
+            pax_record("GNU.sparse.major", "1"),
+            pax_record("GNU.sparse.minor", "0"),
+            pax_record("GNU.sparse.realsize", "1024"),
+            pax_record("GNU.sparse.name", "sparse.bin")
+        );
+        let mut raw_sparse = Vec::new();
+        append_raw_tar_entry(&mut raw_sparse, "first.txt", b'0', b"before-sparse");
+        append_raw_tar_entry(
+            &mut raw_sparse,
+            "PaxHeaders/sparse",
+            b'x',
+            pax_sparse_body.as_bytes(),
+        );
+        append_raw_tar_entry(&mut raw_sparse, "sparse.bin", b'0', b"0123456789abcdef");
+        append_raw_tar_entry(&mut raw_sparse, "after.txt", b'0', b"after-sparse");
+        finish_raw_tar(&mut raw_sparse);
+        let sparse_gz = compress_gzip(&raw_sparse, 6).unwrap();
+
+        let out_sparse = tmp.path().join("out_sparse");
+        fs::create_dir_all(&out_sparse).unwrap();
+        let sparse_src = ArchiveSource::from_bytes("sparse.tar.gz", sparse_gz);
+        let sparse_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), sparse_src.len() as u64);
+        let sparse_sum = reg
+            .try_stream_tar_gz_batched(
+                &sparse_src,
+                &ExtractOptions::new(&out_sparse),
+                0,
+                4,
+                &sparse_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected batched streaming path to skip GNU.sparse entry cleanly");
+        assert_eq!(sparse_sum.files_extracted, 2);
+        assert_eq!(sparse_sum.skipped, 1);
+        assert!(!out_sparse.join("sparse/sparse.bin").exists());
+        assert_eq!(
+            fs::read(out_sparse.join("sparse/after.txt")).unwrap(),
+            b"after-sparse"
+        );
+
+        // 3) Truncated/corrupt PAX record after partial writes is still rejected.
+        let mut raw_bad = Vec::new();
+        append_raw_tar_entry(&mut raw_bad, "first.txt", b'0', b"before-bad");
+        append_raw_tar_entry(&mut raw_bad, "PaxHeaders/bad", b'x', b"50 path=abc\n");
+        finish_raw_tar(&mut raw_bad);
+        let bad_gz = compress_gzip(&raw_bad, 6).unwrap();
+
+        let out_bad = tmp.path().join("out_bad");
+        fs::create_dir_all(&out_bad).unwrap();
+        let bad_src = ArchiveSource::from_bytes("badpax.tar.gz", bad_gz);
+        let bad_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), bad_src.len() as u64);
+        let err = reg
+            .try_stream_tar_gz_batched(
+                &bad_src,
+                &ExtractOptions::new(&out_bad),
+                0,
+                4,
+                &bad_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ZiprError::CorruptHeader(_)), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_symlink_dir_does_not_create_outside_subdir() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // 1) Outer ZIP with link/sub/file.txt and pre-existing out/link -> outside.
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        symlink(&outside, out.join("link")).unwrap();
+
+        let arc_zip = make_minimal_zip("link/sub/file.txt", b"escape");
+        let err = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("arc.zip", arc_zip),
+                &ExtractOptions::new(&out),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ZiprError::PathTraversal(_)), "{err}");
+        assert!(!outside.join("sub").exists());
+
+        // 2) Batched .tar.gz with link/sub/file.txt and pre-existing out_tgz/arc/link -> outside_tgz.
+        let outside_tgz = tmp.path().join("outside_tgz");
+        fs::create_dir_all(&outside_tgz).unwrap();
+        let out_tgz = tmp.path().join("out_tgz");
+        fs::create_dir_all(out_tgz.join("arc")).unwrap();
+        symlink(&outside_tgz, out_tgz.join("arc/link")).unwrap();
+
+        let arc_tgz = compress_gzip(&make_minimal_tar("link/sub/file.txt", b"escape"), 6).unwrap();
+        let err_tgz = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("arc.tar.gz", arc_tgz),
+                &ExtractOptions::new(&out_tgz),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err_tgz, ZiprError::PathTraversal(_)), "{err_tgz}");
+        assert!(!outside_tgz.join("sub").exists());
+
+        // 3) Fallback .tar.gz with link/sub/file.txt and pre-existing out_fb/arc_fb/link -> outside_fb.
+        let outside_fb = tmp.path().join("outside_fb");
+        fs::create_dir_all(&outside_fb).unwrap();
+        let out_fb = tmp.path().join("out_fb");
+        fs::create_dir_all(out_fb.join("arc_fb")).unwrap();
+        symlink(&outside_fb, out_fb.join("arc_fb/link")).unwrap();
+
+        let mut raw_fb = Vec::new();
+        let g_rec = pax_record("comment", "hi");
+        append_raw_tar_entry(&mut raw_fb, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut raw_fb, "link/sub/file.txt", b'0', b"escape");
+        finish_raw_tar(&mut raw_fb);
+        let arc_fb = compress_gzip(&raw_fb, 6).unwrap();
+        let err_fb = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("arc_fb.tar.gz", arc_fb),
+                &ExtractOptions::new(&out_fb),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err_fb, ZiprError::PathTraversal(_)), "{err_fb}");
+        assert!(!outside_fb.join("sub").exists());
+
+        // 4) Nested ZIP fast unwrap path with link/sub/file.txt (no link/ dir entry).
+        let outside_nested = tmp.path().join("outside_nested");
+        fs::create_dir_all(&outside_nested).unwrap();
+        let out_nested = tmp.path().join("out_nested");
+        fs::create_dir_all(out_nested.join("bundle")).unwrap();
+        symlink(&outside_nested, out_nested.join("bundle/link")).unwrap();
+
+        let outer_nested = make_minimal_zip(
+            "bundle.zip",
+            &make_minimal_zip("link/sub/file.txt", b"escape"),
+        );
+        let err_nested = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("outer.zip", outer_nested),
+                &ExtractOptions::new(&out_nested),
+                4,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_nested, ZiprError::PathTraversal(_)),
+            "{err_nested}"
+        );
+        assert!(!outside_nested.join("sub").exists());
     }
 }
