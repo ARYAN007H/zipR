@@ -42,16 +42,190 @@ struct Cli {
     command: Commands,
 }
 
+const MAX_PASSWORD_STDIN_BYTES: usize = 4096;
+const MAX_BENCH_MB: usize = 1024;
+const MIB_BYTES: usize = 1024 * 1024;
+
+fn resolve_password_from_reader<R: std::io::BufRead>(reader: R) -> Result<String> {
+    use std::io::{BufRead, Read};
+
+    let mut buf = Vec::new();
+    // Allow up to 2 extra bytes for trailing CRLF on an exact MAX_PASSWORD_STDIN_BYTES password
+    // while keeping stdin reads strictly bounded and avoiding mid-UTF-8 truncation on oversize input.
+    let read = reader
+        .take((MAX_PASSWORD_STDIN_BYTES as u64).saturating_add(2))
+        .read_until(b'\n', &mut buf)?;
+    if read == 0 {
+        anyhow::bail!("--password-stdin reached EOF without reading a password");
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if buf.len() > MAX_PASSWORD_STDIN_BYTES {
+        anyhow::bail!(
+            "--password-stdin exceeds the {MAX_PASSWORD_STDIN_BYTES}-byte safety limit"
+        );
+    }
+    if buf.is_empty() {
+        anyhow::bail!("--password-stdin received an empty password");
+    }
+    String::from_utf8(buf).map_err(|e| anyhow::anyhow!("--password-stdin is not valid UTF-8: {e}"))
+}
+
 fn resolve_password(password: Option<String>, password_stdin: bool) -> Result<Option<String>> {
     if !password_stdin {
         return Ok(password);
     }
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    while line.ends_with(['\n', '\r']) {
-        line.pop();
+    let stdin = std::io::stdin();
+    let pw = resolve_password_from_reader(stdin.lock())?;
+    Ok(Some(pw))
+}
+
+fn resolve_bench_bytes(mb: usize) -> Result<usize> {
+    if mb > MAX_BENCH_MB {
+        anyhow::bail!(
+            "--mb {mb} exceeds the maximum supported benchmark size of {MAX_BENCH_MB} MiB"
+        );
     }
-    Ok(Some(line))
+    mb.max(1)
+        .checked_mul(MIB_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("--mb {mb} overflows byte count calculation"))
+}
+
+fn validate_extract_mode(
+    recursive: bool,
+    stdout: bool,
+    strip_components: usize,
+    entries: &[String],
+    exclude: &[String],
+) -> Result<()> {
+    if recursive && (!entries.is_empty() || !exclude.is_empty()) {
+        anyhow::bail!("--recursive cannot be combined with entry filters or --exclude");
+    }
+    if stdout && recursive {
+        anyhow::bail!("--stdout cannot be combined with --recursive");
+    }
+    if stdout && strip_components > 0 {
+        anyhow::bail!("--stdout cannot be combined with --strip-components");
+    }
+    Ok(())
+}
+
+fn resolve_conflict_choice(
+    overwrite: bool,
+    skip_existing: bool,
+    conflict: Option<ConflictChoice>,
+    is_interactive: bool,
+    stdout: bool,
+) -> Result<ConflictChoice> {
+    let chosen = if overwrite {
+        ConflictChoice::Overwrite
+    } else if skip_existing {
+        ConflictChoice::Skip
+    } else if let Some(c) = conflict {
+        c
+    } else if is_interactive {
+        ConflictChoice::Ask
+    } else {
+        ConflictChoice::Skip
+    };
+    if !stdout && chosen == ConflictChoice::Ask && !is_interactive {
+        anyhow::bail!(
+            "--conflict ask requires an interactive terminal (stdin and stderr must be TTYs); use --conflict skip, overwrite, or rename"
+        );
+    }
+    Ok(chosen)
+}
+
+fn check_extract_target_conflict(dest: &std::path::Path, eff_path: &str) -> Result<bool> {
+    let target = zipr_core::sanitize_extract_path(dest, eff_path)?;
+    let rel = target
+        .strip_prefix(dest)
+        .map_err(|_| zipr_core::ZiprError::PathTraversal(target.clone()))?;
+    let mut cur = dest.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        cur.push(comp);
+        if components.peek().is_some() {
+            match zipr_core::verify_existing_dir_not_symlink(&cur) {
+                Ok(()) => {}
+                Err(zipr_core::ZiprError::Io(e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    // Stat the normalized `cur` path (without any trailing slash) so dangling symlinks
+    // are reported as conflicts and symlinks themselves are never followed.
+    match std::fs::symlink_metadata(&cur) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn map_preview_result<T>(
+    result: zipr_core::Result<T>,
+    on_ok: impl FnOnce(T) -> Result<PreviewKind>,
+) -> Result<PreviewKind> {
+    match result {
+        Ok(val) => on_ok(val),
+        Err(zipr_core::ZiprError::PasswordRequired | zipr_core::ZiprError::InvalidPassword) => {
+            Ok(PreviewKind::Encrypted)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn load_preview_kind(
+    registry: &ZiprRegistry,
+    archive: &std::path::Path,
+    entry: &str,
+    password: Option<&str>,
+    max_bytes: usize,
+) -> Result<PreviewKind> {
+    let src = ArchiveSource::open_file(archive)?;
+    let b = src.as_bytes();
+    let is_zipr = b.len() >= zipr_format::HEADER_SIZE + zipr_format::FOOTER_SIZE
+        && ((&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC
+            && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC)
+            || (&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC_V2
+                && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC_V2));
+    if is_zipr {
+        let res = zipr_format::ZiprContainer::read_single_entry_fast(
+            &src,
+            entry,
+            password,
+            Some(max_bytes),
+        );
+        map_preview_result(res, |opt| {
+            let (found, data) = opt.ok_or_else(|| {
+                anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(entry, false))
+            })?;
+            Ok(classify_preview(&found.name, found.size, &data, max_bytes))
+        })
+    } else {
+        let open_res = registry.open_source(src, password);
+        map_preview_result(open_res, |container| {
+            let found = container
+                .entries()
+                .iter()
+                .find(|e| e.path == entry || e.name == entry)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(entry, false))
+                })?;
+            let read_res = container.read_entry_bytes(found.id, password, Some(max_bytes));
+            map_preview_result(read_res, |data| {
+                Ok(classify_preview(&found.name, found.size, &data, max_bytes))
+            })
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -124,39 +298,49 @@ impl OutFormat {
     }
 }
 
-fn infer_out_format(dest: &std::path::Path) -> OutFormat {
+fn infer_out_format(dest: &std::path::Path) -> Result<OutFormat> {
     let lower = dest
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-        OutFormat::TarZst
+        Ok(OutFormat::TarZst)
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        OutFormat::TarGz
+        Ok(OutFormat::TarGz)
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        OutFormat::TarXz
+        Ok(OutFormat::TarXz)
     } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        OutFormat::TarBz2
+        Ok(OutFormat::TarBz2)
+    } else if lower.ends_with(".tar.lz4") || lower.ends_with(".tar.br") {
+        anyhow::bail!(
+            "cannot infer output format from '{}'; compound format is not supported (pass --format explicitly to override)",
+            dest.display()
+        )
+    } else if lower.ends_with(".zipr") {
+        Ok(OutFormat::Zipr)
     } else if lower.ends_with(".zip") {
-        OutFormat::Zip
+        Ok(OutFormat::Zip)
     } else if lower.ends_with(".7z") {
-        OutFormat::SevenZ
+        Ok(OutFormat::SevenZ)
     } else if lower.ends_with(".tar") {
-        OutFormat::Tar
+        Ok(OutFormat::Tar)
     } else if lower.ends_with(".gz") {
-        OutFormat::Gz
+        Ok(OutFormat::Gz)
     } else if lower.ends_with(".xz") {
-        OutFormat::Xz
+        Ok(OutFormat::Xz)
     } else if lower.ends_with(".bz2") {
-        OutFormat::Bz2
+        Ok(OutFormat::Bz2)
     } else if lower.ends_with(".zst") {
-        OutFormat::Zst
+        Ok(OutFormat::Zst)
     } else if lower.ends_with(".br") {
-        OutFormat::Br
+        Ok(OutFormat::Br)
     } else if lower.ends_with(".lz4") {
-        OutFormat::Lz4
+        Ok(OutFormat::Lz4)
     } else {
-        OutFormat::Zipr
+        anyhow::bail!(
+            "cannot infer output format from '{}' (supported: .zipr, .zip, .7z, .tar, .tar.zst/.tzst, .tar.gz/.tgz, .tar.xz/.txz, .tar.bz2/.tbz2, .gz, .xz, .bz2, .zst, .br, .lz4); pass --format explicitly",
+            dest.display()
+        )
     }
 }
 
@@ -307,7 +491,7 @@ enum Commands {
     Pack {
         source: PathBuf,
         dest: PathBuf,
-        #[arg(short, long, value_enum, help = "Output format (auto-detected from destination extension; defaults to zipr)")]
+        #[arg(short, long, value_enum, help = "Output format (auto-detected from destination extension)")]
         format: Option<OutFormat>,
         #[arg(long, value_enum, default_value = "zstd")]
         codec: ZiprCodecChoice,
@@ -816,35 +1000,30 @@ fn main() -> Result<()> {
             entries,
         } => {
             use std::io::{IsTerminal, Write};
+            validate_extract_mode(recursive, stdout, strip_components, &entries, &exclude)?;
+            let is_interactive =
+                std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let chosen = resolve_conflict_choice(
+                overwrite,
+                skip_existing,
+                conflict,
+                is_interactive,
+                stdout,
+            )?;
+            let max_compression_ratio = resolve_max_ratio(max_ratio)?;
             let entries = expand_listfile_args(&entries)?;
             let mut opts = ExtractOptions::new(&dest);
             opts.password = resolve_password(password, password_stdin)?;
-            let chosen = if overwrite {
-                ConflictChoice::Overwrite
-            } else if skip_existing {
-                ConflictChoice::Skip
-            } else if let Some(c) = conflict {
-                c
-            } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-                ConflictChoice::Ask
-            } else {
-                ConflictChoice::Skip
-            };
             opts.conflict = match chosen {
                 ConflictChoice::Overwrite => ConflictPolicy::Overwrite,
                 ConflictChoice::Rename => ConflictPolicy::Rename,
-                ConflictChoice::Skip => ConflictPolicy::Skip,
-                ConflictChoice::Ask => ConflictPolicy::Skip,
+                ConflictChoice::Skip | ConflictChoice::Ask => ConflictPolicy::Skip,
             };
             opts.verify_checksums = !no_verify;
             opts.strip_components = strip_components;
             opts.bomb_limits.max_total_bytes = max_bytes;
             opts.bomb_limits.max_total_files = max_files;
-            opts.bomb_limits.max_compression_ratio = if max_ratio > 0.0 {
-                Some(max_ratio)
-            } else {
-                None
-            };
+            opts.bomb_limits.max_compression_ratio = max_compression_ratio;
 
             if stdout {
                 let container = if no_unwrap_tar {
@@ -862,7 +1041,7 @@ fn main() -> Result<()> {
                 let mut total_written = 0u64;
                 let mut total_files = 0u64;
                 for e in container.entries() {
-                    if e.is_dir {
+                    if e.is_dir || e.is_symlink {
                         continue;
                     }
                     if !needles.is_empty()
@@ -967,10 +1146,7 @@ fn main() -> Result<()> {
                     }
                     opts.selected_ids = Some(matched);
                 }
-                if chosen == ConflictChoice::Ask
-                    && std::io::stdin().is_terminal()
-                    && std::io::stderr().is_terminal()
-                {
+                if chosen == ConflictChoice::Ask && is_interactive {
                     let selected_filter: Option<std::collections::HashSet<u64>> =
                         opts.selected_ids.as_ref().map(|v| v.iter().copied().collect());
                     let mut overwrite_ids = Vec::new();
@@ -1001,10 +1177,14 @@ fn main() -> Result<()> {
                         } else {
                             e.path.clone()
                         };
-                        let exists = zipr_core::sanitize_extract_path(&dest, &eff_path)
-                            .map(|p| p.exists())
-                            .unwrap_or(false);
-                        if !exists {
+                        if opts.strip_components > 0
+                            && e.path.split(['/', '\\']).any(|seg| seg == "..")
+                        {
+                            return Err(
+                                zipr_core::ZiprError::PathTraversal(PathBuf::from(&e.path)).into(),
+                            );
+                        }
+                        if !check_extract_target_conflict(&dest, &eff_path)? {
                             clean_ids.push(e.id);
                             continue;
                         }
@@ -1094,7 +1274,10 @@ fn main() -> Result<()> {
                 None => None,
             };
             let password = resolve_password(password, password_stdin)?;
-            let format = format.unwrap_or_else(|| infer_out_format(&dest));
+            let format = match format {
+                Some(f) => f,
+                None => infer_out_format(&dest)?,
+            };
             let fmt = build_pack_format(
                 format,
                 codec,
@@ -1148,40 +1331,7 @@ fn main() -> Result<()> {
             stdout,
         } => {
             let password = resolve_password(password, password_stdin)?;
-            let (found, data) = if !stdout {
-                let src = ArchiveSource::open_file(&archive)?;
-                let b = src.as_bytes();
-                let is_zipr = b.len() >= zipr_format::HEADER_SIZE + zipr_format::FOOTER_SIZE
-                    && ((&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC
-                        && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC)
-                        || (&b[0..6] == zipr_format::ZIPR_HEADER_MAGIC_V2
-                            && &b[b.len() - 64..b.len() - 58] == zipr_format::ZIPR_FOOTER_MAGIC_V2));
-                if is_zipr {
-                    zipr_format::ZiprContainer::read_single_entry_fast(
-                        &src,
-                        &entry,
-                        password.as_deref(),
-                        Some(max_bytes),
-                    )?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Entry '{}' not found", sanitize_terminal_text(&entry, false))
-                    })?
-                } else {
-                    let container = registry.open_source(src, password.as_deref())?;
-                    let f = container
-                        .entries()
-                        .iter()
-                        .find(|e| e.path == entry || e.name == entry)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Entry '{}' not found",
-                                sanitize_terminal_text(&entry, false)
-                            )
-                        })?;
-                    let d = container.read_entry_bytes(f.id, password.as_deref(), Some(max_bytes))?;
-                    (f.clone(), d)
-                }
-            } else {
+            if stdout {
                 let container = registry.open_path(&archive, password.as_deref())?;
                 let f = container
                     .entries()
@@ -1203,8 +1353,14 @@ fn main() -> Result<()> {
                 )?;
                 out_lock.flush()?;
                 return Ok(());
-            };
-            match classify_preview(&found.name, found.size, &data, max_bytes) {
+            }
+            match load_preview_kind(
+                &registry,
+                &archive,
+                &entry,
+                password.as_deref(),
+                max_bytes,
+            )? {
                 PreviewKind::Code {
                     language,
                     text,
@@ -1273,8 +1429,10 @@ fn main() -> Result<()> {
             );
         }
         Commands::Bench { mb } => {
-            println!("Running live SIMD codec benchmark ({mb} MiB payload)...");
-            let rows = run_live_benchmark(mb.max(1) * 1024 * 1024)?;
+            let sample_bytes = resolve_bench_bytes(mb)?;
+            let effective_mb = sample_bytes / MIB_BYTES;
+            println!("Running live SIMD codec benchmark ({effective_mb} MiB payload)...");
+            let rows = run_live_benchmark(sample_bytes)?;
             println!(
                 "{:<10} {:>14} {:>16} {:>10} {:>12}",
                 "CODEC", "COMPRESS", "DECOMPRESS", "RATIO", "PACKED"
@@ -1642,18 +1800,25 @@ mod tests {
 
     #[test]
     fn infers_compound_and_single_stream_formats() {
-        assert_eq!(infer_out_format(Path::new("a.tar.gz")).label(), "tar.gz");
-        assert_eq!(infer_out_format(Path::new("a.tar.xz")).label(), "tar.xz");
-        assert_eq!(infer_out_format(Path::new("a.tar.bz2")).label(), "tar.bz2");
-        assert_eq!(infer_out_format(Path::new("a.tar.zst")).label(), "tar.zst");
-        assert_eq!(infer_out_format(Path::new("a.gz")).label(), "gz");
-        assert_eq!(infer_out_format(Path::new("a.xz")).label(), "xz");
-        assert_eq!(infer_out_format(Path::new("a.bz2")).label(), "bz2");
-        assert_eq!(infer_out_format(Path::new("a.zst")).label(), "zst");
-        assert_eq!(infer_out_format(Path::new("a.br")).label(), "br");
-        assert_eq!(infer_out_format(Path::new("a.lz4")).label(), "lz4");
-        assert_eq!(infer_out_format(Path::new("a.7z")).label(), "7z");
-        assert_eq!(infer_out_format(Path::new("a.zip")).label(), "zip");
+        assert_eq!(infer_out_format(Path::new("a.tar.gz")).unwrap().label(), "tar.gz");
+        assert_eq!(infer_out_format(Path::new("a.tar.xz")).unwrap().label(), "tar.xz");
+        assert_eq!(infer_out_format(Path::new("a.tar.bz2")).unwrap().label(), "tar.bz2");
+        assert_eq!(infer_out_format(Path::new("a.tar.zst")).unwrap().label(), "tar.zst");
+        assert_eq!(infer_out_format(Path::new("a.gz")).unwrap().label(), "gz");
+        assert_eq!(infer_out_format(Path::new("a.xz")).unwrap().label(), "xz");
+        assert_eq!(infer_out_format(Path::new("a.bz2")).unwrap().label(), "bz2");
+        assert_eq!(infer_out_format(Path::new("a.zst")).unwrap().label(), "zst");
+        assert_eq!(infer_out_format(Path::new("a.br")).unwrap().label(), "br");
+        assert_eq!(infer_out_format(Path::new("a.lz4")).unwrap().label(), "lz4");
+        assert_eq!(infer_out_format(Path::new("a.7z")).unwrap().label(), "7z");
+        assert_eq!(infer_out_format(Path::new("a.zip")).unwrap().label(), "zip");
+        assert_eq!(infer_out_format(Path::new("a.zipr")).unwrap().label(), "zipr");
+        assert_eq!(infer_out_format(Path::new("a.ZIPR")).unwrap().label(), "zipr");
+        assert!(infer_out_format(Path::new("out.rar")).is_err());
+        assert!(infer_out_format(Path::new("out.tar.lz4")).is_err());
+        assert!(infer_out_format(Path::new("out.tar.br")).is_err());
+        assert!(infer_out_format(Path::new("backup")).is_err());
+        assert!(infer_out_format(Path::new("")).is_err());
     }
 
     #[test]
@@ -2055,6 +2220,219 @@ mod tests {
             Some(f64::INFINITY)
         );
         assert!(super::resolve_max_ratio(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn resolves_bench_bytes_bounds() {
+        assert_eq!(super::resolve_bench_bytes(0).unwrap(), 1024 * 1024);
+        assert_eq!(super::resolve_bench_bytes(1).unwrap(), 1024 * 1024);
+        assert_eq!(super::resolve_bench_bytes(8).unwrap(), 8 * 1024 * 1024);
+        assert_eq!(
+            super::resolve_bench_bytes(super::MAX_BENCH_MB).unwrap(),
+            super::MAX_BENCH_MB * 1024 * 1024
+        );
+        assert!(super::resolve_bench_bytes(super::MAX_BENCH_MB + 1).is_err());
+        assert!(super::resolve_bench_bytes(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn validates_extract_mode_conflicts() {
+        let entry = vec!["a.txt".to_string()];
+        let excl = vec!["*.log".to_string()];
+
+        assert!(super::validate_extract_mode(true, false, 0, &[], &[]).is_ok());
+        assert!(super::validate_extract_mode(false, true, 0, &entry, &excl).is_ok());
+        assert!(super::validate_extract_mode(false, false, 2, &entry, &excl).is_ok());
+
+        let err = super::validate_extract_mode(true, false, 0, &entry, &[]).unwrap_err();
+        assert!(err.to_string().contains("--recursive"), "{err}");
+        assert!(super::validate_extract_mode(true, false, 0, &[], &excl).is_err());
+
+        let err = super::validate_extract_mode(true, true, 0, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("--stdout"), "{err}");
+        let err = super::validate_extract_mode(false, true, 1, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("--strip-components"), "{err}");
+    }
+
+    #[test]
+    fn resolves_conflict_choice_for_tty_and_non_tty() {
+        use super::ConflictChoice;
+
+        assert!(matches!(
+            super::resolve_conflict_choice(false, false, None, false, false),
+            Ok(ConflictChoice::Skip)
+        ));
+        assert!(matches!(
+            super::resolve_conflict_choice(false, false, None, true, false),
+            Ok(ConflictChoice::Ask)
+        ));
+        assert!(matches!(
+            super::resolve_conflict_choice(false, false, Some(ConflictChoice::Ask), true, false),
+            Ok(ConflictChoice::Ask)
+        ));
+        let err = super::resolve_conflict_choice(
+            false,
+            false,
+            Some(ConflictChoice::Ask),
+            false,
+            false,
+        )
+        .err()
+        .expect("explicit --conflict ask must fail when non-TTY");
+        assert!(err.to_string().contains("--conflict ask"), "{err}");
+        assert!(matches!(
+            super::resolve_conflict_choice(false, false, Some(ConflictChoice::Ask), false, true),
+            Ok(ConflictChoice::Ask)
+        ));
+        assert!(matches!(
+            super::resolve_conflict_choice(true, false, None, false, false),
+            Ok(ConflictChoice::Overwrite)
+        ));
+        assert!(matches!(
+            super::resolve_conflict_choice(false, true, None, true, false),
+            Ok(ConflictChoice::Skip)
+        ));
+        assert!(matches!(
+            super::resolve_conflict_choice(false, false, Some(ConflictChoice::Rename), false, false),
+            Ok(ConflictChoice::Rename)
+        ));
+    }
+
+    #[test]
+    fn resolves_password_from_reader_bounds_and_line_endings() {
+        let err = super::resolve_password_from_reader(b"".as_slice()).unwrap_err();
+        assert!(err.to_string().contains("EOF"), "{err}");
+
+        let err = super::resolve_password_from_reader(b"\n".as_slice()).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        let err = super::resolve_password_from_reader(b"\r\n".as_slice()).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        assert_eq!(
+            super::resolve_password_from_reader(b"secret\n".as_slice()).unwrap(),
+            "secret"
+        );
+        assert_eq!(
+            super::resolve_password_from_reader(b"secret\r\n".as_slice()).unwrap(),
+            "secret"
+        );
+        assert_eq!(
+            super::resolve_password_from_reader(b"secret".as_slice()).unwrap(),
+            "secret"
+        );
+        assert_eq!(
+            super::resolve_password_from_reader(b"first\nsecond\n".as_slice()).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            super::resolve_password_from_reader(b"secret\r\r\n".as_slice()).unwrap(),
+            "secret\r"
+        );
+
+        let exact = vec![b'a'; super::MAX_PASSWORD_STDIN_BYTES];
+        let exact_str = "a".repeat(super::MAX_PASSWORD_STDIN_BYTES);
+        assert_eq!(
+            super::resolve_password_from_reader(exact.as_slice()).unwrap(),
+            exact_str
+        );
+
+        let mut exact_lf = exact.clone();
+        exact_lf.push(b'\n');
+        assert_eq!(
+            super::resolve_password_from_reader(exact_lf.as_slice()).unwrap(),
+            exact_str
+        );
+
+        let mut exact_crlf = exact.clone();
+        exact_crlf.extend_from_slice(b"\r\n");
+        assert_eq!(
+            super::resolve_password_from_reader(exact_crlf.as_slice()).unwrap(),
+            exact_str
+        );
+
+        let over = vec![b'a'; super::MAX_PASSWORD_STDIN_BYTES + 1];
+        let err = super::resolve_password_from_reader(over.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        let mut over_lf = over;
+        over_lf.push(b'\n');
+        let err = super::resolve_password_from_reader(over_lf.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        let mut exact_lone_cr = exact.clone();
+        exact_lone_cr.push(b'\r');
+        let err = super::resolve_password_from_reader(exact_lone_cr.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        let mut over_utf8 = exact;
+        over_utf8.extend_from_slice("éé".as_bytes());
+        let err = super::resolve_password_from_reader(over_utf8.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "{err}");
+
+        let err = super::resolve_password_from_reader(b"\xff\xfe\n".as_slice()).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn check_extract_target_conflict_handles_missing_and_regular_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("exists.txt"), b"data").unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+
+        assert!(!super::check_extract_target_conflict(tmp.path(), "missing.txt").unwrap());
+        assert!(!super::check_extract_target_conflict(tmp.path(), "newdir/file.txt").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "exists.txt").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "dir").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "exists.txt/child.txt").is_err());
+        assert!(super::check_extract_target_conflict(tmp.path(), "../escape.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_extract_target_conflict_detects_dangling_and_parent_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"nope").unwrap();
+        std::fs::write(tmp.path().join("real.txt"), b"ok").unwrap();
+
+        std::os::unix::fs::symlink(tmp.path().join("does_not_exist"), tmp.path().join("dangling"))
+            .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real.txt"), tmp.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("sub_link")).unwrap();
+
+        assert!(super::check_extract_target_conflict(tmp.path(), "dangling").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "dangling/").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "link").unwrap());
+        assert!(super::check_extract_target_conflict(tmp.path(), "sub_link/secret.txt").is_err());
+        assert!(super::check_extract_target_conflict(tmp.path(), "dangling/child.txt").is_err());
+    }
+
+    #[test]
+    fn maps_preview_password_errors_to_encrypted_kind() {
+        let ok = super::map_preview_result(Ok(b"fn main() {}\n".to_vec()), |data| {
+            Ok(zipr_core::classify_preview("main.rs", data.len() as u64, &data, 1024))
+        })
+        .unwrap();
+        assert!(!matches!(ok, zipr_core::PreviewKind::Encrypted));
+
+        for err in [
+            zipr_core::ZiprError::PasswordRequired,
+            zipr_core::ZiprError::InvalidPassword,
+        ] {
+            let mapped = super::map_preview_result(
+                Err::<Vec<u8>, _>(err),
+                |_| unreachable!("error arm must map to PreviewKind::Encrypted"),
+            )
+            .unwrap();
+            assert!(matches!(mapped, zipr_core::PreviewKind::Encrypted));
+        }
+
+        let other = super::map_preview_result(
+            Err::<Vec<u8>, _>(zipr_core::ZiprError::CorruptHeader("boom".into())),
+            |_| unreachable!("non-password error must propagate"),
+        );
+        assert!(other.is_err());
     }
 }
 
