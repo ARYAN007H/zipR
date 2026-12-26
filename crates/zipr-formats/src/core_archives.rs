@@ -1756,12 +1756,12 @@ fn drain_reader_to_eof<R: Read>(reader: &mut R) -> io::Result<()> {
             Ok(0) => return Ok(()),
             Ok(n) => {
                 drained = drained.saturating_add(n as u64);
-                if drained > zipr_codecs::MAX_DECOMPRESS_LIMIT as u64 {
+                if drained > zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "trailing compressed stream data exceeds safety limit ({} bytes)",
-                            zipr_codecs::MAX_DECOMPRESS_LIMIT
+                            zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT
                         ),
                     ));
                 }
