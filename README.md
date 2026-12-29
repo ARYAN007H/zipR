@@ -15,16 +15,16 @@ High-speed, parallel archive engine and desktop workbench built in **Rust + GPUI
 zipR is organized as a 7-crate Rust workspace:
 
 - `zipr-core`: Memory-mapped `ArchiveSource`, `VfsEntry`, `ArchiveContainer` (including zero-disk `verify_all`), parallel `extract_to` with symlink-safe pre-deduplicated directory creation, `SolidBlockCache`, `BombGuard`, Zip-Slip/BiDi/ADS/reserved-name path sanitization, OS-gated metadata restoration (including reverse-depth directory `mtime`s), and preview classification.
-- `zipr-codecs`: SIMD `zlib-rs` (via `flate2`), `zstd` (including dictionary-aware bulk contexts), `lzma-rust2`, `bzip2`, `brotli`, `lz4_flex`, clean-room **LZX / XPRESS / LZMS / LZFSE / LZVN**, BCJ/Delta/LZW/SZDD filters, BLAKE3 (plain and keyed), ECMA-182 CRC64, RFC 7693 BLAKE2sp, Argon2id (bounded 1–256 MiB), and XChaCha20-Poly1305 AEAD.
-- `zipr-format`: Native `.zipr` chunk-indexed container format with an O(1) tail directory (`ZIPR\x01\x00`/`RPIZ\x01\x00` plaintext v1, and `ZIPR\x02\x00`/`RPIZ\x02\x00` authenticated v2 using Argon2id subkeys, keyed BLAKE3, and XChaCha20-Poly1305 AAD), bounded Zstd dictionary training (`FLAG_ZSTD_DICT`, opt-out via `--no-dict`), parallel chunk compression, deduplication, and zero-disk unique-chunk verification.
+- `zipr-codecs`: SIMD `zlib-rs` (via `flate2`), `zstd` (including dictionary-aware bulk contexts), `lzma-rust2`, `bzip2`, `brotli`, `lz4_flex`, clean-room **LZX / XPRESS / LZMS / LZFSE / LZVN**, BCJ/Delta/LZW/SZDD filters, BLAKE3 (plain and keyed), ECMA-182 CRC64, RFC 7693 BLAKE2sp, Argon2id (bounded 1–128 MiB, `t <= 8`, `p <= 4`, work `<= 512 MiB`-passes), and XChaCha20-Poly1305 AEAD.
+- `zipr-format`: Native `.zipr` chunk-indexed container format with an O(1) tail directory (`ZIPR\x01\x00`/`RPIZ\x01\x00` plaintext v1, and `ZIPR\x02\x00`/`RPIZ\x02\x00` authenticated v2 using Argon2id subkeys, keyed BLAKE3, and XChaCha20-Poly1305 AAD), bounded Zstd dictionary training (`FLAG_ZSTD_DICT`, opt-out via `--no-dict`), 64 MiB directory/chunk decompression caps, full MAC verification, atomic writes, parallel chunk compression, deduplication, and zero-disk unique-chunk verification.
 - `zipr-rar`: Clean-room **RAR4** (`m0..m5` LZ/PPMd/filter decompression, solid chains, AES-128) and **RAR5** parser/extractor written strictly from public format specifications.
-- `zipr-formats`: Multi-layer format detector and container implementations recognizing **59 formats**, including:
+- `zipr-formats`: Multi-layer format detector and container implementations covering **59 formats** (10 full read+write, 49 extract-only, 0 identify-only), including:
   - ZIP (O(1) pre-indexed offset table + parallel Rayon `verify_all` + WinZip AE-2 encryption), 7z (smart solid `COPY` / `BCJ_X86 + LZMA2` / `LZMA2` blocks, AES-256 encryption, `NtTime` & Unix mode bits), TAR, atomic zero-recompress archive mutation (`delete`/`rename`/`update`), and single-pass pipelined `CompoundTarContainer` (`.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, bounded background decode thread for streams >= 2 MiB).
   - Single-stream codecs (`XZ`/multi-stream, `LZMA`, `GZ`, `BZ2`, `ZSTD`, `BR`, `LZ4`, `.Z`).
   - Installers & packages (`CAB`, `CFB`/`MSI` with full DIFAT + FAT + mini-FAT traversal and 64-bit v4 sizes, `AR`/`DEB`, `RPM`, `CPIO`, `ARJ`, `LZH`, `MSLZ`, `CHM`, `WIM`, `XAR`, `NSIS`).
   - Disk images, filesystems & binaries (`ISO-9660+Joliet`, `UDF`, `Android Sparse/LP/AVB`, `SquashFS v4`, `CramFS`, `EXT2/3/4`, `HFS+`, `APFS`, `LVM2`, `UEFI FV`, `DMG`, `VHD`, `VHDX`, `VDI`, `VMDK`, `QCOW2`, `NTFS` with USA fixups and Win32/POSIX names, `ELF`, `PE`, `Mach-O`, `MUB`, `IHEX`, `SWF`, `FLV`).
-- `zipr-cli`: High-throughput CLI (`list`, `extract`, `pack`, `preview`, `verify`, `bench`, `formats`).
-- `zipr-app`: Dark Obsidian **GPUI** desktop workbench (`zipr-gui`) with off-thread `cx.spawn` + `background_executor` extraction, zero-disk `verify_all`, preview (with stale-selection guard), nested archive diving, default sibling extract dir (`<parent>/<stem>`), conflict toggle (`Skip`/`Overwrite`/`Rename`), live `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette.
+- `zipr-cli`: High-throughput CLI (`list`, `extract`, `pack`, `preview`, `verify`, `bench`, `formats`, `hash`, `delete`, `rename`, `update`).
+- `zipr-app`: Dark Obsidian **GPUI** desktop workbench (`zipr-gui`) with off-thread `cx.spawn` + `background_executor` extraction/navigation/preview, unlock flow for header-encrypted archives, zero-disk `verify_all`, preview (with stale-selection guard and syntax-highlight caching), extract selection, nested archive diving, default sibling extract dir (`<parent>/<stem>`), conflict toggle (`Skip`/`Overwrite`/`Rename`), live `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette.
 
 ## CLI Usage
 
@@ -35,15 +35,21 @@ zipr x archive.rar -o ./out                        # Extract into ./out
 zipr a ./folder backup.zip                         # Pack; format auto-detected from extension (aliases: pack, add, c)
 zipr a ./folder release.tar.xz -l 6                # Auto-detects tar.xz and applies level 6
 zipr a ./folder out.zipr --codec zstd              # Pack .zipr (BLAKE3 dedup + Zstd or LZ4 ZRL4)
+zipr u backup.zip ./new_files                      # Add/replace entries atomically (alias: update)
+zipr d backup.zip '*.log'                          # Delete entries by path or glob (alias: rm)
+zipr rn backup.zip old new                         # Rename an entry or directory prefix (alias: mv)
 zipr l archive.7z                                  # List entries (aliases: list, ls)
 zipr t archive.zip                                 # Zero-disk integrity verify (aliases: verify, test, v)
 zipr p backup.zipr path/to/file.txt                # Instant entry preview (aliases: preview, cat)
+zipr h file_or_dir                                 # Checksums: CRC32/CRC64/SHA-1/SHA-256/BLAKE3/BLAKE2sp (alias: hash)
 zipr b                                             # Live SIMD codec benchmark (alias: bench)
 zipr f                                             # Inspect all 59 recognized formats (alias: formats)
 
 # Power flags
 zipr x -r --strip-components 1 -o ./out release.tar.gz src/ docs/
 zipr x --no-unwrap-tar -o ./out release.tar.gz
+zipr x --stdout archive.zip path/to/file.txt > file.txt
+zipr a ./folder out.zipr --no-dict
 zipr --threads 2 x -o ./out archive.7z
 printf '%s' "$ARCHIVE_PW" | zipr t --password-stdin secret.zipr
 ```

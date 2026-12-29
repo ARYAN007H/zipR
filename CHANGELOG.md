@@ -2,6 +2,23 @@
 
 All notable changes to **zipR** by **ARYAN007H**.
 
+## Unreleased (Post-`v0.2.0` Hardening — Dec 2026)
+
+### Security, Crypto & Integrity
+- Tightened `.zipr` v2 Argon2id header bounds (`m <= 128 MiB`, `t <= 8`, `p <= 4`, `m_cost_kib * t_cost <= 512 MiB-passes`), capped `.zipr` directory/chunk bombs at `64 MiB`, enforced full MAC verification, added atomic temp-file overwrites (`open_target_for_policy_atomic`), and rejected additional BiDi controls (`U+061C`, `U+200E`, `U+200F`) (#85 / #116).
+- Fixed BLAKE2sp RFC 7693 `last_node` flag on leaf 7 (#87).
+- Fixed WinZip AE-2 CRC handling, `.tar.gz` trailer verification, PAX key parsing, 7z empty `BombGuard` & size checks (#94 / #115), and real `.zipr` size reporting plus mmap page release & `BombLimits` in `verify`/`list` (#91).
+
+### Codecs, Parsers & Mutation
+- Fixed BCJ x86 Bra86 state, XPRESS-Huffman extended length ordering, LZMS LE16/x86 decoding, EOF overreads, Unix `.Z` truncation (#108 / #113), and LZFSE `bvx1` header/FseInStream/literal padding (#102).
+- Hardened RAR bitstream EOF/vint handling, `rar29` filter/PPMd/Rar20/EOB/SubAllocator safety (#107 / #112), and RAR solid-chain dir-skip/stored-window & `BombGuard` conflict ordering (#95).
+- Hardened SquashFS (layout dedup, bounded `block_sizes`/hops, early preview stop, #111), HFS+ (TN1150 offsets, repeated-extent `BombGuard`, preview cap, #109), NTFS sparse runs & IHEX/SWF/SZDD/FLV bounds + streaming `verify_all` (#98), sparse `packed_size` / streaming guards / UDF extent length / XAR size & hash (#96), and LVM2/CHM/DMG bounds (#83 / #89).
+- Fixed recursive `strip_components`, depth-0 ratio guard, PAX linkpath/sparse handling, symlink-safe dir creation (#92 / #101), and directory/parent-prefix tracking in `mutate` rename collision checks (#99).
+
+### CLI & Desktop App (`zipr-app`)
+- Bounded `bench --mb` (`1024 MiB`), `--password-stdin` (`4096 B`), and `@listfile` reads (`16 MiB`); enforced `BombGuard` across `--conflict ask` passes; rejected unsupported flag combos; hardened conflict prompts & preview (#90, #104 / #114).
+- Added unlock flow for CLI header-encrypted archives, async directory navigation & preview, extract selection, and syntax-highlight caching in `zipr-app` (#103 / #110).
+
 ## `0.2.0` (Waves 21–26 — Dec 2026)
 
 ### New Features, Formats & Compression Ratio

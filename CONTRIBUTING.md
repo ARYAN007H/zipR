@@ -5,12 +5,13 @@ Thank you for contributing to **zipR** (created and maintained by **ARYAN007H**)
 ## Workspace Structure
 
 - `crates/zipr-core`: Memory-mapped `ArchiveSource`, `VfsEntry`, `ArchiveContainer` (including `verify_all`), parallel `extract_to`, `SolidBlockCache`, `BombGuard`, path sanitization, symlink-safe file/dir helpers, and preview classification.
-- `crates/zipr-codecs`: `zlib-rs` Deflate/Gzip/Zlib, Zstd, LZ4, Brotli, Bzip2, LZMA/LZMA2, BCJ/Delta/LZW/SZDD filters, BLAKE3 (plain + keyed), CRC32/CRC64, BLAKE2sp, Argon2id, and XChaCha20-Poly1305 AEAD.
+- `crates/zipr-codecs`: `zlib-rs` Deflate/Gzip/Zlib, Zstd, LZ4, Brotli, Bzip2, LZMA/LZMA2, clean-room LZX/XPRESS/LZMS/LZFSE/LZVN, BCJ/Delta/LZW/SZDD filters, BLAKE3 (plain + keyed), CRC32/CRC64, BLAKE2sp, Argon2id, and XChaCha20-Poly1305 AEAD.
 - `crates/zipr-format`: Native `.zipr` chunk-indexed container format (`v1` plaintext + `v2` AEAD).
 - `crates/zipr-rar`: Clean-room RAR4 and RAR5 specification-based decoder.
-- `crates/zipr-formats`: Format detector, 59-format container/filesystem/executable readers, single-pass `CompoundTarContainer`, and parallel recursive extraction.
+- `crates/zipr-formats`: Format detector, 59-format container/filesystem/executable readers (10 full read+write, 49 extract-only), single-pass `CompoundTarContainer`, atomic archive mutation, and parallel recursive extraction.
 - `crates/zipr-cli`: High-throughput CLI (`zipr`).
 - `crates/zipr-app`: GPUI desktop workbench (`zipr-gui`).
+- `fuzz/`: Standalone `cargo-fuzz` libFuzzer targets (excluded from the main workspace).
 - `benchmarks/`: Deterministic multi-domain benchmark harness (`run_suite.py`).
 - `scripts/interop_test.sh`: Real-tool end-to-end interoperability suite (`zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, `rar`).
 - `docs/`: Static GitHub Pages site (`npm test`).
