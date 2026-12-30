@@ -714,6 +714,12 @@ impl ArchiveContainer for DiskImageContainer {
                         }
                     }
                 }
+                if acc.len() < target_len {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "Android sparse runs shorter than declared size ({target_len} bytes, got {} bytes)",
+                        acc.len()
+                    )));
+                }
                 acc
             }
             DiskSpan::DynamicVhd {
@@ -1451,8 +1457,8 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                         filename_is_dos = is_dos;
                     }
                 }
-            } else if atype == 0x80 {
-                // $DATA attribute
+            } else if atype == 0x80 && rec[apos + 9] == 0 {
+                // Unnamed default $DATA attribute (skip named Alternate Data Streams).
                 if non_res == 0 {
                     let val_len =
                         u32::from_le_bytes(rec[apos + 16..apos + 20].try_into().expect("4"))
@@ -1471,6 +1477,7 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                     }
                     real_size = val_len as u64;
                     resident_data = Some(rec[dstart..dend].to_vec());
+                    non_resident_runs.clear();
                 } else {
                     if alen < 56 {
                         return Err(ZiprError::CorruptHeader(
@@ -1483,12 +1490,14 @@ fn parse_ntfs(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> {
                             "invalid NTFS data run offset {run_off} (attr len {alen})"
                         )));
                     }
-                    real_size = u64::from_le_bytes(
-                        rec[apos + 48..apos + 56].try_into().expect("8"),
-                    );
-                    validate_virtual_disk_size("NTFS", real_size)?;
-                    non_resident_runs =
+                    let data_size =
+                        u64::from_le_bytes(rec[apos + 48..apos + 56].try_into().expect("8"));
+                    validate_virtual_disk_size("NTFS", data_size)?;
+                    let runs =
                         decode_ntfs_data_runs(&rec[apos + run_off..apos + alen], cluster_size)?;
+                    real_size = data_size;
+                    non_resident_runs = runs;
+                    resident_data = None;
                 }
             }
             apos += alen;
@@ -1688,14 +1697,23 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
         )));
     }
 
+    let declared_bytes = (total_blks as u64)
+        .checked_mul(blk_sz as u64)
+        .ok_or_else(|| {
+            ZiprError::CorruptHeader("Android sparse declared image size overflow".into())
+        })?;
+    validate_virtual_disk_size("AndroidSparse", declared_bytes)?;
+
     let mut pos = hdr_sz;
     let mut runs = Vec::new();
     let mut emitted_bytes = 0u64;
     for _ in 0..total_chunks {
-        let payload_off = match pos.checked_add(chunk_hdr_sz) {
-            Some(off) if off <= bytes.len() => off,
-            _ => break,
-        };
+        let payload_off = pos
+            .checked_add(chunk_hdr_sz)
+            .filter(|&off| off <= bytes.len())
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader("truncated Android sparse chunk header".into())
+            })?;
         let ctype = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
         let chunk_sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("4")) as usize;
         let total_sz = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().expect("4")) as usize;
@@ -1709,28 +1727,34 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
             ));
         }
         let payload_len = total_sz - chunk_hdr_sz;
-        let out_len_u64 = (chunk_sz as u64).saturating_mul(blk_sz as u64);
+        let out_len_u64 = (chunk_sz as u64)
+            .checked_mul(blk_sz as u64)
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader("Android sparse chunk output size overflow".into())
+            })?;
         match ctype {
             0xCAC1 => {
                 let out_len = usize::try_from(out_len_u64).map_err(|_| {
                     ZiprError::CorruptHeader("Android sparse raw chunk size overflow".into())
                 })?;
-                if payload_len < out_len {
-                    return Err(ZiprError::CorruptHeader(
-                        "Android sparse raw chunk shorter than chunk_sz * blk_sz".into(),
-                    ));
+                if payload_len != out_len {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "Android sparse raw chunk payload length ({payload_len}) does not match chunk_sz * blk_sz ({out_len})"
+                    )));
                 }
                 runs.push(SparseRun::Raw {
                     offset: payload_off,
                     len: out_len,
                 });
-                emitted_bytes = emitted_bytes.saturating_add(out_len_u64);
+                emitted_bytes = emitted_bytes.checked_add(out_len_u64).ok_or_else(|| {
+                    ZiprError::CorruptHeader("Android sparse total output size overflow".into())
+                })?;
             }
             0xCAC2 => {
-                if payload_len < 4 {
-                    return Err(ZiprError::CorruptHeader(
-                        "Android sparse fill chunk missing 4-byte pattern".into(),
-                    ));
+                if payload_len != 4 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "Android sparse fill chunk payload length ({payload_len}) must be 4 bytes"
+                    )));
                 }
                 let out_len = usize::try_from(out_len_u64).map_err(|_| {
                     ZiprError::CorruptHeader("Android sparse fill chunk size overflow".into())
@@ -1745,17 +1769,31 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
                     pattern,
                     len: out_len,
                 });
-                emitted_bytes = emitted_bytes.saturating_add(out_len_u64);
+                emitted_bytes = emitted_bytes.checked_add(out_len_u64).ok_or_else(|| {
+                    ZiprError::CorruptHeader("Android sparse total output size overflow".into())
+                })?;
             }
             0xCAC3 => {
+                if payload_len != 0 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "Android sparse don't-care chunk must have empty payload (got {payload_len} bytes)"
+                    )));
+                }
                 let out_len = usize::try_from(out_len_u64).map_err(|_| {
                     ZiprError::CorruptHeader("Android sparse don't-care chunk size overflow".into())
                 })?;
                 runs.push(SparseRun::Zero { len: out_len });
-                emitted_bytes = emitted_bytes.saturating_add(out_len_u64);
+                emitted_bytes = emitted_bytes.checked_add(out_len_u64).ok_or_else(|| {
+                    ZiprError::CorruptHeader("Android sparse total output size overflow".into())
+                })?;
             }
             0xCAC4 => {
                 // Optional CRC32 metadata chunk; emits 0 output bytes.
+                if chunk_sz != 0 || payload_len != 4 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "invalid Android sparse CRC32 chunk (chunk_sz={chunk_sz}, payload_len={payload_len})"
+                    )));
+                }
             }
             other => {
                 return Err(ZiprError::UnsupportedFormat(format!(
@@ -1763,16 +1801,20 @@ fn parse_android_sparse(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DiskSpan>)> 
                 )));
             }
         }
+        validate_virtual_disk_size("AndroidSparse", emitted_bytes)?;
         pos += total_sz;
     }
 
-    let declared_bytes = (total_blks as u64).saturating_mul(blk_sz as u64);
     let total_bytes = if declared_bytes > 0 {
+        if emitted_bytes != declared_bytes {
+            return Err(ZiprError::CorruptHeader(format!(
+                "Android sparse output size ({emitted_bytes} bytes) does not match header total_blks * blk_sz ({declared_bytes} bytes)"
+            )));
+        }
         declared_bytes
     } else {
         emitted_bytes
     };
-    validate_virtual_disk_size("AndroidSparse", total_bytes)?;
     let mut e = VfsEntry::from_raw_path(0, "raw_partition.img", false);
     e.size = total_bytes;
     e.packed_size = bytes.len() as u64;
@@ -1855,16 +1897,9 @@ fn stream_android_sparse<W: Write + ?Sized>(
         }
     }
     if remaining_total > 0 {
-        stream_write_zeros(
-            writer,
-            remaining_total,
-            zero_buf,
-            entry_name,
-            packed_size,
-            written,
-            bomb_guard,
-            cancel_flag,
-        )?;
+        return Err(ZiprError::CorruptHeader(format!(
+            "Android sparse runs shorter than declared size ({total_bytes} bytes, short by {remaining_total} bytes)"
+        )));
     }
     Ok(())
 }
@@ -4462,6 +4497,334 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("256 MiB")
+        );
+    }
+
+    fn ntfs_resident_data_attr(name: &str, data: &[u8]) -> Vec<u8> {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = name_units.len() * 2;
+        let name_off = 24usize;
+        let val_off = (name_off + name_bytes).div_ceil(8) * 8;
+        let alen = (val_off + data.len()).div_ceil(8) * 8;
+        let mut a = vec![0u8; alen];
+        a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        a[4..8].copy_from_slice(&(alen as u32).to_le_bytes());
+        a[8] = 0; // resident
+        a[9] = name_units.len() as u8;
+        a[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+        a[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        a[20..22].copy_from_slice(&(val_off as u16).to_le_bytes());
+        for (i, ch) in name_units.iter().enumerate() {
+            a[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        a[val_off..val_off + data.len()].copy_from_slice(data);
+        a
+    }
+
+    fn ntfs_nonresident_data_attr(name: &str, real_size: u64, data_runs: &[u8]) -> Vec<u8> {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = name_units.len() * 2;
+        let name_off = 64usize;
+        let run_off = (name_off + name_bytes).div_ceil(8) * 8;
+        let alen = (run_off + data_runs.len()).div_ceil(8) * 8;
+        let mut a = vec![0u8; alen];
+        a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        a[4..8].copy_from_slice(&(alen as u32).to_le_bytes());
+        a[8] = 1; // non-resident
+        a[9] = name_units.len() as u8;
+        a[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+        a[32..34].copy_from_slice(&(run_off as u16).to_le_bytes());
+        a[48..56].copy_from_slice(&real_size.to_le_bytes());
+        for (i, ch) in name_units.iter().enumerate() {
+            a[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        a[run_off..run_off + data_runs.len()].copy_from_slice(data_runs);
+        a
+    }
+
+    fn build_ntfs_image_with_data_attrs(data_attrs: &[Vec<u8>]) -> Vec<u8> {
+        let cluster_size = 512usize;
+        let mut img = vec![0u8; cluster_size * 5];
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 1;
+        img[48..56].copy_from_slice(&1u64.to_le_bytes()); // MFT at LCN 1 (offset 512)
+        img[64] = (-10i8) as u8; // MFT record size = 1024 bytes
+
+        // Cluster 3 (offset 1536): 12 bytes of 0xAA + slack filled with 0xCC.
+        img[1536..1548].fill(0xAA);
+        img[1548..2048].fill(0xCC);
+
+        let rec = &mut img[512..1536];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes());
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+        rec[20..22].copy_from_slice(&64u16.to_le_bytes());
+        rec[22..24].copy_from_slice(&0x01u16.to_le_bytes());
+        rec[48..50].copy_from_slice(&0x5678u16.to_le_bytes());
+        rec[510..512].copy_from_slice(&0x5678u16.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&0x5678u16.to_le_bytes());
+
+        // $FILE_NAME ("file.bin", Win32 namespace = 1) at offset 64, len 112.
+        let a1 = 64usize;
+        rec[a1..a1 + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[a1 + 4..a1 + 8].copy_from_slice(&112u32.to_le_bytes());
+        rec[a1 + 8] = 0;
+        rec[a1 + 20..a1 + 22].copy_from_slice(&24u16.to_le_bytes());
+        let fn1 = a1 + 24;
+        rec[fn1 + 64] = 8;
+        rec[fn1 + 65] = 1;
+        for (i, ch) in "file.bin".encode_utf16().enumerate() {
+            rec[fn1 + 66 + i * 2..fn1 + 68 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        let mut pos = a1 + 112;
+        for attr in data_attrs {
+            assert!(
+                pos + attr.len() + 4 <= 510,
+                "synthetic NTFS attrs must not cross USA sector tail"
+            );
+            rec[pos..pos + attr.len()].copy_from_slice(attr);
+            pos += attr.len();
+        }
+        rec[pos..pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn ntfs_ignores_named_ads_and_clears_opposite_data_variant() {
+        let payload = b"0123456789";
+        let runs = [0x11u8, 0x01, 0x03, 0x00]; // LCN 3, 1 cluster
+
+        // Unnamed resident (10 bytes) + named non-resident ADS (1 MiB, invalid empty runlist).
+        let img = build_ntfs_image_with_data_attrs(&[
+            ntfs_resident_data_attr("", payload),
+            ntfs_nonresident_data_attr("Zone", 1_048_576, &[]),
+        ]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("ads1.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 10);
+        assert_eq!(c.entries()[0].packed_size, 10);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), payload);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 10));
+
+        // Unnamed resident (10 bytes) + named resident ADS (32 bytes).
+        let img = build_ntfs_image_with_data_attrs(&[
+            ntfs_resident_data_attr("", payload),
+            ntfs_resident_data_attr("alt", &[0xEE; 32]),
+        ]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("ads2.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 10);
+        assert_eq!(c.entries()[0].packed_size, 10);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), payload);
+
+        // Unnamed non-resident (12 bytes) + named resident ADS (24 bytes).
+        let img = build_ntfs_image_with_data_attrs(&[
+            ntfs_nonresident_data_attr("", 12, &runs),
+            ntfs_resident_data_attr("ads", &[0xFF; 24]),
+        ]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("ads3.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 12);
+        assert_eq!(c.entries()[0].packed_size, 12);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), vec![0xAA; 12]);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 12));
+
+        // Unnamed resident followed by unnamed non-resident must clear resident_data.
+        let img = build_ntfs_image_with_data_attrs(&[
+            ntfs_resident_data_attr("", payload),
+            ntfs_nonresident_data_attr("", 12, &runs),
+        ]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("nr.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 12);
+        assert_eq!(c.entries()[0].packed_size, 12);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), vec![0xAA; 12]);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 12));
+
+        // Unnamed non-resident followed by unnamed resident must clear non_resident_runs.
+        let img = build_ntfs_image_with_data_attrs(&[
+            ntfs_nonresident_data_attr("", 12, &runs),
+            ntfs_resident_data_attr("", payload),
+        ]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("res.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 10);
+        assert_eq!(c.entries()[0].packed_size, 10);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), payload);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 10));
+
+        // Only named ADS (no unnamed $DATA) leaves entry empty.
+        let img = build_ntfs_image_with_data_attrs(&[ntfs_resident_data_attr("only", &[0xDD; 16])]);
+        let c =
+            DiskImageContainer::open(FormatId::Ntfs, ArchiveSource::from_bytes("only.ntfs", img))
+                .unwrap();
+        assert_eq!(c.entries()[0].size, 0);
+        assert_eq!(c.entries()[0].packed_size, 0);
+        assert!(c.read_entry_bytes(0, None, None).unwrap().is_empty());
+        assert_eq!(c.verify_all(None).unwrap(), (1, 0));
+    }
+
+    fn build_android_sparse_header(blk_sz: u32, total_blks: u32, total_chunks: u32) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend_from_slice(b"\x3A\xFF\x26\xED");
+        s.extend_from_slice(&1u16.to_le_bytes()); // major
+        s.extend_from_slice(&0u16.to_le_bytes()); // minor
+        s.extend_from_slice(&28u16.to_le_bytes()); // hdr_sz
+        s.extend_from_slice(&12u16.to_le_bytes()); // chunk_hdr_sz
+        s.extend_from_slice(&blk_sz.to_le_bytes());
+        s.extend_from_slice(&total_blks.to_le_bytes());
+        s.extend_from_slice(&total_chunks.to_le_bytes());
+        s.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        s
+    }
+
+    fn push_sparse_chunk(s: &mut Vec<u8>, ctype: u16, chunk_sz: u32, payload: &[u8]) {
+        s.extend_from_slice(&ctype.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        s.extend_from_slice(&chunk_sz.to_le_bytes());
+        s.extend_from_slice(&(12 + payload.len() as u32).to_le_bytes());
+        s.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn android_sparse_rejects_truncated_chunks_and_inconsistent_counts() {
+        // Missing second chunk header (EOF right after chunk 0).
+        let mut trunc = build_android_sparse_header(16, 2, 2);
+        push_sparse_chunk(&mut trunc, 0xCAC1, 1, &[0x11; 16]);
+        let err = DiskImageContainer::open(
+            FormatId::Sparse,
+            ArchiveSource::from_bytes("trunc.simg", trunc),
+        )
+        .err()
+        .expect("missing chunk header must fail");
+        assert!(
+            err.to_string()
+                .contains("truncated Android sparse chunk header"),
+            "{err}"
+        );
+
+        // Partial second chunk header (11 of 12 bytes).
+        let mut partial_hdr = build_android_sparse_header(16, 2, 2);
+        push_sparse_chunk(&mut partial_hdr, 0xCAC1, 1, &[0x11; 16]);
+        partial_hdr.extend_from_slice(&[0u8; 11]);
+        let err = DiskImageContainer::open(
+            FormatId::Sparse,
+            ArchiveSource::from_bytes("partial_hdr.simg", partial_hdr),
+        )
+        .err()
+        .expect("partial chunk header must fail");
+        assert!(
+            err.to_string()
+                .contains("truncated Android sparse chunk header"),
+            "{err}"
+        );
+
+        // Output bytes shorter than header total_blks * blk_sz.
+        let mut short_out = build_android_sparse_header(16, 2, 1);
+        push_sparse_chunk(&mut short_out, 0xCAC1, 1, &[0x22; 16]);
+        let err = DiskImageContainer::open(
+            FormatId::Sparse,
+            ArchiveSource::from_bytes("short_out.simg", short_out),
+        )
+        .err()
+        .expect("short emitted byte count must fail");
+        assert!(err.to_string().contains("does not match"), "{err}");
+
+        // Output bytes longer than header total_blks * blk_sz.
+        let mut long_out = build_android_sparse_header(16, 1, 1);
+        push_sparse_chunk(&mut long_out, 0xCAC1, 2, &[0x33; 32]);
+        let err = DiskImageContainer::open(
+            FormatId::Sparse,
+            ArchiveSource::from_bytes("long_out.simg", long_out),
+        )
+        .err()
+        .expect("excess emitted byte count must fail");
+        assert!(err.to_string().contains("does not match"), "{err}");
+
+        // Inconsistent chunk payload lengths for RAW, FILL, DONT_CARE, and CRC32.
+        let mut bad_raw = build_android_sparse_header(16, 1, 1);
+        push_sparse_chunk(&mut bad_raw, 0xCAC1, 1, &[0x44; 20]);
+        assert!(
+            DiskImageContainer::open(
+                FormatId::Sparse,
+                ArchiveSource::from_bytes("bad_raw.simg", bad_raw)
+            )
+            .is_err()
+        );
+
+        let mut bad_fill = build_android_sparse_header(16, 1, 1);
+        push_sparse_chunk(&mut bad_fill, 0xCAC2, 1, &[0x44; 8]);
+        assert!(
+            DiskImageContainer::open(
+                FormatId::Sparse,
+                ArchiveSource::from_bytes("bad_fill.simg", bad_fill)
+            )
+            .is_err()
+        );
+
+        let mut bad_skip = build_android_sparse_header(16, 1, 1);
+        push_sparse_chunk(&mut bad_skip, 0xCAC3, 1, &[0x44; 4]);
+        assert!(
+            DiskImageContainer::open(
+                FormatId::Sparse,
+                ArchiveSource::from_bytes("bad_skip.simg", bad_skip)
+            )
+            .is_err()
+        );
+
+        let mut bad_crc_sz = build_android_sparse_header(16, 0, 1);
+        push_sparse_chunk(&mut bad_crc_sz, 0xCAC4, 1, &[0u8; 4]);
+        assert!(
+            DiskImageContainer::open(
+                FormatId::Sparse,
+                ArchiveSource::from_bytes("bad_crc_sz.simg", bad_crc_sz)
+            )
+            .is_err()
+        );
+
+        let mut bad_crc_len = build_android_sparse_header(16, 0, 1);
+        push_sparse_chunk(&mut bad_crc_len, 0xCAC4, 0, &[]);
+        assert!(
+            DiskImageContainer::open(
+                FormatId::Sparse,
+                ArchiveSource::from_bytes("bad_crc_len.simg", bad_crc_len)
+            )
+            .is_err()
+        );
+
+        // Short DiskSpan::AndroidSparse must fail instead of zero-filling or returning short data.
+        let mut entry = VfsEntry::from_raw_path(0, "raw_partition.img", false);
+        entry.size = 32;
+        entry.packed_size = 28;
+        let short_span = DiskImageContainer {
+            format: FormatId::Sparse,
+            source: ArchiveSource::from_bytes("short_span.simg", Vec::new()),
+            entries: vec![entry],
+            spans: vec![DiskSpan::AndroidSparse {
+                runs: vec![SparseRun::Zero { len: 16 }],
+                total_bytes: 32,
+            }],
+        };
+        assert!(
+            short_span
+                .verify_all(None)
+                .unwrap_err()
+                .to_string()
+                .contains("shorter than declared size")
+        );
+        assert!(
+            short_span
+                .read_entry_bytes(0, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("shorter than declared size")
         );
     }
 }
