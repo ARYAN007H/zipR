@@ -1799,7 +1799,10 @@ impl Read for PipelinedStreamReader {
                         chk.expected_crc = m1_crc;
                         chk.expected_isize = m1_isize;
                     }
-                    self.verify_crc_check()?;
+                    if let Err(e) = self.verify_crc_check() {
+                        self.done = true;
+                        return Err(e);
+                    }
                 }
                 Ok(Ok(StreamChunk::Eof)) => {
                     self.done = true;
@@ -1812,7 +1815,16 @@ impl Read for PipelinedStreamReader {
                 }
                 Err(_) => {
                     self.done = true;
-                    break;
+                    if let Some(handle) = self.join.take()
+                        && handle.join().is_err()
+                    {
+                        return Err(io::Error::other("stream decompression worker panicked"));
+                    }
+                    self.verify_crc_check()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stream decompression worker exited before EOF",
+                    ));
                 }
             }
         }
@@ -2261,6 +2273,19 @@ impl SevenZContainer {
         block_idx: usize,
         password: Option<&str>,
     ) -> Result<Vec<(String, Vec<u8>)>> {
+        self.decode_block_entries_capped(
+            block_idx,
+            password,
+            zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT,
+        )
+    }
+
+    fn decode_block_entries_capped(
+        &self,
+        block_idx: usize,
+        password: Option<&str>,
+        max_block_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let bytes = self.source.as_bytes();
         let pw = password
             .map(SevenZPassword::from)
@@ -2268,11 +2293,24 @@ impl SevenZContainer {
         let mut cursor = Cursor::new(bytes);
         let dec = BlockDecoder::new(1, block_idx, &self.archive, &pw, &mut cursor);
         let out: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+        let total_bytes = std::sync::atomic::AtomicUsize::new(0);
         dec.for_each_entries(&mut |entry, reader| {
-            let buf = read_to_end_capped(reader, None)?;
-            if !entry.is_directory
-                && let Ok(mut guard) = out.lock()
-            {
+            if entry.is_directory {
+                return Ok(true);
+            }
+            let used = total_bytes.load(Ordering::Relaxed);
+            let remaining = max_block_bytes.saturating_sub(used);
+            let read_cap = remaining.saturating_add(1);
+            let buf = read_to_end_capped(reader, Some(read_cap))?;
+            if buf.len() > remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("7z solid block exceeds safety limit ({max_block_bytes} bytes)"),
+                )
+                .into());
+            }
+            total_bytes.store(used.saturating_add(buf.len()), Ordering::Relaxed);
+            if let Ok(mut guard) = out.lock() {
                 guard.push((entry.name.clone(), buf));
             }
             Ok(true)
@@ -2290,8 +2328,23 @@ impl ArchiveContainer for SevenZContainer {
         FormatId::SevenZ
     }
 
-    /// Single-pass per solid block parallel zero-disk 7z integrity verification.
+    /// Single-pass per solid block parallel zero-disk 7z integrity verification
+    /// enforcing `BombLimits::default()`.
     fn verify_all(&self, password: Option<&str>) -> Result<(u64, u64)> {
+        self.verify_all_with_limits(password, &BombLimits::default())
+    }
+
+    /// Single-pass per solid block parallel zero-disk 7z integrity verification
+    /// enforcing `BombGuard`, declared entry sizes, and CRC32 checksums.
+    fn verify_all_with_limits(
+        &self,
+        password: Option<&str>,
+        limits: &BombLimits,
+    ) -> Result<(u64, u64)> {
+        let bomb_guard = BombGuard::new(*limits);
+        let cancel = AtomicBool::new(false);
+        let archive_packed_bytes = self.source.len() as u64;
+
         let mut block_indices: Vec<usize> = self
             .entry_block_index
             .iter()
@@ -2300,12 +2353,29 @@ impl ArchiveContainer for SevenZContainer {
         block_indices.sort_unstable();
         block_indices.dedup();
 
-        let empty_files = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| !e.is_dir && !e.is_symlink && self.entry_block_index[*i].is_none())
-            .count() as u64;
+        let mut empty_files = 0u64;
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.is_dir && !e.is_symlink && self.entry_block_index[i].is_none() {
+                if e.size != 0 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "7z entry '{}' declares {} bytes but has no backing data stream",
+                        e.path, e.size
+                    )));
+                }
+                if let Some(expected_crc) = e.crc32
+                    && expected_crc != 0
+                {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: e.path.clone(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: "00000000".into(),
+                    });
+                }
+                bomb_guard.record_file()?;
+                bomb_guard.record_bytes(0)?;
+                empty_files += 1;
+            }
+        }
 
         let verified_files = AtomicU64::new(empty_files);
         let verified_bytes = AtomicU64::new(0);
@@ -2332,27 +2402,48 @@ impl ArchiveContainer for SevenZContainer {
                     if ae.is_directory {
                         return Ok(true);
                     }
-                    let (written, actual_crc) = match stream_to_sink_crc32(reader) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if let Ok(mut slot) = first_err.lock() {
-                                slot.get_or_insert(e);
-                            }
-                            return Err(io::Error::other(msg).into());
-                        }
-                    };
-                    if ae.has_crc && actual_crc != ae.crc as u32 {
-                        let e = ZiprError::ChecksumMismatch {
-                            entry: ae.name.clone(),
-                            expected: format!("{:08x}", ae.crc as u32),
-                            actual: format!("{actual_crc:08x}"),
-                        };
+                    let store_err = |e: ZiprError| -> io::Error {
                         let msg = e.to_string();
                         if let Ok(mut slot) = first_err.lock() {
                             slot.get_or_insert(e);
                         }
-                        return Err(io::Error::other(msg).into());
+                        io::Error::other(msg)
+                    };
+                    if let Err(e) = bomb_guard.record_file().and_then(|()| {
+                        bomb_guard.check_ratio(&ae.name, ae.size, archive_packed_bytes)
+                    }) {
+                        return Err(store_err(e).into());
+                    }
+                    let (written, actual_crc_opt) = match stream_copy_guarded(
+                        reader,
+                        io::sink(),
+                        &ae.name,
+                        archive_packed_bytes,
+                        Some(ae.size),
+                        ae.has_crc,
+                        &cancel,
+                        &bomb_guard,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e) => return Err(store_err(e).into()),
+                    };
+                    if written != ae.size {
+                        return Err(store_err(ZiprError::CorruptHeader(format!(
+                            "7z decompressed size mismatch for '{}': expected {}, got {written}",
+                            ae.name, ae.size
+                        )))
+                        .into());
+                    }
+                    if ae.has_crc {
+                        let actual_crc = actual_crc_opt.unwrap_or_else(|| crc32fast::hash(&[]));
+                        if actual_crc != ae.crc as u32 {
+                            return Err(store_err(ZiprError::ChecksumMismatch {
+                                entry: ae.name.clone(),
+                                expected: format!("{:08x}", ae.crc as u32),
+                                actual: format!("{actual_crc:08x}"),
+                            })
+                            .into());
+                        }
                     }
                     verified_files.fetch_add(1, Ordering::Relaxed);
                     verified_bytes.fetch_add(written, Ordering::Relaxed);
@@ -2656,6 +2747,22 @@ impl ArchiveContainer for SevenZContainer {
                     .or_default()
                     .push_back((entry, target));
             } else {
+                if entry.size != 0 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "7z entry '{}' declares {} bytes but has no backing data stream",
+                        entry.path, entry.size
+                    )));
+                }
+                if options.verify_checksums
+                    && let Some(expected_crc) = entry.crc32
+                    && expected_crc != 0
+                {
+                    return Err(ZiprError::ChecksumMismatch {
+                        entry: entry.path.clone(),
+                        expected: format!("{expected_crc:08x}"),
+                        actual: "00000000".into(),
+                    });
+                }
                 empty_targets.push((entry, target));
             }
         }
@@ -2848,6 +2955,12 @@ impl ArchiveContainer for SevenZContainer {
                         }
                         if pending_bytes > 0 {
                             bomb_guard.record_bytes(pending_bytes)?;
+                        }
+                        if total_written != vfs_entry.size {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "7z decompressed size mismatch for '{}': expected {}, got {total_written}",
+                                vfs_entry.path, vfs_entry.size
+                            )));
                         }
                         flusher.finish(&opened.file);
                         if verify_crc {
@@ -4626,7 +4739,21 @@ pub fn extract_compound_tar_streaming(
         return Ok(None);
     }
 
+    let dest_check: PathBuf = options.dest_dir.components().collect();
+    let dest_to_verify = if dest_check.as_os_str().is_empty() {
+        options.dest_dir.as_path()
+    } else {
+        dest_check.as_path()
+    };
+    if !dest_to_verify.as_os_str().is_empty() {
+        match fs::symlink_metadata(dest_to_verify) {
+            Ok(_) => verify_existing_dir_not_symlink(dest_to_verify)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ZiprError::Io(e)),
+        }
+    }
     fs::create_dir_all(&options.dest_dir)?;
+    verify_existing_dir_not_symlink(dest_to_verify)?;
     let prefixed = PrefixedReader {
         prefix: sniff,
         pos: 0,
@@ -4639,6 +4766,7 @@ pub fn extract_compound_tar_streaming(
         .map_err(|e| ZiprError::CorruptHeader(format!("TAR header error: {e}")))?;
 
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    verified_dirs.insert(options.dest_dir.clone());
     let mut dir_mtimes: Vec<(usize, PathBuf, i64)> = Vec::new();
     let mut dirs_created = 0u64;
     let mut files_extracted = 0u64;
@@ -4651,7 +4779,14 @@ pub fn extract_compound_tar_streaming(
                            verified: &mut HashSet<PathBuf>,
                            created: &mut u64|
      -> Result<()> {
-        if dir == options.dest_dir || verified.contains(dir) {
+        if dir == options.dest_dir {
+            if !verified.contains(dir) {
+                verify_existing_dir_not_symlink(dest_to_verify)?;
+                verified.insert(dir.to_path_buf());
+            }
+            return Ok(());
+        }
+        if verified.contains(dir) {
             return Ok(());
         }
         let rel = dir
@@ -4659,7 +4794,11 @@ pub fn extract_compound_tar_streaming(
             .map_err(|_| ZiprError::PathTraversal(dir.to_path_buf()))?;
         let mut cur = options.dest_dir.clone();
         for comp in rel.components() {
-            cur.push(comp);
+            match comp {
+                std::path::Component::Normal(seg) => cur.push(seg),
+                std::path::Component::CurDir => continue,
+                _ => return Err(ZiprError::PathTraversal(dir.to_path_buf())),
+            }
             if verified.contains(&cur) {
                 continue;
             }
@@ -5413,5 +5552,301 @@ mod streaming_write_tests {
         opts_large.bomb_limits = no_ratio;
         let err = zip_large.extract_to(&opts_large, None).unwrap_err();
         assert!(err.to_string().contains("size mismatch"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compound_tar_streaming_rejects_symlink_dest_dir() {
+        use std::os::unix::fs::symlink;
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let payload = b"escaped payload";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, "escape.txt", &payload[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_enc.write_all(&tar_buf).unwrap();
+        let tgz = gz_enc.finish().unwrap();
+        let src = ArchiveSource::from_bytes("evil.tar.gz", tgz);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+
+        let dest_link = tmp.path().join("dest_link");
+        symlink(&outside, &dest_link).unwrap();
+        let err = extract_compound_tar_streaming(
+            FormatId::Gzip,
+            &src,
+            &ExtractOptions::new(&dest_link),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::PathTraversal(_)), "{err}");
+        assert!(!outside.join("escape.txt").exists());
+
+        let dest_link_slash = PathBuf::from(format!("{}/", dest_link.display()));
+        let err = extract_compound_tar_streaming(
+            FormatId::Gzip,
+            &src,
+            &ExtractOptions::new(&dest_link_slash),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::PathTraversal(_)), "{err}");
+        assert!(!outside.join("escape.txt").exists());
+
+        let missing_outside = tmp.path().join("missing_outside");
+        let dangling_link = tmp.path().join("dangling_link");
+        symlink(&missing_outside, &dangling_link).unwrap();
+        let err = extract_compound_tar_streaming(
+            FormatId::Gzip,
+            &src,
+            &ExtractOptions::new(&dangling_link),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::PathTraversal(_)), "{err}");
+        assert!(!missing_outside.exists());
+    }
+
+    #[test]
+    fn sevenz_verify_all_with_limits_enforces_bomb_guard_and_size_checks() {
+        let payload = vec![b'Z'; 400_000];
+        let mut sz_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_buf).unwrap();
+            let mut entry = sevenz_rust2::ArchiveEntry::new_file("bomb.txt");
+            entry.size = payload.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(Cursor::new(payload.clone())))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let sz = SevenZContainer::open(
+            ArchiveSource::from_bytes("bomb.7z", sz_buf.into_inner()),
+            None,
+        )
+        .unwrap();
+
+        let ratio_cap = BombLimits {
+            max_compression_ratio: Some(2.0),
+            ratio_check_min_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let err = sz.verify_all_with_limits(None, &ratio_cap).unwrap_err();
+        assert!(err.to_string().contains("decompression bomb"), "{err}");
+
+        let byte_cap = BombLimits {
+            max_total_bytes: Some(128 * 1024),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        let err = sz.verify_all_with_limits(None, &byte_cap).unwrap_err();
+        assert!(err.to_string().contains("bomb limit"), "{err}");
+
+        let file_cap = BombLimits {
+            max_total_files: Some(0),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        let err = sz.verify_all_with_limits(None, &file_cap).unwrap_err();
+        assert!(err.to_string().contains("file count"), "{err}");
+
+        let unlimited = BombLimits {
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            sz.verify_all_with_limits(None, &unlimited).unwrap(),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(sz.verify_all(None).unwrap(), (1, payload.len() as u64));
+    }
+
+    #[test]
+    fn sevenz_rejects_unblocked_nonzero_and_truncated_entries_without_crc() {
+        // 1. Unblocked entry claiming non-zero size (and bogus CRC on 0-byte unblocked entry).
+        let mut empty_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = sevenz_rust2::ArchiveWriter::new(&mut empty_buf).unwrap();
+            let entry = sevenz_rust2::ArchiveEntry::new_file("ghost.bin");
+            writer.push_archive_entry(entry, None::<io::Empty>).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut sz_ghost = SevenZContainer::open(
+            ArchiveSource::from_bytes("ghost.7z", empty_buf.into_inner()),
+            None,
+        )
+        .unwrap();
+        sz_ghost.entries[0].size = 42;
+        Arc::get_mut(&mut sz_ghost.archive).unwrap().files[0].size = 42;
+        assert!(
+            sz_ghost
+                .verify_all(None)
+                .unwrap_err()
+                .to_string()
+                .contains("no backing data stream")
+        );
+        let out_ghost = tempfile::tempdir().unwrap();
+        let err = sz_ghost
+            .extract_to(&ExtractOptions::new(out_ghost.path()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("no backing data stream"), "{err}");
+        assert!(!out_ghost.path().join("ghost.bin").exists());
+
+        sz_ghost.entries[0].size = 0;
+        Arc::get_mut(&mut sz_ghost.archive).unwrap().files[0].size = 0;
+        sz_ghost.entries[0].crc32 = Some(0xDEAD_BEEF);
+        Arc::get_mut(&mut sz_ghost.archive).unwrap().files[0].has_crc = true;
+        Arc::get_mut(&mut sz_ghost.archive).unwrap().files[0].crc = 0xDEAD_BEEF;
+        assert!(matches!(
+            sz_ghost.verify_all(None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        let out_bad_crc = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            sz_ghost.extract_to(&ExtractOptions::new(out_bad_crc.path()), None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+        assert!(!out_bad_crc.path().join("ghost.bin").exists());
+
+        // 2. Blocked entry without CRC whose declared size exceeds decoded stream length.
+        let payload = b"0123456789abcdef".repeat(8);
+        let mut sz_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_buf).unwrap();
+            let mut entry = sevenz_rust2::ArchiveEntry::new_file("data.bin");
+            entry.size = payload.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(Cursor::new(payload.clone())))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mut sz_trunc = SevenZContainer::open(
+            ArchiveSource::from_bytes("trunc.7z", sz_buf.into_inner()),
+            None,
+        )
+        .unwrap();
+        let inflated_size = payload.len() as u64 + 64;
+        sz_trunc.entries[0].size = inflated_size;
+        sz_trunc.entries[0].crc32 = None;
+        {
+            let arch = Arc::get_mut(&mut sz_trunc.archive).unwrap();
+            arch.files[0].size = inflated_size;
+            arch.files[0].has_crc = false;
+        }
+        let err = sz_trunc.verify_all(None).unwrap_err();
+        assert!(
+            err.to_string().contains("shorter than declared size"),
+            "{err}"
+        );
+        let out_trunc = tempfile::tempdir().unwrap();
+        let err = sz_trunc
+            .extract_to(&ExtractOptions::new(out_trunc.path()), None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("shorter than declared size"),
+            "{err}"
+        );
+        assert!(
+            !out_trunc.path().join("data.bin").exists(),
+            "truncated 7z entry must be deleted"
+        );
+
+        // 3. Blocked entry whose VFS declared size exceeds the decoded stream length.
+        Arc::get_mut(&mut sz_trunc.archive).unwrap().files[0].size = payload.len() as u64;
+        let out_vfs_mismatch = tempfile::tempdir().unwrap();
+        let err = sz_trunc
+            .extract_to(&ExtractOptions::new(out_vfs_mismatch.path()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(
+            !out_vfs_mismatch.path().join("data.bin").exists(),
+            "size-mismatched 7z entry must be deleted"
+        );
+
+        // 4. Streamless entry inside a block declaring non-zero size (bypasses DeclaredSizeReader).
+        sz_trunc.entries[0].size = 42;
+        {
+            let arch = Arc::get_mut(&mut sz_trunc.archive).unwrap();
+            arch.files[0].has_stream = false;
+            arch.files[0].size = 42;
+        }
+        let err = sz_trunc.verify_all(None).unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        let out_streamless = tempfile::tempdir().unwrap();
+        let err = sz_trunc
+            .extract_to(&ExtractOptions::new(out_streamless.path()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+        assert!(
+            !out_streamless.path().join("data.bin").exists(),
+            "streamless size-mismatched 7z entry must be deleted"
+        );
+    }
+
+    #[test]
+    fn sevenz_decode_block_entries_enforces_cumulative_cap() {
+        let p1 = vec![b'A'; 80];
+        let p2 = vec![b'B'; 80];
+        let mut sz_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_buf).unwrap();
+            let mut e1 = sevenz_rust2::ArchiveEntry::new_file("a.bin");
+            e1.size = p1.len() as u64;
+            let mut e2 = sevenz_rust2::ArchiveEntry::new_file("b.bin");
+            e2.size = p2.len() as u64;
+            writer
+                .push_archive_entries(
+                    vec![e1, e2],
+                    vec![
+                        sevenz_rust2::SourceReader::new(Cursor::new(p1.clone())),
+                        sevenz_rust2::SourceReader::new(Cursor::new(p2.clone())),
+                    ],
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let sz = SevenZContainer::open(
+            ArchiveSource::from_bytes("solid.7z", sz_buf.into_inner()),
+            None,
+        )
+        .unwrap();
+
+        let ok = sz.decode_block_entries_capped(0, None, p1.len() + p2.len()).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0], ("a.bin".into(), p1));
+        assert_eq!(ok[1], ("b.bin".into(), p2));
+
+        let err_cum = sz.decode_block_entries_capped(0, None, 100).unwrap_err();
+        assert!(err_cum.to_string().contains("safety limit"), "{err_cum}");
+
+        let err_single = sz.decode_block_entries_capped(0, None, 50).unwrap_err();
+        assert!(err_single.to_string().contains("safety limit"), "{err_single}");
+    }
+
+    #[test]
+    fn pipelined_stream_reader_rejects_premature_worker_disconnect() {
+        let (tx, rx) = flume::bounded::<Result<StreamChunk>>(1);
+        drop(tx);
+        let mut reader = PipelinedStreamReader {
+            rx,
+            pool_tx: None,
+            cur: Vec::new(),
+            pos: 0,
+            done: false,
+            crc_check: None,
+            join: None,
+        };
+        let mut buf = [0u8; 16];
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
