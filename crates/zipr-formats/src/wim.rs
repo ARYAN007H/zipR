@@ -47,6 +47,8 @@ const MAX_LOOKUP_RECORDS: usize = 500_000;
 const MAX_ENTRIES: usize = 250_000;
 const MAX_DIR_DEPTH: usize = 128;
 const MAX_METADATA_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TOTAL_METADATA_BYTES: u64 = 256 * 1024 * 1024;
+const INITIAL_META_VEC_CAP: u64 = 64 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_SCRATCH_BYTES: usize = 1024 * 1024;
 
@@ -188,7 +190,8 @@ impl ArchiveContainer for WimContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -244,7 +247,8 @@ impl ArchiveContainer for WimContainer {
         cancel_flag: Option<&AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -303,7 +307,8 @@ impl ArchiveContainer for WimContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let req_mode = if options.preserve_permissions {
                 entry.permissions
             } else {
@@ -628,9 +633,12 @@ fn stream_wim_resource_inner(
             ));
         }
         let payload = if res.original_size > 0 {
-            &raw[..res.original_size as usize]
+            let orig_len = usize::try_from(res.original_size).map_err(|_| {
+                ZiprError::CorruptHeader("WIM resource original_size overflow".into())
+            })?;
+            &raw[..orig_len]
         } else {
-            raw
+            &[]
         };
         for slice in payload.chunks(STREAM_SCRATCH_BYTES) {
             if cancel.load(Ordering::Relaxed) {
@@ -817,9 +825,10 @@ fn parse_wim(
                 "WIM lookup table exceeds safety limit".into(),
             ));
         }
-        let mut buf = Vec::with_capacity(offset_table_hdr.original_size as usize);
+        let mut buf =
+            Vec::with_capacity(offset_table_hdr.original_size.min(INITIAL_META_VEC_CAP) as usize);
         let guard = BombGuard::new(BombLimits {
-            max_compression_ratio: None,
+            max_total_bytes: Some(MAX_METADATA_BYTES),
             ..Default::default()
         });
         let cancel = AtomicBool::new(false);
@@ -869,22 +878,37 @@ fn parse_wim(
         }
     }
 
-    let mut entries = Vec::new();
-    let mut specs = Vec::new();
-    let multi_image = metadata_resources.len() > 1 || image_count > 1;
-    let guard = BombGuard::new(BombLimits {
-        max_compression_ratio: None,
-        ..Default::default()
-    });
-    let cancel = AtomicBool::new(false);
-
-    for (img_idx, meta_rh) in metadata_resources.iter().enumerate() {
+    let mut total_meta_bytes = 0u64;
+    for meta_rh in &metadata_resources {
         if meta_rh.original_size > MAX_METADATA_BYTES {
             return Err(ZiprError::CorruptHeader(
                 "WIM image metadata resource exceeds safety limit".into(),
             ));
         }
-        let mut meta = Vec::with_capacity(meta_rh.original_size as usize);
+        total_meta_bytes = total_meta_bytes
+            .checked_add(meta_rh.original_size)
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader("WIM cumulative metadata size overflow".into())
+            })?;
+        if total_meta_bytes > MAX_TOTAL_METADATA_BYTES {
+            return Err(ZiprError::CorruptHeader(
+                "WIM cumulative image metadata exceeds safety limit".into(),
+            ));
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut specs = Vec::new();
+    let multi_image = metadata_resources.len() > 1 || image_count > 1;
+    let guard = BombGuard::new(BombLimits {
+        max_total_bytes: Some(MAX_TOTAL_METADATA_BYTES),
+        ..Default::default()
+    });
+    let cancel = AtomicBool::new(false);
+
+    for (img_idx, meta_rh) in metadata_resources.iter().enumerate() {
+        let mut meta =
+            Vec::with_capacity(meta_rh.original_size.min(INITIAL_META_VEC_CAP) as usize);
         stream_wim_resource(
             bytes,
             compression,
@@ -1462,6 +1486,147 @@ mod tests {
         assert!(matches!(
             c_esd.verify_all(None),
             Err(ZiprError::CorruptHeader(_))
+        ));
+    }
+
+    #[test]
+    fn wim_open_guards_metadata_ratio_and_cumulative_bytes() {
+        // Lookup table solid LZMS bomb must be caught by ratio guard before decompress_lzms.
+        let mut wim_lut = vec![0u8; WIM_HEADER_MIN_LEN];
+        wim_lut.extend_from_slice(b"bad!");
+        wim_lut[0..8].copy_from_slice(WIM_MAGIC);
+        wim_lut[8..12].copy_from_slice(&(WIM_HEADER_MIN_LEN as u32).to_le_bytes());
+        wim_lut[12..16].copy_from_slice(&0x0001_0D00u32.to_le_bytes());
+        wim_lut[16..20].copy_from_slice(&(FLAG_COMPRESSION | FLAG_COMPRESS_LZMS).to_le_bytes());
+        wim_lut[40..42].copy_from_slice(&1u16.to_le_bytes());
+        wim_lut[42..44].copy_from_slice(&1u16.to_le_bytes());
+        wim_lut[44..48].copy_from_slice(&1u32.to_le_bytes());
+        wim_lut[48..72].copy_from_slice(&make_reshdr(
+            RESHDR_FLAG_SOLID,
+            4,
+            WIM_HEADER_MIN_LEN as u64,
+            40 * 1024 * 1024,
+        ));
+        assert!(matches!(
+            WimContainer::open(ArchiveSource::from_bytes("lut_bomb.wim", wim_lut)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+
+        // Metadata solid LZMS bomb must also be caught by ratio guard before decompress_lzms.
+        let mut wim_meta = vec![0u8; WIM_HEADER_MIN_LEN];
+        wim_meta.extend_from_slice(b"bad!");
+        let mut lookup_meta = Vec::new();
+        lookup_meta.extend_from_slice(&make_reshdr(
+            RESHDR_FLAG_METADATA | RESHDR_FLAG_SOLID,
+            4,
+            WIM_HEADER_MIN_LEN as u64,
+            40 * 1024 * 1024,
+        ));
+        lookup_meta.extend_from_slice(&1u16.to_le_bytes());
+        lookup_meta.extend_from_slice(&1u32.to_le_bytes());
+        lookup_meta.extend_from_slice(&[0u8; 20]);
+        let lookup_meta_off = wim_meta.len() as u64;
+        wim_meta.extend_from_slice(&lookup_meta);
+        wim_meta[0..8].copy_from_slice(WIM_MAGIC);
+        wim_meta[8..12].copy_from_slice(&(WIM_HEADER_MIN_LEN as u32).to_le_bytes());
+        wim_meta[12..16].copy_from_slice(&0x0001_0D00u32.to_le_bytes());
+        wim_meta[16..20].copy_from_slice(&(FLAG_COMPRESSION | FLAG_COMPRESS_LZMS).to_le_bytes());
+        wim_meta[40..42].copy_from_slice(&1u16.to_le_bytes());
+        wim_meta[42..44].copy_from_slice(&1u16.to_le_bytes());
+        wim_meta[44..48].copy_from_slice(&1u32.to_le_bytes());
+        wim_meta[48..72].copy_from_slice(&make_reshdr(
+            0,
+            lookup_meta.len() as u64,
+            lookup_meta_off,
+            lookup_meta.len() as u64,
+        ));
+        assert!(matches!(
+            WimContainer::open(ArchiveSource::from_bytes("meta_bomb.wim", wim_meta)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+
+        // Repeated metadata resources exceeding cumulative cap must be rejected at open time.
+        let mut wim_cum = vec![0u8; WIM_HEADER_MIN_LEN];
+        wim_cum.extend_from_slice(b"meta");
+        let mut lookup_cum = Vec::new();
+        for _ in 0..3 {
+            lookup_cum.extend_from_slice(&make_reshdr(
+                RESHDR_FLAG_METADATA,
+                4,
+                WIM_HEADER_MIN_LEN as u64,
+                100 * 1024 * 1024,
+            ));
+            lookup_cum.extend_from_slice(&1u16.to_le_bytes());
+            lookup_cum.extend_from_slice(&1u32.to_le_bytes());
+            lookup_cum.extend_from_slice(&[0u8; 20]);
+        }
+        let lookup_cum_off = wim_cum.len() as u64;
+        wim_cum.extend_from_slice(&lookup_cum);
+        wim_cum[0..8].copy_from_slice(WIM_MAGIC);
+        wim_cum[8..12].copy_from_slice(&(WIM_HEADER_MIN_LEN as u32).to_le_bytes());
+        wim_cum[12..16].copy_from_slice(&0x0001_0D00u32.to_le_bytes());
+        wim_cum[40..42].copy_from_slice(&1u16.to_le_bytes());
+        wim_cum[42..44].copy_from_slice(&1u16.to_le_bytes());
+        wim_cum[44..48].copy_from_slice(&3u32.to_le_bytes());
+        wim_cum[48..72].copy_from_slice(&make_reshdr(
+            0,
+            lookup_cum.len() as u64,
+            lookup_cum_off,
+            lookup_cum.len() as u64,
+        ));
+        assert!(matches!(
+            WimContainer::open(ArchiveSource::from_bytes("cum_meta.wim", wim_cum)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("cumulative")
+        ));
+    }
+
+    #[test]
+    fn wim_zero_length_entry_emits_empty_and_rejects_overflow_entry_id() {
+        let raw = b"should-not-emit";
+        let empty_hash = sha1_hash(b"");
+        let mut meta = vec![0u8; 8];
+        meta.extend_from_slice(&make_direntry("empty.bin", 0, 0, empty_hash));
+        meta.extend_from_slice(&[0u8; 8]);
+        let wim = build_synthetic_wim(0, &[(raw, 0, empty_hash, 0)], &meta);
+        let c = WimContainer::open(ArchiveSource::from_bytes("zero.wim", wim)).unwrap();
+        assert_eq!(c.entries()[0].size, 0);
+        assert!(c.read_entry_bytes(0, None, None).unwrap().is_empty());
+        let mut streamed = Vec::new();
+        assert_eq!(
+            c.write_entry_to(0, None, &BombLimits::default(), None, &mut streamed)
+                .unwrap(),
+            0
+        );
+        assert!(streamed.is_empty());
+        assert_eq!(c.verify_all(None).unwrap(), (1, 0));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path().join("zero_out"));
+        opts.conflict = ConflictPolicy::Overwrite;
+        let sum = c.extract_to(&opts, None).unwrap();
+        assert_eq!(sum.files_extracted, 1);
+        assert_eq!(sum.bytes_written, 0);
+        assert!(fs::read(opts.dest_dir.join("empty.bin")).unwrap().is_empty());
+
+        // Non-empty hash on a zero-length resource must fail verification instead of hashing raw bytes.
+        let raw_hash = sha1_hash(raw);
+        let mut meta_bad = vec![0u8; 8];
+        meta_bad.extend_from_slice(&make_direntry("bad_zero.bin", 0, 0, raw_hash));
+        meta_bad.extend_from_slice(&[0u8; 8]);
+        let wim_bad = build_synthetic_wim(0, &[(raw, 0, raw_hash, 0)], &meta_bad);
+        let c_bad = WimContainer::open(ArchiveSource::from_bytes("bad_zero.wim", wim_bad)).unwrap();
+        assert!(matches!(
+            c_bad.verify_all(None),
+            Err(ZiprError::ChecksumMismatch { .. })
+        ));
+
+        assert!(matches!(
+            c.read_entry_bytes(u64::MAX, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(u64::MAX, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::EntryNotFound(_))
         ));
     }
 }
