@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use flate2::{Compress, Compression as FlateLevel, FlushCompress, Status};
 use rayon::prelude::*;
 use zipr_codecs::{WinZipAes256Encryptor, compress_raw_deflate_into, crc32_hash};
-use zipr_core::{Result, ZiprError, open_or_replace_safe_file};
+use zipr_core::vfs::create_atomic_temp_file;
+use zipr_core::{Result, ZiprError};
 use zipr_format::ZiprInputFile;
 
 const LOCAL_FILE_SIG: u32 = 0x0403_4B50;
@@ -247,9 +248,9 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
         )
         .collect::<Result<Vec<_>>>()?;
 
-    let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
-        ZiprError::PathTraversal(dest.to_path_buf())
-    })?;
+    // Stage into a sibling temp file and atomically rename only after complete success.
+    // `dest_guard` is declared before `w` so errors close the handle before unlinking.
+    let (file, dest_guard, _) = create_atomic_temp_file(dest, None)?;
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
     let mut offset: u64 = 0;
 
@@ -340,7 +341,10 @@ pub fn write_zip_parallel(dest: &Path, inputs: &[ZiprInputFile], level: u32) -> 
             local_offset: meta.local_offset,
         })
         .collect();
-    write_central_directory_and_eocd(&mut w, &records, cd_offset)
+    let total = write_central_directory_and_eocd(&mut w, &records, cd_offset)?;
+    let file = w.into_inner().map_err(|e| e.into_error())?;
+    dest_guard.commit(file, true)?;
+    Ok(total)
 }
 
 /// Writes the ZIP Central Directory, optional Zip64 EOCD + Locator, and EOCD.
@@ -1070,9 +1074,9 @@ pub fn write_zip_streaming_with_password(
             message: "password cannot be empty for WinZip AES-256 encryption".into(),
         });
     }
-    let file = open_or_replace_safe_file(dest)?.ok_or_else(|| {
-        ZiprError::PathTraversal(dest.to_path_buf())
-    })?;
+    // Stage into a sibling temp file and atomically rename only after complete success.
+    // `dest_guard` is declared before `w` so errors close the handle before unlinking.
+    let (file, dest_guard, _) = create_atomic_temp_file(dest, None)?;
     let tight_mem = zipr_core::is_tight_memory_budget();
     let batch_target = if tight_mem {
         TIGHT_BATCH_TARGET_BYTES
@@ -1281,7 +1285,10 @@ pub fn write_zip_streaming_with_password(
         if let Some(e) = writer_err.or(prod_err) {
             return Err(e);
         }
-        return write_central_directory_and_eocd(&mut w, &central, offset);
+        let total = write_central_directory_and_eocd(&mut w, &central, offset)?;
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        dest_guard.commit(file, true)?;
+        return Ok(total);
     }
 
     for src in sources {
@@ -1347,7 +1354,10 @@ pub fn write_zip_streaming_with_password(
             write_entry_and_recycle(&mut w, &mut offset, &mut central, entry, &pool_tx)?;
         }
     }
-    write_central_directory_and_eocd(&mut w, &central, offset)
+    let total = write_central_directory_and_eocd(&mut w, &central, offset)?;
+    let file = w.into_inner().map_err(|e| e.into_error())?;
+    dest_guard.commit(file, true)?;
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -1520,5 +1530,181 @@ mod tests {
         let mut got = Vec::with_capacity(big_data.len());
         entry.read_to_end(&mut got).unwrap();
         assert_eq!(got, big_data);
+    }
+
+    fn assert_no_atomic_temps(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".zipr-tmp-"),
+                "leaked atomic temp file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_preserves_existing_dest_on_failure_and_replaces_on_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("archive.zip");
+        let sentinel = b"original-sentinel-bytes";
+        fs::write(&dest, sentinel).unwrap();
+
+        // 1) write_zip_parallel fails mid-stream after writing entry 0 (entry 1 name > 64 KiB).
+        let err = write_zip_parallel(
+            &dest,
+            &[
+                ZiprInputFile {
+                    vfs_path: "ok.txt".into(),
+                    is_dir: false,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                    data: b"hello".to_vec(),
+                },
+                ZiprInputFile {
+                    vfs_path: "a".repeat(70_000),
+                    is_dir: false,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                    data: b"boom".to_vec(),
+                },
+            ],
+            6,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::Codec { .. }), "unexpected err: {err}");
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        assert_no_atomic_temps(tmp.path());
+
+        let valid_dir = tmp.path().join("sub");
+        fs::create_dir(&valid_dir).unwrap();
+        let valid_file = valid_dir.join("ok.txt");
+        fs::write(&valid_file, b"small-payload").unwrap();
+        let missing = tmp.path().join("does-not-exist.bin");
+
+        // 2) write_zip_streaming_with_password (!has_large_files path) fails after flushing batch.
+        let err = write_zip_streaming_with_password(
+            &dest,
+            &[
+                ZipPackSource {
+                    source_path: valid_file.clone(),
+                    vfs_path: "sub/ok.txt".into(),
+                    is_dir: false,
+                    size: 13,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+                ZipPackSource {
+                    source_path: valid_dir.clone(),
+                    vfs_path: "sub".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: None,
+                    permissions: Some(0o755),
+                },
+                ZipPackSource {
+                    source_path: missing.clone(),
+                    vfs_path: "missing.txt".into(),
+                    is_dir: false,
+                    size: 100,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+            ],
+            6,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::Io(_)), "unexpected err: {err}");
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        assert_no_atomic_temps(tmp.path());
+
+        // 3) write_zip_streaming_with_password (has_large_files path) fails in stream_large_file.
+        let err = write_zip_streaming_with_password(
+            &dest,
+            &[
+                ZipPackSource {
+                    source_path: valid_file.clone(),
+                    vfs_path: "sub/ok.txt".into(),
+                    is_dir: false,
+                    size: 13,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+                ZipPackSource {
+                    source_path: missing,
+                    vfs_path: "big_missing.bin".into(),
+                    is_dir: false,
+                    size: SMALL_FILE_THRESHOLD + 1,
+                    modified_unix: None,
+                    permissions: Some(0o644),
+                },
+            ],
+            6,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZiprError::Io(_)), "unexpected err: {err}");
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        assert_no_atomic_temps(tmp.path());
+
+        // 4) Successful overwrites replace dest atomically and leave no temp files.
+        write_zip_parallel(
+            &dest,
+            &[ZiprInputFile {
+                vfs_path: "replaced.txt".into(),
+                is_dir: false,
+                modified_unix: None,
+                permissions: Some(0o644),
+                data: b"parallel-ok".to_vec(),
+            }],
+            6,
+        )
+        .unwrap();
+        assert_no_atomic_temps(tmp.path());
+        {
+            let mut arch = zip::ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+            let mut buf = Vec::new();
+            arch.by_name("replaced.txt").unwrap().read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"parallel-ok");
+        }
+
+        write_zip_streaming(
+            &dest,
+            &[ZipPackSource {
+                source_path: valid_file,
+                vfs_path: "streamed.txt".into(),
+                is_dir: false,
+                size: 13,
+                modified_unix: None,
+                permissions: Some(0o644),
+            }],
+            6,
+        )
+        .unwrap();
+        assert_no_atomic_temps(tmp.path());
+        {
+            let mut arch = zip::ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+            let mut buf = Vec::new();
+            arch.by_name("streamed.txt").unwrap().read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"small-payload");
+        }
+
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            let sym = tmp.path().join("link.zip");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            assert!(matches!(
+                write_zip_parallel(&sym, &[], 6),
+                Err(ZiprError::PathTraversal(_))
+            ));
+            assert!(matches!(
+                write_zip_streaming(&sym, &[], 6),
+                Err(ZiprError::PathTraversal(_))
+            ));
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+            assert_no_atomic_temps(tmp.path());
+        }
     }
 }

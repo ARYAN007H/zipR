@@ -102,6 +102,7 @@ const LP_TARGET_LINEAR: u32 = 0;
 const LP_TARGET_ZERO: u32 = 1;
 const LP_MAX_PARTITIONS: u32 = 4096;
 const LP_MAX_EXTENTS: u32 = 65_536;
+const LP_MAX_TOTAL_EXTENT_REFS: usize = LP_MAX_EXTENTS as usize;
 
 #[derive(Debug, Clone, Copy)]
 struct LpTableDesc {
@@ -287,6 +288,7 @@ fn parse_lp(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LpPartitionData>)> {
     let mut entries = Vec::with_capacity(part_desc.num_entries as usize);
     let mut partitions = Vec::with_capacity(part_desc.num_entries as usize);
     let mut used_names = HashSet::new();
+    let mut total_extent_refs = 0usize;
 
     for i in 0..part_desc.num_entries {
         let p_off = part_desc.offset + (i as usize) * part_desc.entry_size;
@@ -311,6 +313,14 @@ fn parse_lp(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LpPartitionData>)> {
         if end_ext > ext_desc.num_entries {
             return Err(ZiprError::CorruptHeader(format!(
                 "LP partition {file_name} references out-of-bounds extents"
+            )));
+        }
+        total_extent_refs = total_extent_refs
+            .checked_add(num_ext as usize)
+            .ok_or_else(|| ZiprError::CorruptHeader("LP extent reference count overflow".into()))?;
+        if total_extent_refs > LP_MAX_TOTAL_EXTENT_REFS {
+            return Err(ZiprError::CorruptHeader(format!(
+                "LP total extent references exceed safety limit ({LP_MAX_TOTAL_EXTENT_REFS})"
             )));
         }
 
@@ -387,11 +397,20 @@ fn stream_lp_partition<W: Write + ?Sized>(
     part: &LpPartitionData,
     entry_name: &str,
     packed_size: u64,
+    image_len: u64,
+    max_bytes: Option<u64>,
     writer: &mut W,
     zero_buf: &[u8],
     bomb_guard: &BombGuard,
+    archive_written: &mut u64,
     cancel_flag: &AtomicBool,
 ) -> Result<u64> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ZiprError::Cancelled);
+    }
+    if max_bytes == Some(0) {
+        return Ok(0);
+    }
     let mut written = 0u64;
     for ext in &part.extents {
         match *ext {
@@ -417,12 +436,26 @@ fn stream_lp_partition<W: Write + ?Sized>(
                     if cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let take = (end - pos).min(STREAM_ZERO_BUF_BYTES);
+                    let mut take = (end - pos).min(STREAM_ZERO_BUF_BYTES);
+                    if let Some(limit) = max_bytes {
+                        let rem = limit.saturating_sub(written);
+                        if rem == 0 {
+                            return Ok(written);
+                        }
+                        take = (take as u64).min(rem) as usize;
+                    }
                     written = written.saturating_add(take as u64);
+                    *archive_written = archive_written.saturating_add(take as u64);
                     bomb_guard.record_bytes(take as u64)?;
                     bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                    bomb_guard.check_ratio(entry_name, *archive_written, image_len)?;
                     writer.write_all(&bytes[pos..pos + take])?;
                     pos += take;
+                    if let Some(limit) = max_bytes
+                        && written >= limit
+                    {
+                        return Ok(written);
+                    }
                 }
             }
             LpExtent::Zero { byte_len } => {
@@ -431,12 +464,27 @@ fn stream_lp_partition<W: Write + ?Sized>(
                     if cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let take = left.min(zero_buf.len() as u64) as usize;
+                    let mut take = left.min(zero_buf.len() as u64);
+                    if let Some(limit) = max_bytes {
+                        let rem = limit.saturating_sub(written);
+                        if rem == 0 {
+                            return Ok(written);
+                        }
+                        take = take.min(rem);
+                    }
+                    let take = take as usize;
                     written = written.saturating_add(take as u64);
+                    *archive_written = archive_written.saturating_add(take as u64);
                     bomb_guard.record_bytes(take as u64)?;
                     bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                    bomb_guard.check_ratio(entry_name, *archive_written, image_len)?;
                     writer.write_all(&zero_buf[..take])?;
                     left -= take as u64;
+                    if let Some(limit) = max_bytes
+                        && written >= limit
+                    {
+                        return Ok(written);
+                    }
                 }
             }
         }
@@ -500,6 +548,9 @@ impl ArchiveContainer for LpContainer {
                 ),
             });
         }
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
+        }
         let mut sink = LimitedVec {
             buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
             cap: cap_u64 as usize,
@@ -507,14 +558,19 @@ impl ArchiveContainer for LpContainer {
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
         let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
+        let src_bytes = self.source.as_bytes();
+        let mut archive_written = 0u64;
         stream_lp_partition(
-            self.source.as_bytes(),
+            src_bytes,
             part,
             &entry.path,
             entry.packed_size,
+            src_bytes.len() as u64,
+            max_bytes.map(|_| cap_u64),
             &mut sink,
             &zero_buf,
             &guard,
+            &mut archive_written,
             &cancel,
         )?;
         Ok(sink.buf)
@@ -543,14 +599,19 @@ impl ArchiveContainer for LpContainer {
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
+        let src_bytes = self.source.as_bytes();
+        let mut archive_written = 0u64;
         stream_lp_partition(
-            self.source.as_bytes(),
+            src_bytes,
             part,
             &entry.path,
             entry.packed_size,
+            src_bytes.len() as u64,
+            None,
             out,
             &zero_buf,
             &guard,
+            &mut archive_written,
             cancel,
         )
     }
@@ -559,18 +620,24 @@ impl ArchiveContainer for LpContainer {
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
         let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
+        let src_bytes = self.source.as_bytes();
+        let image_len = src_bytes.len() as u64;
         let mut files = 0u64;
         let mut bytes_total = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             guard.record_file()?;
             let n = stream_lp_partition(
-                self.source.as_bytes(),
+                src_bytes,
                 &self.partitions[idx],
                 &entry.path,
                 entry.packed_size,
+                image_len,
+                None,
                 &mut io::sink(),
                 &zero_buf,
                 &guard,
+                &mut archive_written,
                 &cancel,
             )?;
             files += 1;
@@ -596,6 +663,9 @@ impl ArchiveContainer for LpContainer {
         let mut files_extracted = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
+        let src_bytes = self.source.as_bytes();
+        let image_len = src_bytes.len() as u64;
+        let mut archive_written = 0u64;
 
         for (entry, target_ref) in &file_targets {
             if options.cancel_flag.load(Ordering::Relaxed) {
@@ -616,13 +686,16 @@ impl ArchiveContainer for LpContainer {
             let res = (|| -> Result<u64> {
                 bomb_guard.record_file()?;
                 stream_lp_partition(
-                    self.source.as_bytes(),
+                    src_bytes,
                     part,
                     &entry.path,
                     entry.packed_size,
+                    image_len,
+                    None,
                     &mut writer,
                     &zero_buf,
                     &bomb_guard,
+                    &mut archive_written,
                     &options.cancel_flag,
                 )
             })();
@@ -806,7 +879,7 @@ fn parse_avb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
                     "AVB descriptor count exceeded safety limit".into(),
                 ));
             }
-            if pos + 16 > end {
+            if end - pos < 16 {
                 return Err(ZiprError::CorruptHeader(
                     "AVB descriptor header truncated".into(),
                 ));
@@ -824,13 +897,25 @@ fn parse_avb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
             let total = 16usize
                 .checked_add(aligned_following)
                 .ok_or_else(|| ZiprError::CorruptHeader("AVB descriptor total overflow".into()))?;
-            if total == 0 || pos + total > end {
+            let desc_end = pos
+                .checked_add(total)
+                .ok_or_else(|| ZiprError::CorruptHeader("AVB descriptor end overflow".into()))?;
+            if total == 0 || desc_end > end {
                 return Err(ZiprError::CorruptHeader(
                     "AVB descriptor extends beyond descriptors block".into(),
                 ));
             }
-            let body_start = pos + 16;
-            let body_end = body_start + following;
+            let body_start = pos.checked_add(16).ok_or_else(|| {
+                ZiprError::CorruptHeader("AVB descriptor body start overflow".into())
+            })?;
+            let body_end = body_start.checked_add(following).ok_or_else(|| {
+                ZiprError::CorruptHeader("AVB descriptor body end overflow".into())
+            })?;
+            if body_end > desc_end {
+                return Err(ZiprError::CorruptHeader(
+                    "AVB descriptor body extends beyond descriptors block".into(),
+                ));
+            }
             let body = &bytes[body_start..body_end];
 
             match tag {
@@ -935,7 +1020,7 @@ fn parse_avb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
                     // Kernel cmdline descriptor
                     if body.len() >= 8 {
                         let cmd_len = read_be_u32(body, 4) as usize;
-                        if 8 + cmd_len <= body.len() {
+                        if cmd_len <= body.len() - 8 {
                             push_blob(
                                 &format!("descriptors/kernel_cmdline_{idx}.txt"),
                                 BlobBacking::Slice {
@@ -981,7 +1066,7 @@ fn parse_avb(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
                 _ => {}
             }
 
-            pos += total;
+            pos = desc_end;
             idx += 1;
         }
     }
@@ -1007,6 +1092,8 @@ fn blob_container_extract(
     let mut skipped = 0u64;
     let mut files_extracted = 0u64;
     let bomb_guard = BombGuard::new(options.bomb_limits);
+    let image_len = src.len() as u64;
+    let mut archive_written = 0u64;
 
     for (entry, target_ref) in &file_targets {
         if options.cancel_flag.load(Ordering::Relaxed) {
@@ -1026,10 +1113,13 @@ fn blob_container_extract(
 
         let res = (|| -> Result<u64> {
             bomb_guard.record_file()?;
-            bomb_guard.record_bytes(data.len() as u64)?;
-            bomb_guard.check_ratio(&entry.path, data.len() as u64, entry.packed_size)?;
+            let data_len = data.len() as u64;
+            bomb_guard.record_bytes(data_len)?;
+            archive_written = archive_written.saturating_add(data_len);
+            bomb_guard.check_ratio(&entry.path, data_len, entry.packed_size)?;
+            bomb_guard.check_ratio(&entry.path, archive_written, image_len)?;
             writer.write_all(data)?;
-            Ok(data.len() as u64)
+            Ok(data_len)
         })();
 
         let written = match res {
@@ -1221,10 +1311,15 @@ struct ParsedUefiSection {
     data: BlobBacking,
 }
 
-fn decompress_uefi_lzma(compressed: &[u8]) -> Result<Vec<u8>> {
+fn decompress_uefi_lzma(compressed: &[u8], remaining_budget: &mut u64) -> Result<Vec<u8>> {
     if compressed.len() < 13 {
         return Err(ZiprError::CorruptHeader(
             "UEFI LZMA section truncated".into(),
+        ));
+    }
+    if *remaining_budget == 0 {
+        return Err(ZiprError::CorruptHeader(
+            "UEFI LZMA sections exceed 64 MiB cumulative safety cap".into(),
         ));
     }
     let mut reader = LzmaReader::new_mem_limit(compressed, 128 * 1024 * 1024, None)
@@ -1242,11 +1337,13 @@ fn decompress_uefi_lzma(compressed: &[u8]) -> Result<Vec<u8>> {
         if n == 0 {
             break;
         }
-        if (out.len() as u64).saturating_add(n as u64) > UEFI_MAX_DECOMP_BYTES {
+        let n_u64 = n as u64;
+        if n_u64 > *remaining_budget {
             return Err(ZiprError::CorruptHeader(
-                "UEFI LZMA section exceeds 64 MiB safety cap".into(),
+                "UEFI LZMA sections exceed 64 MiB cumulative safety cap".into(),
             ));
         }
+        *remaining_budget -= n_u64;
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
@@ -1256,6 +1353,7 @@ fn parse_uefi_sections(
     slice: &[u8],
     base_offset: Option<usize>,
     depth: usize,
+    remaining_budget: &mut u64,
     ui_name: &mut Option<String>,
     out: &mut Vec<ParsedUefiSection>,
 ) -> Result<()> {
@@ -1357,10 +1455,17 @@ fn parse_uefi_sections(
                     let comp_type = payload[4];
                     let comp_data = &payload[5..];
                     if comp_type == 0 {
-                        parse_uefi_sections(comp_data, base_offset.map(|b| b + pos + hdr_len + 5), depth + 1, ui_name, out)?;
+                        parse_uefi_sections(
+                            comp_data,
+                            base_offset.map(|b| b + pos + hdr_len + 5),
+                            depth + 1,
+                            remaining_budget,
+                            ui_name,
+                            out,
+                        )?;
                     } else if comp_type == 2 {
-                        let dec = decompress_uefi_lzma(comp_data)?;
-                        parse_uefi_sections(&dec, None, depth + 1, ui_name, out)?;
+                        let dec = decompress_uefi_lzma(comp_data, remaining_budget)?;
+                        parse_uefi_sections(&dec, None, depth + 1, remaining_budget, ui_name, out)?;
                     } else {
                         out.push(ParsedUefiSection {
                             ext: "comp.bin",
@@ -1379,8 +1484,15 @@ fn parse_uefi_sections(
                     if rel_off <= payload.len() {
                         let inner = &payload[rel_off..];
                         if guid == EFI_LZMA_GUID {
-                            let dec = decompress_uefi_lzma(inner)?;
-                            parse_uefi_sections(&dec, None, depth + 1, ui_name, out)?;
+                            let dec = decompress_uefi_lzma(inner, remaining_budget)?;
+                            parse_uefi_sections(
+                                &dec,
+                                None,
+                                depth + 1,
+                                remaining_budget,
+                                ui_name,
+                                out,
+                            )?;
                         } else {
                             out.push(ParsedUefiSection {
                                 ext: "guid.bin",
@@ -1404,6 +1516,20 @@ fn parse_uefi_sections(
         pos = sec_end;
     }
     Ok(())
+}
+
+fn unique_uefi_folder(used_folders: &mut HashSet<String>, base_folder: &str) -> String {
+    if used_folders.insert(base_folder.to_string()) {
+        return base_folder.to_string();
+    }
+    let mut dup = 1usize;
+    loop {
+        let candidate = format!("{base_folder}_{dup}");
+        if used_folders.insert(candidate.clone()) {
+            return candidate;
+        }
+        dup += 1;
+    }
 }
 
 fn parse_uefi_fv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
@@ -1470,6 +1596,7 @@ fn parse_uefi_fv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
     let mut entries = Vec::new();
     let mut blobs = Vec::new();
     let mut used_folders = HashSet::new();
+    let mut decomp_budget = UEFI_MAX_DECOMP_BYTES;
 
     while pos + 24 <= fv_length {
         pos = (pos + 7) & !7;
@@ -1528,7 +1655,13 @@ fn parse_uefi_fv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
             let body_start = pos + data_off;
             let body = &bytes[body_start..file_end];
             if file_type == FFS_FILETYPE_RAW {
-                let folder = sanitize_segment(&guid_str, "raw");
+                if entries.len() >= UEFI_MAX_ENTRIES {
+                    return Err(ZiprError::CorruptHeader(
+                        "UEFI entry count exceeded safety limit".into(),
+                    ));
+                }
+                let base_folder = sanitize_segment(&guid_str, "raw");
+                let folder = unique_uefi_folder(&mut used_folders, &base_folder);
                 let path = format!("{folder}/raw.bin");
                 validate_rel_path(&path)?;
                 let id = entries.len() as u64;
@@ -1544,17 +1677,19 @@ fn parse_uefi_fv(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<BlobBacking>)> {
             } else {
                 let mut ui_name = None;
                 let mut sections = Vec::new();
-                parse_uefi_sections(body, Some(body_start), 0, &mut ui_name, &mut sections)?;
+                parse_uefi_sections(
+                    body,
+                    Some(body_start),
+                    0,
+                    &mut decomp_budget,
+                    &mut ui_name,
+                    &mut sections,
+                )?;
                 let base_folder = ui_name
                     .as_deref()
                     .map(|n| sanitize_segment(n, &guid_str))
                     .unwrap_or_else(|| sanitize_segment(&guid_str, "ffs"));
-                let mut folder = base_folder.clone();
-                let mut dup = 1usize;
-                while !used_folders.insert(folder.clone()) {
-                    folder = format!("{base_folder}_{dup}");
-                    dup += 1;
-                }
+                let folder = unique_uefi_folder(&mut used_folders, &base_folder);
                 for (si, sec) in sections.into_iter().enumerate() {
                     if entries.len() >= UEFI_MAX_ENTRIES {
                         return Err(ZiprError::CorruptHeader(
@@ -1750,6 +1885,8 @@ mod tests {
         let mut expected = vec![0xABu8; 1024];
         expected.extend_from_slice(&[0u8; 512]);
         assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), expected);
+        assert_eq!(c.read_entry_bytes(0, None, Some(1200)).unwrap(), expected[..1200]);
+        assert!(c.read_entry_bytes(0, None, Some(0)).unwrap().is_empty());
         assert_eq!(c.verify_all(None).unwrap(), (1, 1536));
 
         let mut streamed = Vec::new();
@@ -1842,6 +1979,9 @@ mod tests {
             c.read_entry_bytes(0, None, None),
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
+        // Preview reads stop early once `cap` bytes are captured instead of scanning all 40 MiB.
+        assert_eq!(c.read_entry_bytes(0, None, Some(64)).unwrap(), vec![0u8; 64]);
+        assert!(c.read_entry_bytes(0, None, Some(0)).unwrap().is_empty());
         assert!(matches!(
             c.write_entry_to(0, None, &BombLimits::default(), None, &mut io::sink()),
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
@@ -2002,6 +2142,262 @@ mod tests {
         assert!(matches!(
             UefiContainer::open(ArchiveSource::from_bytes("bad.fd", bad)),
             Err(ZiprError::CorruptHeader(_))
+        ));
+    }
+
+    fn build_lp_header_image(tables: &[u8], part_count: u32, ext_count: u32, extra_data_len: usize) -> Vec<u8> {
+        let mut img = vec![0u8; 12288 + 128 + tables.len() + extra_data_len];
+        let mut hdr = [0u8; 128];
+        hdr[0..4].copy_from_slice(&LP_HEADER_MAGIC.to_le_bytes());
+        hdr[4..6].copy_from_slice(&LP_MAJOR_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&128u32.to_le_bytes());
+        hdr[44..48].copy_from_slice(&(tables.len() as u32).to_le_bytes());
+        hdr[48..80].copy_from_slice(&sha256_hash(tables));
+        hdr[80..84].copy_from_slice(&0u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&part_count.to_le_bytes());
+        hdr[88..92].copy_from_slice(&52u32.to_le_bytes());
+        hdr[92..96].copy_from_slice(&((part_count * 52).to_le_bytes()));
+        hdr[96..100].copy_from_slice(&ext_count.to_le_bytes());
+        hdr[100..104].copy_from_slice(&24u32.to_le_bytes());
+        let h_hash = sha256_hash(&hdr);
+        hdr[12..44].copy_from_slice(&h_hash);
+        img[12288..12288 + 128].copy_from_slice(&hdr);
+        img[12288 + 128..12288 + 128 + tables.len()].copy_from_slice(tables);
+        img
+    }
+
+    #[test]
+    fn lp_rejects_excessive_cumulative_extent_refs() {
+        let part_count = 65u32;
+        let ext_count = 1024u32;
+        let mut tables = vec![0u8; (part_count as usize) * 52 + (ext_count as usize) * 24];
+        for i in 0..part_count as usize {
+            let off = i * 52;
+            let name = format!("p{i}");
+            tables[off..off + name.len()].copy_from_slice(name.as_bytes());
+            tables[off + 40..off + 44].copy_from_slice(&0u32.to_le_bytes());
+            tables[off + 44..off + 48].copy_from_slice(&ext_count.to_le_bytes());
+        }
+        // Leave all 1,024 extents as zero-length LP_TARGET_LINEAR entries.
+        let img = build_lp_header_image(&tables, part_count, ext_count, 0);
+        assert!(matches!(
+            LpContainer::open(ArchiveSource::from_bytes("ext_oom.img", img)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("extent references")
+        ));
+    }
+
+    #[test]
+    fn lp_cross_entry_ratio_bomb_rejected() {
+        // Default BombLimits: 400 partitions sharing a 200 KiB linear extent in a ~233 KiB image
+        // (~344x archive-wide ratio, even though each partition is 1.0x and < 32 MiB).
+        let part_count = 400u32;
+        let ext_len = 200 * 1024u64;
+        let tables_len = (part_count as usize) * 52 + 24;
+        let data_sector = (12288 + 128 + tables_len).div_ceil(LP_SECTOR_SIZE as usize) as u64;
+        let data_byte_off = (data_sector * LP_SECTOR_SIZE) as usize;
+        let extra = data_byte_off - (12288 + 128 + tables_len) + ext_len as usize;
+
+        let mut tables = vec![0u8; tables_len];
+        for i in 0..part_count as usize {
+            let off = i * 52;
+            let name = format!("p{i}");
+            tables[off..off + name.len()].copy_from_slice(name.as_bytes());
+            tables[off + 40..off + 44].copy_from_slice(&0u32.to_le_bytes());
+            tables[off + 44..off + 48].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let e_off = (part_count as usize) * 52;
+        tables[e_off..e_off + 8].copy_from_slice(&(ext_len / LP_SECTOR_SIZE).to_le_bytes());
+        tables[e_off + 8..e_off + 12].copy_from_slice(&LP_TARGET_LINEAR.to_le_bytes());
+        tables[e_off + 12..e_off + 20].copy_from_slice(&data_sector.to_le_bytes());
+
+        let img = build_lp_header_image(&tables, part_count, 1, extra);
+        let c = LpContainer::open(ArchiveSource::from_bytes("shared.img", img)).unwrap();
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+
+        // Same check during extract_to with smaller limits (10 x 16 KiB = 160 KiB from ~29 KiB).
+        let part_count = 10u32;
+        let ext_len = 16 * 1024u64;
+        let tables_len = (part_count as usize) * 52 + 24;
+        let data_sector = (12288 + 128 + tables_len).div_ceil(LP_SECTOR_SIZE as usize) as u64;
+        let data_byte_off = (data_sector * LP_SECTOR_SIZE) as usize;
+        let extra = data_byte_off - (12288 + 128 + tables_len) + ext_len as usize;
+
+        let mut tables = vec![0u8; tables_len];
+        for i in 0..part_count as usize {
+            let off = i * 52;
+            let name = format!("p{i}");
+            tables[off..off + name.len()].copy_from_slice(name.as_bytes());
+            tables[off + 40..off + 44].copy_from_slice(&0u32.to_le_bytes());
+            tables[off + 44..off + 48].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let e_off = (part_count as usize) * 52;
+        tables[e_off..e_off + 8].copy_from_slice(&(ext_len / LP_SECTOR_SIZE).to_le_bytes());
+        tables[e_off + 8..e_off + 12].copy_from_slice(&LP_TARGET_LINEAR.to_le_bytes());
+        tables[e_off + 12..e_off + 20].copy_from_slice(&data_sector.to_le_bytes());
+
+        let img = build_lp_header_image(&tables, part_count, 1, extra);
+        let c = LpContainer::open(ArchiveSource::from_bytes("shared_small.img", img)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path());
+        opts.bomb_limits = BombLimits {
+            max_compression_ratio: Some(4.0),
+            ratio_check_min_bytes: 64 * 1024,
+            ..BombLimits::default()
+        };
+        assert!(matches!(
+            c.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+    }
+
+    #[test]
+    fn avb_rejects_descriptor_following_overflow() {
+        for following in [
+            0xFFFF_FFFF_FFFF_FFE0u64,
+            0xFFFF_FFFF_FFFF_FFF0u64,
+            u64::MAX,
+            20u64,
+        ] {
+            let mut descs = Vec::with_capacity(16);
+            descs.extend_from_slice(&0u64.to_be_bytes());
+            descs.extend_from_slice(&following.to_be_bytes());
+
+            let mut img = vec![0u8; 256];
+            img[0..4].copy_from_slice(b"AVB0");
+            img[4..8].copy_from_slice(&1u32.to_be_bytes());
+            img[20..28].copy_from_slice(&(descs.len() as u64).to_be_bytes());
+            img[96..104].copy_from_slice(&0u64.to_be_bytes());
+            img[104..112].copy_from_slice(&(descs.len() as u64).to_be_bytes());
+            img.extend_from_slice(&descs);
+
+            assert!(
+                matches!(
+                    AvbContainer::open(ArchiveSource::from_bytes("overflow.img", img)),
+                    Err(ZiprError::CorruptHeader(_))
+                ),
+                "expected CorruptHeader for following={following:#x}"
+            );
+        }
+    }
+
+    fn make_ffs_file(guid: [u8; 16], file_type: u8, body: &[u8]) -> Vec<u8> {
+        let ffs_len = 24 + body.len();
+        let mut ffs = vec![0u8; ffs_len];
+        ffs[0..16].copy_from_slice(&guid);
+        ffs[18] = file_type;
+        let sz = (ffs_len as u32).to_le_bytes();
+        ffs[20..23].copy_from_slice(&sz[0..3]);
+        ffs[23] = 0xF8;
+        ffs[24..].copy_from_slice(body);
+        let mut hsum = 0u8;
+        for (i, &b) in ffs[..24].iter().enumerate() {
+            if i != 16 && i != 17 && i != 23 {
+                hsum = hsum.wrapping_add(b);
+            }
+        }
+        ffs[16] = hsum.wrapping_neg();
+        ffs
+    }
+
+    fn wrap_uefi_fv(ffs_files: &[Vec<u8>]) -> Vec<u8> {
+        let fv_hdr_len = 72usize;
+        let mut body_len = 0usize;
+        for f in ffs_files {
+            body_len = (body_len + 7) & !7;
+            body_len += f.len();
+        }
+        let fv_len = ((fv_hdr_len + body_len + 7) & !7) + 32;
+        let mut fv = vec![0xFFu8; fv_len];
+        fv[0..32].fill(0);
+        fv[32..40].copy_from_slice(&(fv_len as u64).to_le_bytes());
+        fv[40..44].copy_from_slice(b"_FVH");
+        fv[44..48].copy_from_slice(&EFI_FVB2_ERASE_POLARITY.to_le_bytes());
+        fv[48..50].copy_from_slice(&(fv_hdr_len as u16).to_le_bytes());
+        fv[50..fv_hdr_len].fill(0);
+        let mut sum16 = 0u16;
+        for c in fv[..fv_hdr_len].chunks_exact(2) {
+            sum16 = sum16.wrapping_add(u16::from_le_bytes([c[0], c[1]]));
+        }
+        fv[50..52].copy_from_slice(&sum16.wrapping_neg().to_le_bytes());
+        let mut off = fv_hdr_len;
+        for f in ffs_files {
+            off = (off + 7) & !7;
+            fv[off..off + f.len()].copy_from_slice(f);
+            off += f.len();
+        }
+        fv
+    }
+
+    #[test]
+    fn uefi_raw_entry_limit_and_folder_dedup() {
+        let dup_guid = [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sec = make_section(0x10, b"MZ-DUP");
+        let fv_dup = wrap_uefi_fv(&[
+            make_ffs_file(dup_guid, FFS_FILETYPE_RAW, b"first"),
+            make_ffs_file(dup_guid, FFS_FILETYPE_RAW, b"second"),
+            make_ffs_file(dup_guid, 0x07, &sec),
+        ]);
+        let c = UefiContainer::open(ArchiveSource::from_bytes("dup.fd", fv_dup)).unwrap();
+        let paths: Vec<&str> = c.entries().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "12345678-0000-0000-0000-000000000000/raw.bin",
+                "12345678-0000-0000-0000-000000000000_1/raw.bin",
+                "12345678-0000-0000-0000-000000000000_2/0.efi",
+            ]
+        );
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), b"first");
+        assert_eq!(c.read_entry_bytes(1, None, None).unwrap(), b"second");
+        assert_eq!(c.read_entry_bytes(2, None, None).unwrap(), b"MZ-DUP");
+
+        let raw_one = make_ffs_file(dup_guid, FFS_FILETYPE_RAW, &[]);
+        let too_many: Vec<Vec<u8>> = std::iter::repeat_n(raw_one, UEFI_MAX_ENTRIES + 1).collect();
+        let fv_too_many = wrap_uefi_fv(&too_many);
+        assert!(matches!(
+            UefiContainer::open(ArchiveSource::from_bytes("raw_many.fd", fv_too_many)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("UEFI entry count exceeded")
+        ));
+    }
+
+    #[test]
+    fn uefi_cumulative_lzma_cap_enforced_across_ffs_files() {
+        use lzma_rust2::{LzmaOptions, LzmaWriter};
+
+        let raw_sec = make_section(0x19, &vec![0u8; 15 * 1024 * 1024]);
+        let opts = LzmaOptions::with_preset(0);
+        let mut enc = LzmaWriter::new_use_header(Vec::new(), &opts, Some(raw_sec.len() as u64)).unwrap();
+        enc.write_all(&raw_sec).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut comp_payload = Vec::with_capacity(5 + compressed.len());
+        comp_payload.extend_from_slice(&(raw_sec.len() as u32).to_le_bytes());
+        comp_payload.push(2);
+        comp_payload.extend_from_slice(&compressed);
+        let comp_sec = make_section(0x01, &comp_payload);
+
+        let mut guid_payload = Vec::with_capacity(20 + compressed.len());
+        guid_payload.extend_from_slice(&EFI_LZMA_GUID);
+        guid_payload.extend_from_slice(&24u16.to_le_bytes());
+        guid_payload.extend_from_slice(&0u16.to_le_bytes());
+        guid_payload.extend_from_slice(&compressed);
+        let guid_sec = make_section(0x02, &guid_payload);
+
+        let mut ffs_files = Vec::new();
+        for i in 0..4u8 {
+            let mut guid = [0u8; 16];
+            guid[0] = i + 1;
+            ffs_files.push(make_ffs_file(guid, 0x07, &comp_sec));
+        }
+        ffs_files.push(make_ffs_file([5u8; 16], 0x07, &guid_sec));
+
+        let fv = wrap_uefi_fv(&ffs_files);
+        assert!(matches!(
+            UefiContainer::open(ArchiveSource::from_bytes("lzma_bomb.fd", fv)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("64 MiB")
         ));
     }
 }
