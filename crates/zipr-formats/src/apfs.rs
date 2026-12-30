@@ -15,14 +15,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    open_target_for_policy_checked, prepare_extract_targets, set_file_mtime_safe,
-    set_file_permissions_safe,
+    open_target_for_policy_checked, prepare_extract_targets, sanitize_extract_path,
+    set_file_mtime_safe, set_file_permissions_safe,
 };
 
 const NX_MAGIC: &[u8; 4] = b"NXSB";
@@ -91,13 +93,22 @@ fn compute_apfs_packed_size(
     extents: &[ApfsExtent],
     block_size: u64,
     block_count: u64,
-) -> u64 {
+) -> Result<u64> {
     let mut remaining = size;
     let mut logical_pos = 0u64;
     let mut phys_ranges = Vec::new();
     for ext in extents {
         if remaining == 0 {
             break;
+        }
+        if ext.len_bytes == 0 {
+            continue;
+        }
+        if ext.logical_addr < logical_pos {
+            return Err(ZiprError::CorruptHeader(format!(
+                "APFS overlapping file extent at logical offset {} (current {})",
+                ext.logical_addr, logical_pos
+            )));
         }
         if ext.logical_addr > logical_pos {
             let gap = (ext.logical_addr - logical_pos).min(remaining);
@@ -118,7 +129,46 @@ fn compute_apfs_packed_size(
         logical_pos = logical_pos.saturating_add(take);
         remaining = remaining.saturating_sub(take);
     }
-    unique_range_bytes(phys_ranges)
+    Ok(unique_range_bytes(phys_ranges))
+}
+
+fn check_and_record_output(
+    bomb_guard: &BombGuard,
+    entry_name: &str,
+    entry_packed: u64,
+    archive_bytes: u64,
+    chunk_len: u64,
+    entry_written: &mut u64,
+    archive_written: &mut Option<&mut u64>,
+) -> Result<()> {
+    *entry_written = entry_written.saturating_add(chunk_len);
+    bomb_guard.record_bytes(chunk_len)?;
+    bomb_guard.check_ratio(entry_name, *entry_written, entry_packed)?;
+    if let Some(total) = archive_written.as_mut() {
+        **total = total.saturating_add(chunk_len);
+        bomb_guard.check_ratio(entry_name, **total, archive_bytes)?;
+    }
+    Ok(())
+}
+
+fn validate_child_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(ZiprError::PathTraversal(
+            format!("invalid APFS entry name: {name:?}").into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_path(rel_path: &str) -> Result<()> {
+    sanitize_extract_path(Path::new("/__zipr_apfs_root__"), rel_path)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -141,13 +191,18 @@ pub struct ApfsContainer {
     block_size: u64,
     block_count: u64,
     entries: Vec<VfsEntry>,
-    specs: Vec<Option<ApfsFileSpec>>,
+    specs: Vec<Option<Arc<ApfsFileSpec>>>,
 }
 
 impl ApfsContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
+        Self::open_with_max_entries(source, MAX_ENTRIES)
+    }
+
+    fn open_with_max_entries(source: ArchiveSource, max_entries: usize) -> Result<Self> {
         let bytes = source.as_bytes();
-        let (block_size, block_count, entries, specs) = parse_apfs(bytes)?;
+        let (block_size, block_count, entries, specs) =
+            parse_apfs_with_max_entries(bytes, max_entries)?;
         Ok(Self {
             source,
             block_size,
@@ -157,27 +212,43 @@ impl ApfsContainer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_spec(
         &self,
         spec: &ApfsFileSpec,
         entry_name: &str,
         out: &mut dyn Write,
+        max_output: Option<u64>,
+        mut archive_written: Option<&mut u64>,
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
         let bytes = self.source.as_bytes();
+        let archive_bytes = self
+            .block_count
+            .saturating_mul(self.block_size)
+            .min(bytes.len() as u64);
         let packed = spec.packed_size;
-        let mut remaining = spec.size;
+        let mut remaining = max_output.map_or(spec.size, |lim| spec.size.min(lim));
         let mut logical_pos = 0u64;
         let mut written = 0u64;
         let zero_chunk = vec![
             0u8;
-            STREAM_CHUNK_BYTES.min(usize::try_from(spec.size).unwrap_or(STREAM_CHUNK_BYTES).max(4096))
+            STREAM_CHUNK_BYTES.min(usize::try_from(remaining).unwrap_or(STREAM_CHUNK_BYTES).max(4096))
         ];
 
         for ext in &spec.extents {
             if remaining == 0 {
                 break;
+            }
+            if ext.len_bytes == 0 {
+                continue;
+            }
+            if ext.logical_addr < logical_pos {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "APFS overlapping file extent at logical offset {} (current {})",
+                    ext.logical_addr, logical_pos
+                )));
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
@@ -189,11 +260,17 @@ impl ApfsContainer {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let take = (gap as usize).min(zero_chunk.len());
+                    let take = gap.min(zero_chunk.len() as u64) as usize;
                     let n = take as u64;
-                    written = written.saturating_add(n);
-                    guard.record_bytes(n)?;
-                    guard.check_ratio(entry_name, written, packed)?;
+                    check_and_record_output(
+                        guard,
+                        entry_name,
+                        packed,
+                        archive_bytes,
+                        n,
+                        &mut written,
+                        &mut archive_written,
+                    )?;
                     out.write_all(&zero_chunk[..take])?;
                     gap -= n;
                     logical_pos = logical_pos.saturating_add(n);
@@ -212,9 +289,15 @@ impl ApfsContainer {
                     }
                     let take = sparse.min(zero_chunk.len() as u64) as usize;
                     let n = take as u64;
-                    written = written.saturating_add(n);
-                    guard.record_bytes(n)?;
-                    guard.check_ratio(entry_name, written, packed)?;
+                    check_and_record_output(
+                        guard,
+                        entry_name,
+                        packed,
+                        archive_bytes,
+                        n,
+                        &mut written,
+                        &mut archive_written,
+                    )?;
                     out.write_all(&zero_chunk[..take])?;
                     sparse -= n;
                 }
@@ -245,9 +328,15 @@ impl ApfsContainer {
                         return Err(ZiprError::Cancelled);
                     }
                     let n = chunk.len() as u64;
-                    written = written.saturating_add(n);
-                    guard.record_bytes(n)?;
-                    guard.check_ratio(entry_name, written, packed)?;
+                    check_and_record_output(
+                        guard,
+                        entry_name,
+                        packed,
+                        archive_bytes,
+                        n,
+                        &mut written,
+                        &mut archive_written,
+                    )?;
                     out.write_all(chunk)?;
                 }
             }
@@ -262,9 +351,15 @@ impl ApfsContainer {
             }
             let take = remaining.min(zero_chunk.len() as u64) as usize;
             let n = take as u64;
-            written = written.saturating_add(n);
-            guard.record_bytes(n)?;
-            guard.check_ratio(entry_name, written, packed)?;
+            check_and_record_output(
+                guard,
+                entry_name,
+                packed,
+                archive_bytes,
+                n,
+                &mut written,
+                &mut archive_written,
+            )?;
             out.write_all(&zero_chunk[..take])?;
             remaining -= n;
         }
@@ -291,7 +386,8 @@ impl ArchiveContainer for ApfsContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -299,7 +395,7 @@ impl ArchiveContainer for ApfsContainer {
         if entry.is_dir || entry.is_symlink {
             return Ok(Vec::new());
         }
-        let Some(spec) = self.specs.get(idx).and_then(|o| o.as_ref()) else {
+        let Some(spec) = self.specs.get(idx).and_then(|o| o.as_deref()) else {
             return Ok(Vec::new());
         };
         let cap_u64 = max_bytes.map_or(spec.size, |m| spec.size.min(m as u64));
@@ -312,33 +408,22 @@ impl ArchiveContainer for ApfsContainer {
                 ),
             });
         }
-
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
         }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = rem.min(data.len());
-                if take > 0 {
-                    self.buf.extend_from_slice(&data[..take]);
-                }
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
-            cap: cap_u64 as usize,
-        };
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(1024 * 1024));
         let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
-        self.stream_spec(spec, &entry.path, &mut sink, &guard, &cancel)?;
-        Ok(sink.buf)
+        self.stream_spec(
+            spec,
+            &entry.path,
+            &mut buf,
+            Some(cap_u64),
+            None,
+            &guard,
+            &cancel,
+        )?;
+        Ok(buf)
     }
 
     fn write_entry_to(
@@ -349,7 +434,8 @@ impl ArchiveContainer for ApfsContainer {
         cancel_flag: Option<&AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -357,7 +443,7 @@ impl ArchiveContainer for ApfsContainer {
         if entry.is_dir || entry.is_symlink {
             return Ok(0);
         }
-        let Some(spec) = self.specs.get(idx).and_then(|o| o.as_ref()) else {
+        let Some(spec) = self.specs.get(idx).and_then(|o| o.as_deref()) else {
             return Ok(0);
         };
         let default_cancel = AtomicBool::new(false);
@@ -367,7 +453,7 @@ impl ArchiveContainer for ApfsContainer {
         }
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
-        self.stream_spec(spec, &entry.path, out, &guard, cancel)
+        self.stream_spec(spec, &entry.path, out, None, None, &guard, cancel)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -375,13 +461,22 @@ impl ArchiveContainer for ApfsContainer {
         let cancel = AtomicBool::new(false);
         let mut files = 0u64;
         let mut total = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
             }
-            if let Some(spec) = self.specs.get(idx).and_then(|o| o.as_ref()) {
+            if let Some(spec) = self.specs.get(idx).and_then(|o| o.as_deref()) {
                 guard.record_file()?;
-                let n = self.stream_spec(spec, &entry.path, &mut io::sink(), &guard, &cancel)?;
+                let n = self.stream_spec(
+                    spec,
+                    &entry.path,
+                    &mut io::sink(),
+                    None,
+                    Some(&mut archive_written),
+                    &guard,
+                    &cancel,
+                )?;
                 files += 1;
                 total = total.checked_add(n).ok_or_else(|| ZiprError::Codec {
                     codec: "APFS".into(),
@@ -407,6 +502,7 @@ impl ArchiveContainer for ApfsContainer {
         let mut processed_bytes = 0u64;
         let mut skipped = 0u64;
         let mut files_extracted = 0u64;
+        let mut archive_written = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
 
         for (entry, target_ref) in &file_targets {
@@ -417,7 +513,8 @@ impl ArchiveContainer for ApfsContainer {
                 skipped += 1;
                 continue;
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let req_mode = if options.preserve_permissions {
                 entry.permissions
             } else {
@@ -439,11 +536,13 @@ impl ArchiveContainer for ApfsContainer {
 
             let res = (|| -> Result<u64> {
                 bomb_guard.record_file()?;
-                if let Some(spec) = self.specs.get(idx).and_then(|o| o.as_ref()) {
+                if let Some(spec) = self.specs.get(idx).and_then(|o| o.as_deref()) {
                     self.stream_spec(
                         spec,
                         &entry.path,
                         &mut writer,
+                        None,
+                        Some(&mut archive_written),
                         &bomb_guard,
                         &options.cancel_flag,
                     )
@@ -597,7 +696,11 @@ fn kv_entries(node: &[u8], block_size: usize) -> Result<Vec<(&[u8], &[u8])>> {
     }
     let is_fixed = (flags & BTNODE_FIXED_KV_SIZE) != 0;
     let entry_sz = if is_fixed { 4usize } else { 8usize };
-    if nkeys.checked_mul(entry_sz).is_none_or(|l| toc_start + l > key_base) {
+    if nkeys
+        .checked_mul(entry_sz)
+        .and_then(|l| toc_start.checked_add(l))
+        .is_none_or(|end| end > key_base)
+    {
         return Err(ZiprError::CorruptHeader("APFS B-Tree TOC truncated".into()));
     }
 
@@ -702,6 +805,8 @@ fn walk_fs_btree(
     block_size: u64,
     block_count: u64,
     depth: usize,
+    existing_entries: usize,
+    max_entries: usize,
     visited: &mut HashSet<u64>,
     inodes: &mut HashMap<u64, ApfsInode>,
     dir_recs: &mut Vec<ApfsDirRec>,
@@ -731,6 +836,8 @@ fn walk_fs_btree(
                     block_size,
                     block_count,
                     depth + 1,
+                    existing_entries,
+                    max_entries,
                     visited,
                     inodes,
                     dir_recs,
@@ -776,7 +883,7 @@ fn walk_fs_btree(
                 inodes.insert(obj_id, ApfsInode { mode, size, mtime });
             }
             APFS_TYPE_DIR_REC if k.len() >= 12 && v.len() >= 18 => {
-                if dir_recs.len() >= MAX_ENTRIES {
+                if existing_entries.saturating_add(dir_recs.len()) >= max_entries {
                     return Err(ZiprError::CorruptHeader(
                         "APFS directory entry count exceeds safety limit".into(),
                     ));
@@ -789,6 +896,7 @@ fn walk_fs_btree(
                     let name = String::from_utf8_lossy(trimmed).into_owned();
                     let file_id = read_u64_le(v, 0)?;
                     if !name.is_empty() && name != "." && name != ".." {
+                        validate_child_name(&name)?;
                         dir_recs.push(ApfsDirRec {
                             parent_id: obj_id,
                             file_id,
@@ -814,9 +922,10 @@ fn walk_fs_btree(
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_apfs(
+fn parse_apfs_with_max_entries(
     bytes: &[u8],
-) -> Result<(u64, u64, Vec<VfsEntry>, Vec<Option<ApfsFileSpec>>)> {
+    max_entries: usize,
+) -> Result<(u64, u64, Vec<VfsEntry>, Vec<Option<Arc<ApfsFileSpec>>>)> {
     if bytes.len() < 4096 || &bytes[32..36] != NX_MAGIC {
         return Err(ZiprError::CorruptHeader("missing APFS NXSB superblock".into()));
     }
@@ -882,6 +991,8 @@ fn parse_apfs(
             bs_u64,
             block_count,
             0,
+            entries.len(),
+            max_entries,
             &mut visited,
             &mut inodes,
             &mut dir_recs,
@@ -919,10 +1030,13 @@ fn parse_apfs(
             Some(parts.join("/"))
         };
 
+        let mut spec_cache: HashMap<u64, Arc<ApfsFileSpec>> = HashMap::new();
         for dr in dir_recs {
+            validate_child_name(&dr.name)?;
             let Some(full_path) = resolve_path(dr.parent_id, &dr.name) else {
                 continue;
             };
+            validate_entry_path(&full_path)?;
             let inode = inodes.get(&dr.file_id);
             let mode = inode.map(|i| i.mode).unwrap_or(0);
             let is_dir = (mode & 0o170000) == 0o040000;
@@ -936,19 +1050,26 @@ fn parse_apfs(
             entry.modified_unix = inode.and_then(|i| i.mtime);
 
             let spec = if !is_dir && !is_symlink {
-                let mut file_exts = extents.remove(&dr.file_id).unwrap_or_default();
-                file_exts.sort_by_key(|e| e.logical_addr);
-                let size = inode.map(|i| i.size).unwrap_or(0);
-                let packed_size =
-                    compute_apfs_packed_size(size, &file_exts, bs_u64, block_count);
-                entry.size = size;
-                entry.packed_size = packed_size;
+                let shared = if let Some(cached) = spec_cache.get(&dr.file_id) {
+                    Arc::clone(cached)
+                } else {
+                    let mut file_exts = extents.remove(&dr.file_id).unwrap_or_default();
+                    file_exts.sort_by_key(|e| e.logical_addr);
+                    let size = inode.map(|i| i.size).unwrap_or(0);
+                    let packed_size =
+                        compute_apfs_packed_size(size, &file_exts, bs_u64, block_count)?;
+                    let arc = Arc::new(ApfsFileSpec {
+                        size,
+                        packed_size,
+                        extents: file_exts,
+                    });
+                    spec_cache.insert(dr.file_id, Arc::clone(&arc));
+                    arc
+                };
+                entry.size = shared.size;
+                entry.packed_size = shared.packed_size;
                 entry.codec = CodecId::Store;
-                Some(ApfsFileSpec {
-                    size,
-                    packed_size,
-                    extents: file_exts,
-                })
+                Some(shared)
             } else {
                 None
             };
@@ -1231,5 +1352,269 @@ mod tests {
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
         assert!(!opts.dest_dir.join("sparse.bin").exists());
+    }
+
+    fn make_drec_kv(parent_id: u64, name: &[u8], file_id: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut k = Vec::new();
+        k.extend_from_slice(&(((APFS_TYPE_DIR_REC as u64) << 60) | parent_id).to_le_bytes());
+        k.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        k.extend_from_slice(name);
+        let mut v = vec![0u8; 18];
+        v[0..8].copy_from_slice(&file_id.to_le_bytes());
+        (k, v)
+    }
+
+    fn make_inode_kv(file_id: u64, mode: u16, size: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut k = Vec::new();
+        k.extend_from_slice(&(((APFS_TYPE_INODE as u64) << 60) | file_id).to_le_bytes());
+        let mut v = vec![0u8; 92];
+        v[80..82].copy_from_slice(&mode.to_le_bytes());
+        v[84..92].copy_from_slice(&size.to_le_bytes());
+        (k, v)
+    }
+
+    fn make_extent_kv(
+        file_id: u64,
+        logical_addr: u64,
+        len_bytes: u64,
+        phys_block: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut k = Vec::new();
+        k.extend_from_slice(&(((APFS_TYPE_FILE_EXTENT as u64) << 60) | file_id).to_le_bytes());
+        k.extend_from_slice(&logical_addr.to_le_bytes());
+        let mut v = vec![0u8; 24];
+        v[0..8].copy_from_slice(&len_bytes.to_le_bytes());
+        v[8..16].copy_from_slice(&phys_block.to_le_bytes());
+        (k, v)
+    }
+
+    fn build_single_vol_apfs(kvs: &[(Vec<u8>, Vec<u8>)], payload: &[u8]) -> Vec<u8> {
+        let bs = 4096usize;
+        let blocks = 8u64;
+        let mut img = vec![0u8; bs * blocks as usize];
+
+        let mut nx = vec![0u8; bs];
+        nx[16..24].copy_from_slice(&1u64.to_le_bytes());
+        nx[32..36].copy_from_slice(NX_MAGIC);
+        nx[36..40].copy_from_slice(&(bs as u32).to_le_bytes());
+        nx[40..48].copy_from_slice(&blocks.to_le_bytes());
+        nx[152..160].copy_from_slice(&1u64.to_le_bytes());
+        nx[180..184].copy_from_slice(&1u32.to_le_bytes());
+        nx[184..192].copy_from_slice(&100u64.to_le_bytes());
+        seal_block(&mut nx);
+        img[0..bs].copy_from_slice(&nx);
+
+        let mut nx_omap = vec![0u8; bs];
+        nx_omap[48..56].copy_from_slice(&2u64.to_le_bytes());
+        seal_block(&mut nx_omap);
+        img[bs..bs * 2].copy_from_slice(&nx_omap);
+
+        let nx_tree = build_fixed_leaf_omap(bs, &[(100, 1, 3)]);
+        img[bs * 2..bs * 3].copy_from_slice(&nx_tree);
+
+        let mut apsb = vec![0u8; bs];
+        apsb[16..24].copy_from_slice(&1u64.to_le_bytes());
+        apsb[32..36].copy_from_slice(APSB_MAGIC);
+        apsb[72..80].copy_from_slice(&APFS_FS_UNENCRYPTED.to_le_bytes());
+        apsb[128..136].copy_from_slice(&4u64.to_le_bytes());
+        apsb[136..144].copy_from_slice(&200u64.to_le_bytes());
+        seal_block(&mut apsb);
+        img[bs * 3..bs * 4].copy_from_slice(&apsb);
+
+        let mut vol_omap = vec![0u8; bs];
+        vol_omap[48..56].copy_from_slice(&5u64.to_le_bytes());
+        seal_block(&mut vol_omap);
+        img[bs * 4..bs * 5].copy_from_slice(&vol_omap);
+
+        let vol_tree = build_fixed_leaf_omap(bs, &[(200, 1, 6)]);
+        img[bs * 5..bs * 6].copy_from_slice(&vol_tree);
+
+        let fs_node = build_var_leaf_fs(bs, kvs);
+        img[bs * 6..bs * 7].copy_from_slice(&fs_node);
+
+        if !payload.is_empty() {
+            img[bs * 7..bs * 7 + payload.len()].copy_from_slice(payload);
+        }
+        img
+    }
+
+    #[test]
+    fn apfs_hardlinks_share_extents_and_block_cross_entry_bomb() {
+        let payload = b"Hardlink shared APFS payload!";
+        let kvs = vec![
+            make_drec_kv(ROOT_INODE_ID, b"orig.txt\0", 16),
+            make_drec_kv(ROOT_INODE_ID, b"alias.txt\0", 16),
+            make_inode_kv(16, 0o100644, payload.len() as u64),
+            make_extent_kv(16, 0, 4096, 7),
+        ];
+        let img = build_single_vol_apfs(&kvs, payload);
+        let c = ApfsContainer::open(ArchiveSource::from_bytes("hl.apfs", img)).unwrap();
+        assert_eq!(c.entries().len(), 2);
+        for e in c.entries() {
+            assert_eq!(e.size, payload.len() as u64);
+            assert_eq!(e.packed_size, payload.len() as u64);
+            assert_eq!(c.read_entry_bytes(e.id, None, None).unwrap(), payload);
+        }
+
+        // Ten 4 MiB hardlinks (< 32 MiB per entry) in a 32 KiB image must trip cross-entry BombGuard.
+        let mut bomb_kvs = Vec::new();
+        for i in 0..10u32 {
+            let name = format!("link_{i}.bin\0");
+            bomb_kvs.push(make_drec_kv(ROOT_INODE_ID, name.as_bytes(), 16));
+        }
+        bomb_kvs.push(make_inode_kv(16, 0o100644, 4 * 1024 * 1024));
+        let bomb_img = build_single_vol_apfs(&bomb_kvs, &[]);
+        let c_bomb =
+            ApfsContainer::open(ArchiveSource::from_bytes("hl_bomb.apfs", bomb_img)).unwrap();
+        assert_eq!(c_bomb.entries().len(), 10);
+        assert!(matches!(
+            c_bomb.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ExtractOptions::new(tmp.path().join("out"));
+        assert!(matches!(
+            c_bomb.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!opts.dest_dir.join("link_9.bin").exists());
+    }
+
+    #[test]
+    fn apfs_rejects_bad_child_names_and_overlapping_extents() {
+        for bad_name in [
+            &b"../evil\0"[..],
+            &b"a/b\0"[..],
+            &b"a\\b\0"[..],
+            &b"a\0b\0"[..],
+        ] {
+            let kvs = vec![
+                make_drec_kv(ROOT_INODE_ID, bad_name, 16),
+                make_inode_kv(16, 0o100644, 0),
+            ];
+            let img = build_single_vol_apfs(&kvs, &[]);
+            assert!(
+                matches!(
+                    ApfsContainer::open(ArchiveSource::from_bytes("badname.apfs", img)),
+                    Err(ZiprError::PathTraversal(_))
+                ),
+                "expected PathTraversal for {bad_name:?}"
+            );
+        }
+
+        let overlap_cases = [
+            vec![
+                make_drec_kv(ROOT_INODE_ID, b"ov.bin\0", 16),
+                make_inode_kv(16, 0o100644, 8192),
+                make_extent_kv(16, 0, 4096, 7),
+                make_extent_kv(16, 2048, 4096, 7),
+            ],
+            vec![
+                make_drec_kv(ROOT_INODE_ID, b"dup.bin\0", 16),
+                make_inode_kv(16, 0o100644, 8192),
+                make_extent_kv(16, 0, 4096, 7),
+                make_extent_kv(16, 0, 4096, 7),
+            ],
+        ];
+        for kvs in overlap_cases {
+            let img = build_single_vol_apfs(&kvs, &[]);
+            let err = ApfsContainer::open(ArchiveSource::from_bytes("ov.apfs", img))
+                .err()
+                .expect("overlapping extents must fail");
+            assert!(err.to_string().contains("overlapping"), "{err}");
+        }
+    }
+
+    #[test]
+    fn apfs_read_entry_bytes_stops_early_and_checks_entry_id() {
+        let payload = b"0123456789abcdefTAIL";
+        let kvs = vec![
+            make_drec_kv(ROOT_INODE_ID, b"preview.bin\0", 16),
+            make_inode_kv(16, 0o100644, 8192),
+            make_extent_kv(16, 0, 4096, 7),
+            make_extent_kv(16, 4096, 4096, 999),
+        ];
+        let img = build_single_vol_apfs(&kvs, payload);
+        let c = ApfsContainer::open(ArchiveSource::from_bytes("preview.apfs", img)).unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, Some(0)).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            c.read_entry_bytes(0, None, Some(16)).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(c.read_entry_bytes(0, None, None).is_err());
+        assert!(matches!(
+            c.read_entry_bytes(u64::MAX, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(u64::MAX, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn apfs_max_entries_applies_across_volumes() {
+        let bs = 4096usize;
+        let blocks = 12u64;
+        let mut img = vec![0u8; bs * blocks as usize];
+
+        let mut nx = vec![0u8; bs];
+        nx[16..24].copy_from_slice(&1u64.to_le_bytes());
+        nx[32..36].copy_from_slice(NX_MAGIC);
+        nx[36..40].copy_from_slice(&(bs as u32).to_le_bytes());
+        nx[40..48].copy_from_slice(&blocks.to_le_bytes());
+        nx[152..160].copy_from_slice(&1u64.to_le_bytes());
+        nx[180..184].copy_from_slice(&2u32.to_le_bytes());
+        nx[184..192].copy_from_slice(&100u64.to_le_bytes());
+        nx[192..200].copy_from_slice(&101u64.to_le_bytes());
+        seal_block(&mut nx);
+        img[0..bs].copy_from_slice(&nx);
+
+        let mut nx_omap = vec![0u8; bs];
+        nx_omap[48..56].copy_from_slice(&2u64.to_le_bytes());
+        seal_block(&mut nx_omap);
+        img[bs..bs * 2].copy_from_slice(&nx_omap);
+
+        let nx_tree = build_fixed_leaf_omap(bs, &[(100, 1, 3), (101, 1, 7)]);
+        img[bs * 2..bs * 3].copy_from_slice(&nx_tree);
+
+        for (apsb_blk, omap_blk, tree_blk, fs_blk, root_oid, names) in [
+            (3usize, 4usize, 5usize, 6usize, 200u64, [&b"a.txt\0"[..], &b"b.txt\0"[..]]),
+            (7usize, 8usize, 9usize, 10usize, 201u64, [&b"c.txt\0"[..], &b"d.txt\0"[..]]),
+        ] {
+            let mut apsb = vec![0u8; bs];
+            apsb[16..24].copy_from_slice(&1u64.to_le_bytes());
+            apsb[32..36].copy_from_slice(APSB_MAGIC);
+            apsb[72..80].copy_from_slice(&APFS_FS_UNENCRYPTED.to_le_bytes());
+            apsb[128..136].copy_from_slice(&(omap_blk as u64).to_le_bytes());
+            apsb[136..144].copy_from_slice(&root_oid.to_le_bytes());
+            seal_block(&mut apsb);
+            img[bs * apsb_blk..bs * (apsb_blk + 1)].copy_from_slice(&apsb);
+
+            let mut vol_omap = vec![0u8; bs];
+            vol_omap[48..56].copy_from_slice(&(tree_blk as u64).to_le_bytes());
+            seal_block(&mut vol_omap);
+            img[bs * omap_blk..bs * (omap_blk + 1)].copy_from_slice(&vol_omap);
+
+            let vol_tree = build_fixed_leaf_omap(bs, &[(root_oid, 1, fs_blk as u64)]);
+            img[bs * tree_blk..bs * (tree_blk + 1)].copy_from_slice(&vol_tree);
+
+            let kvs = vec![
+                make_drec_kv(ROOT_INODE_ID, names[0], 16),
+                make_drec_kv(ROOT_INODE_ID, names[1], 17),
+                make_inode_kv(16, 0o100644, 0),
+                make_inode_kv(17, 0o100644, 0),
+            ];
+            let fs_node = build_var_leaf_fs(bs, &kvs);
+            img[bs * fs_blk..bs * (fs_blk + 1)].copy_from_slice(&fs_node);
+        }
+
+        let err = ApfsContainer::open_with_max_entries(
+            ArchiveSource::from_bytes("multi.apfs", img),
+            3,
+        )
+        .err()
+        .expect("cumulative multi-volume entry count must fail");
+        assert!(err.to_string().contains("entry count exceeds"), "{err}");
     }
 }

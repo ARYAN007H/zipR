@@ -40,6 +40,8 @@ const UDF_MAX_DEPTH: usize = 64;
 const UDF_MAX_ENTRIES: usize = 250_000;
 const UDF_MAX_ALLOC_CHAIN: usize = 1024;
 const UDF_MAX_SYMLINK_LEN: usize = 65_536;
+const UDF_MAX_TOTAL_DIR_BYTES: usize = 64 * 1024 * 1024;
+const UDF_MAX_TOTAL_SYMLINK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_ZERO_BUF_BYTES: usize = 256 * 1024;
 
@@ -409,7 +411,7 @@ fn parse_alloc_descs(
     info_length: u64,
 ) -> Result<Vec<FileExtent>> {
     if ad_type == AD_TYPE_INLINE {
-        let len = (info_length as usize).min(initial_slice.len());
+        let len = info_length.min(initial_slice.len() as u64) as usize;
         return Ok(vec![FileExtent::Inline(initial_abs_off, len)]);
     }
 
@@ -595,6 +597,25 @@ fn parse_file_entry(bytes: &[u8], geom: &UdfGeom, icb: LongAd) -> Result<ParsedF
     })
 }
 
+fn check_and_record_output(
+    bomb_guard: &BombGuard,
+    entry_name: &str,
+    entry_packed: u64,
+    archive_bytes: u64,
+    chunk_len: u64,
+    entry_written: &mut u64,
+    archive_written: &mut Option<&mut u64>,
+) -> Result<()> {
+    *entry_written = entry_written.saturating_add(chunk_len);
+    bomb_guard.record_bytes(chunk_len)?;
+    bomb_guard.check_ratio(entry_name, *entry_written, entry_packed)?;
+    if let Some(total) = archive_written.as_mut() {
+        **total = total.saturating_add(chunk_len);
+        bomb_guard.check_ratio(entry_name, **total, archive_bytes)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_udf_data<W: Write + ?Sized>(
     bytes: &[u8],
@@ -602,11 +623,14 @@ fn stream_udf_data<W: Write + ?Sized>(
     entry_name: &str,
     packed_size: u64,
     writer: &mut W,
+    max_output: Option<u64>,
+    mut archive_written: Option<&mut u64>,
     zero_buf: &[u8],
     bomb_guard: &BombGuard,
     cancel_flag: &AtomicBool,
 ) -> Result<u64> {
-    let mut remaining = data.info_length;
+    let archive_bytes = bytes.len() as u64;
+    let mut remaining = max_output.map_or(data.info_length, |lim| data.info_length.min(lim));
     let mut written = 0u64;
     for ext in &data.extents {
         if remaining == 0 {
@@ -624,9 +648,15 @@ fn stream_udf_data<W: Write + ?Sized>(
                 if end > bytes.len() {
                     return Err(ZiprError::CorruptHeader("UDF read out of bounds".into()));
                 }
-                written = written.saturating_add(take as u64);
-                bomb_guard.record_bytes(take as u64)?;
-                bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                check_and_record_output(
+                    bomb_guard,
+                    entry_name,
+                    packed_size,
+                    archive_bytes,
+                    take as u64,
+                    &mut written,
+                    &mut archive_written,
+                )?;
                 writer.write_all(&bytes[off..end])?;
                 remaining -= take as u64;
             }
@@ -637,9 +667,15 @@ fn stream_udf_data<W: Write + ?Sized>(
                         return Err(ZiprError::Cancelled);
                     }
                     let take = left.min(zero_buf.len() as u64) as usize;
-                    written = written.saturating_add(take as u64);
-                    bomb_guard.record_bytes(take as u64)?;
-                    bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                    check_and_record_output(
+                        bomb_guard,
+                        entry_name,
+                        packed_size,
+                        archive_bytes,
+                        take as u64,
+                        &mut written,
+                        &mut archive_written,
+                    )?;
                     writer.write_all(&zero_buf[..take])?;
                     left -= take as u64;
                     remaining -= take as u64;
@@ -673,6 +709,8 @@ fn read_all_bounded(bytes: &[u8], data: &UdfFileData, cap: usize) -> Result<Vec<
         "udf_meta",
         compute_udf_packed_size(data),
         &mut out,
+        None,
+        None,
         &zero_buf,
         &guard,
         &cancel,
@@ -753,6 +791,10 @@ fn walk_dir(
     prefix: &str,
     depth: usize,
     visited_icbs: &mut HashSet<(u16, u32)>,
+    total_dir_bytes: &mut usize,
+    max_total_dir_bytes: usize,
+    total_symlink_bytes: &mut usize,
+    max_total_symlink_bytes: usize,
     entries: &mut Vec<VfsEntry>,
     files: &mut Vec<Option<UdfFileData>>,
 ) -> Result<()> {
@@ -774,7 +816,14 @@ fn walk_dir(
             dir_fe.file_type
         )));
     }
-    let dir_bytes = read_all_bounded(bytes, &dir_fe.data, 64 * 1024 * 1024)?;
+    let remaining_dir = max_total_dir_bytes.saturating_sub(*total_dir_bytes);
+    if dir_fe.data.info_length > remaining_dir as u64 {
+        return Err(ZiprError::CorruptHeader(format!(
+            "UDF cumulative directory metadata bytes exceeded safety limit ({max_total_dir_bytes})"
+        )));
+    }
+    let dir_bytes = read_all_bounded(bytes, &dir_fe.data, remaining_dir)?;
+    *total_dir_bytes = total_dir_bytes.saturating_add(dir_bytes.len());
 
     let mut pos = 0usize;
     while pos + 38 <= dir_bytes.len() {
@@ -834,6 +883,10 @@ fn walk_dir(
                         &full_path,
                         depth + 1,
                         visited_icbs,
+                        total_dir_bytes,
+                        max_total_dir_bytes,
+                        total_symlink_bytes,
+                        max_total_symlink_bytes,
                         entries,
                         files,
                     )?;
@@ -850,6 +903,23 @@ fn walk_dir(
                     files.push(Some(child_fe.data));
                 }
                 ICB_TYPE_SYMLINK => {
+                    if child_fe.data.info_length > UDF_MAX_SYMLINK_LEN as u64 {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "UDF metadata/symlink size {} exceeds cap {UDF_MAX_SYMLINK_LEN}",
+                            child_fe.data.info_length
+                        )));
+                    }
+                    let next_sym = total_symlink_bytes
+                        .checked_add(child_fe.data.info_length as usize)
+                        .ok_or_else(|| {
+                            ZiprError::CorruptHeader("UDF cumulative symlink size overflow".into())
+                        })?;
+                    if next_sym > max_total_symlink_bytes {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "UDF cumulative symlink target bytes ({next_sym}) exceeded safety limit ({max_total_symlink_bytes})"
+                        )));
+                    }
+                    *total_symlink_bytes = next_sym;
                     let raw_target = read_all_bounded(bytes, &child_fe.data, UDF_MAX_SYMLINK_LEN)?;
                     let target = parse_symlink_path_components(&raw_target)?;
                     let mut e = VfsEntry::from_raw_path(id, &full_path, false);
@@ -869,7 +939,6 @@ fn walk_dir(
         pos += rec_len;
     }
 
-    visited_icbs.remove(&(dir_icb.part_ref, dir_icb.lbn));
     Ok(())
 }
 
@@ -881,6 +950,14 @@ pub struct UdfContainer {
 
 impl UdfContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
+        Self::open_with_budgets(source, UDF_MAX_TOTAL_DIR_BYTES, UDF_MAX_TOTAL_SYMLINK_BYTES)
+    }
+
+    fn open_with_budgets(
+        source: ArchiveSource,
+        max_total_dir_bytes: usize,
+        max_total_symlink_bytes: usize,
+    ) -> Result<Self> {
         let bytes = source.as_bytes();
         let (sector_size, avdp_off) = detect_sector_size_and_avdp(bytes)?;
         let avdp = &bytes[avdp_off..avdp_off + sector_size];
@@ -907,6 +984,8 @@ impl UdfContainer {
         let root_icb = LongAd::from_bytes(&fsd[400..416]);
 
         let mut visited_icbs = HashSet::new();
+        let mut total_dir_bytes = 0usize;
+        let mut total_symlink_bytes = 0usize;
         let mut entries = Vec::new();
         let mut files = Vec::new();
         walk_dir(
@@ -916,6 +995,10 @@ impl UdfContainer {
             "",
             0,
             &mut visited_icbs,
+            &mut total_dir_bytes,
+            max_total_dir_bytes,
+            &mut total_symlink_bytes,
+            max_total_symlink_bytes,
             &mut entries,
             &mut files,
         )?;
@@ -970,26 +1053,12 @@ impl ArchiveContainer for UdfContainer {
                 ),
             });
         }
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
         }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = data.len().min(rem);
-                self.buf.extend_from_slice(&data[..take]);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
-            cap: cap_u64 as usize,
-        };
-        let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(64 * 1024));
+        let zero_len = STREAM_ZERO_BUF_BYTES.min((cap_u64 as usize).max(4096));
+        let zero_buf = vec![0u8; zero_len];
         let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
         stream_udf_data(
@@ -997,12 +1066,14 @@ impl ArchiveContainer for UdfContainer {
             data,
             &entry.path,
             entry.packed_size,
-            &mut sink,
+            &mut buf,
+            Some(cap_u64),
+            None,
             &zero_buf,
             &guard,
             &cancel,
         )?;
-        Ok(sink.buf)
+        Ok(buf)
     }
 
     fn write_entry_to(
@@ -1041,6 +1112,8 @@ impl ArchiveContainer for UdfContainer {
             &entry.path,
             entry.packed_size,
             out,
+            None,
+            None,
             &zero_buf,
             &guard,
             cancel,
@@ -1053,6 +1126,7 @@ impl ArchiveContainer for UdfContainer {
         let cancel = AtomicBool::new(false);
         let mut files = 0u64;
         let mut total_bytes = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
@@ -1065,6 +1139,8 @@ impl ArchiveContainer for UdfContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut io::sink(),
+                    None,
+                    Some(&mut archive_written),
                     &zero_buf,
                     &guard,
                     &cancel,
@@ -1091,6 +1167,7 @@ impl ArchiveContainer for UdfContainer {
         let mut processed_bytes = 0u64;
         let mut skipped = 0u64;
         let mut files_extracted = 0u64;
+        let mut archive_written = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
 
@@ -1098,7 +1175,8 @@ impl ArchiveContainer for UdfContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let data = self
                 .files
                 .get(idx)
@@ -1131,6 +1209,8 @@ impl ArchiveContainer for UdfContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut writer,
+                    None,
+                    Some(&mut archive_written),
                     &zero_buf,
                     &bomb_guard,
                     &options.cancel_flag,
@@ -1444,6 +1524,187 @@ mod tests {
         assert!(matches!(
             c_bomb.read_entry_bytes(e_bomb.id, None, None),
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+    }
+
+    #[test]
+    fn udf_rejects_shared_directory_dag_and_metadata_caps() {
+        let sec = 2048usize;
+        let part_start = 264usize;
+
+        // Diamond DAG: root -> d1 -> shared (LBN 5), root -> d2 -> shared (LBN 5).
+        let mut dag = build_sample_udf();
+        let mut root_fids = Vec::new();
+        root_fids.extend(make_fid(&cs0_latin1("d1"), 0, 5, 1));
+        root_fids.extend(make_fid(&cs0_latin1("d2"), 0, 5, 1));
+        let root_fe = make_fe(
+            ICB_TYPE_DIR,
+            AD_TYPE_INLINE,
+            root_fids.len() as u64,
+            &root_fids,
+            1,
+            true,
+        );
+        dag[(part_start + 1) * sec..(part_start + 2) * sec].copy_from_slice(&root_fe);
+        let shared_fids = make_fid(&cs0_latin1("leaf.txt"), 0, 2, 5);
+        let shared_fe = make_fe(
+            ICB_TYPE_DIR,
+            AD_TYPE_INLINE,
+            shared_fids.len() as u64,
+            &shared_fids,
+            5,
+            true,
+        );
+        dag[(part_start + 5) * sec..(part_start + 6) * sec].copy_from_slice(&shared_fe);
+
+        let err = UdfContainer::open(ArchiveSource::from_bytes("dag.udf", dag))
+            .err()
+            .expect("shared directory DAG must fail");
+        assert!(err.to_string().contains("cycle"), "{err}");
+
+        // Cumulative directory metadata bytes cap.
+        let sample = build_sample_udf();
+        let err = UdfContainer::open_with_budgets(
+            ArchiveSource::from_bytes("dir_cap.udf", sample),
+            16,
+            UDF_MAX_TOTAL_SYMLINK_BYTES,
+        )
+        .err()
+        .expect("cumulative dir byte cap must fail");
+        assert!(err.to_string().contains("cumulative directory"), "{err}");
+
+        // Cumulative symlink bytes cap.
+        let mut sym_img = build_sample_udf();
+        let mut sym_fids = Vec::new();
+        sym_fids.extend(make_fid(&cs0_latin1("s1"), 0, 5, 1));
+        sym_fids.extend(make_fid(&cs0_latin1("s2"), 0, 6, 1));
+        let sym_root_fe = make_fe(
+            ICB_TYPE_DIR,
+            AD_TYPE_INLINE,
+            sym_fids.len() as u64,
+            &sym_fids,
+            1,
+            true,
+        );
+        sym_img[(part_start + 1) * sec..(part_start + 2) * sec].copy_from_slice(&sym_root_fe);
+        let mut sym_comp = vec![5u8, 5u8, 0u8, 0u8];
+        sym_comp.extend_from_slice(&cs0_latin1("test"));
+        for lbn in [5u32, 6u32] {
+            let fe_sym = make_fe(
+                ICB_TYPE_SYMLINK,
+                AD_TYPE_INLINE,
+                sym_comp.len() as u64,
+                &sym_comp,
+                lbn,
+                true,
+            );
+            sym_img[(part_start + lbn as usize) * sec..(part_start + lbn as usize + 1) * sec]
+                .copy_from_slice(&fe_sym);
+        }
+        let err = UdfContainer::open_with_budgets(
+            ArchiveSource::from_bytes("sym_cap.udf", sym_img),
+            UDF_MAX_TOTAL_DIR_BYTES,
+            sym_comp.len() + 1,
+        )
+        .err()
+        .expect("cumulative symlink byte cap must fail");
+        assert!(err.to_string().contains("cumulative symlink"), "{err}");
+    }
+
+    #[test]
+    fn udf_verify_all_and_extract_block_shared_bomb() {
+        let sec = 2048usize;
+        let part_start = 264usize;
+        let entry_size = 16 * 1024 * 1024u64;
+
+        let mut img = build_sample_udf();
+        let mut root_fids = Vec::new();
+        for i in 0..10u32 {
+            let name = format!("f{i}.bin");
+            root_fids.extend(make_fid(&cs0_latin1(&name), 0, 3, 1));
+        }
+        let root_fe = make_fe(
+            ICB_TYPE_DIR,
+            AD_TYPE_INLINE,
+            root_fids.len() as u64,
+            &root_fids,
+            1,
+            true,
+        );
+        img[(part_start + 1) * sec..(part_start + 2) * sec].copy_from_slice(&root_fe);
+
+        let mut bomb_ads = [0u8; 8];
+        write_short_ad(&mut bomb_ads[0..8], (2u32 << 30) | (entry_size as u32), 0);
+        let fe_bomb = make_fe(ICB_TYPE_FILE, AD_TYPE_SHORT, entry_size, &bomb_ads, 3, true);
+        img[(part_start + 3) * sec..(part_start + 4) * sec].copy_from_slice(&fe_bomb);
+
+        let c = UdfContainer::open(ArchiveSource::from_bytes("shared_bomb.udf", img)).unwrap();
+        assert_eq!(c.entries().len(), 10);
+        // Each entry is 16 MiB (< 32 MiB default ratio_check_min_bytes), while 10x16 MiB = 160 MiB
+        // exceeds 250x the ~560 KiB source image.
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ExtractOptions::new(tmp.path().join("out"));
+        opts.bomb_limits = BombLimits {
+            max_compression_ratio: Some(10.0),
+            ratio_check_min_bytes: 20 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(matches!(
+            c.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!opts.dest_dir.join("f9.bin").exists());
+    }
+
+    #[test]
+    fn udf_read_entry_bytes_stops_early_at_cap() {
+        let sec = 2048usize;
+        let part_start = 264usize;
+
+        let mut short_img = build_sample_udf();
+        let mut short_ads = [0u8; 8];
+        write_short_ad(&mut short_ads[0..8], 6, 4);
+        let fe_short = make_fe(ICB_TYPE_FILE, AD_TYPE_SHORT, 100, &short_ads, 3, true);
+        short_img[(part_start + 3) * sec..(part_start + 4) * sec].copy_from_slice(&fe_short);
+        let c_short = UdfContainer::open(ArchiveSource::from_bytes("short.udf", short_img)).unwrap();
+        let e_short = c_short.entries().iter().find(|e| e.path == "café.bin").unwrap();
+        assert_eq!(
+            c_short.read_entry_bytes(e_short.id, None, Some(0)).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            c_short.read_entry_bytes(e_short.id, None, Some(4)).unwrap(),
+            b"ABCD"
+        );
+        assert!(matches!(
+            c_short.read_entry_bytes(e_short.id, None, Some(16)),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+        assert!(matches!(
+            c_short.read_entry_bytes(e_short.id, None, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("shorter than info_length")
+        ));
+
+        let bomb_size = 40 * 1024 * 1024u64;
+        let mut bomb_img = build_sample_udf();
+        let mut bomb_ads = [0u8; 8];
+        write_short_ad(&mut bomb_ads[0..8], (2u32 << 30) | (bomb_size as u32), 0);
+        let fe_bomb = make_fe(ICB_TYPE_FILE, AD_TYPE_SHORT, bomb_size, &bomb_ads, 3, true);
+        bomb_img[(part_start + 3) * sec..(part_start + 4) * sec].copy_from_slice(&fe_bomb);
+        let c_bomb = UdfContainer::open(ArchiveSource::from_bytes("bomb.udf", bomb_img)).unwrap();
+        let e_bomb = c_bomb.entries().iter().find(|e| e.path == "café.bin").unwrap();
+        assert_eq!(
+            c_bomb.read_entry_bytes(e_bomb.id, None, Some(16)).unwrap(),
+            vec![0u8; 16]
+        );
+        assert!(matches!(
+            c_bomb.read_entry_bytes(u64::MAX, None, None),
+            Err(ZiprError::EntryNotFound(_))
         ));
     }
 }

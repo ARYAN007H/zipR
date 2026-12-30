@@ -571,7 +571,9 @@ fn read_symlink_target(bytes: &[u8], sb: &ExtSuperblock, inode: &ExtInode) -> Re
         }
         match run {
             BlockRun::Sparse { count } => {
-                let take = (count as usize).saturating_mul(sb.block_size).min(rem);
+                let take = count
+                    .saturating_mul(sb.block_size as u64)
+                    .min(rem as u64) as usize;
                 out.resize(out.len() + take, 0);
                 rem -= take;
             }
@@ -650,7 +652,7 @@ fn walk_dir(
                         break;
                     }
                     let blk = read_block_slice(bytes, sb, phys_block + b)?;
-                    let blk_limit = (rem_size as usize).min(blk.len());
+                    let blk_limit = rem_size.min(blk.len() as u64) as usize;
                     rem_size -= blk_limit as u64;
                     let mut pos = 0usize;
                     while pos < blk_limit {
@@ -754,6 +756,25 @@ pub struct ExtFsContainer {
     inodes: Vec<Option<ExtInode>>,
 }
 
+fn check_and_record_output(
+    bomb_guard: &BombGuard,
+    entry_name: &str,
+    entry_packed: u64,
+    archive_bytes: u64,
+    chunk_len: u64,
+    entry_written: &mut u64,
+    archive_written: &mut Option<&mut u64>,
+) -> Result<()> {
+    *entry_written = entry_written.saturating_add(chunk_len);
+    bomb_guard.record_bytes(chunk_len)?;
+    bomb_guard.check_ratio(entry_name, *entry_written, entry_packed)?;
+    if let Some(total) = archive_written.as_mut() {
+        **total = total.saturating_add(chunk_len);
+        bomb_guard.check_ratio(entry_name, **total, archive_bytes)?;
+    }
+    Ok(())
+}
+
 impl ExtFsContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
         let bytes = source.as_bytes();
@@ -786,15 +807,22 @@ impl ExtFsContainer {
         entry_name: &str,
         packed_size: u64,
         writer: &mut W,
+        max_output: Option<u64>,
+        mut archive_written: Option<&mut u64>,
         zero_buf: &[u8],
         bomb_guard: &BombGuard,
         cancel_flag: &std::sync::atomic::AtomicBool,
     ) -> Result<u64> {
         let bytes = self.source.as_bytes();
-        let runs = resolve_inode_runs(bytes, &self.sb, inode)?;
-        let mut remaining = inode.size;
-        let mut written = 0u64;
         let bs = self.sb.block_size as u64;
+        let archive_bytes = self
+            .sb
+            .blocks_count
+            .saturating_mul(bs)
+            .min(bytes.len() as u64);
+        let runs = resolve_inode_runs(bytes, &self.sb, inode)?;
+        let mut remaining = max_output.map_or(inode.size, |lim| inode.size.min(lim));
+        let mut written = 0u64;
 
         for run in runs {
             if remaining == 0 {
@@ -808,9 +836,15 @@ impl ExtFsContainer {
                             return Err(ZiprError::Cancelled);
                         }
                         let take = left.min(zero_buf.len() as u64) as usize;
-                        written = written.saturating_add(take as u64);
-                        bomb_guard.record_bytes(take as u64)?;
-                        bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                        check_and_record_output(
+                            bomb_guard,
+                            entry_name,
+                            packed_size,
+                            archive_bytes,
+                            take as u64,
+                            &mut written,
+                            &mut archive_written,
+                        )?;
                         writer.write_all(&zero_buf[..take])?;
                         left -= take as u64;
                         remaining -= take as u64;
@@ -826,9 +860,15 @@ impl ExtFsContainer {
                         }
                         let blk = read_block_slice(bytes, &self.sb, phys_block + b)?;
                         let take = remaining.min(blk.len() as u64) as usize;
-                        written = written.saturating_add(take as u64);
-                        bomb_guard.record_bytes(take as u64)?;
-                        bomb_guard.check_ratio(entry_name, written, packed_size)?;
+                        check_and_record_output(
+                            bomb_guard,
+                            entry_name,
+                            packed_size,
+                            archive_bytes,
+                            take as u64,
+                            &mut written,
+                            &mut archive_written,
+                        )?;
                         writer.write_all(&blk[..take])?;
                         remaining -= take as u64;
                     }
@@ -858,7 +898,8 @@ impl ArchiveContainer for ExtFsContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -881,38 +922,26 @@ impl ArchiveContainer for ExtFsContainer {
                 ),
             });
         }
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
         }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = data.len().min(rem);
-                self.buf.extend_from_slice(&data[..take]);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
-            cap: cap_u64 as usize,
-        };
-        let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(64 * 1024));
+        let zero_len = STREAM_ZERO_BUF_BYTES.min((cap_u64 as usize).max(4096));
+        let zero_buf = vec![0u8; zero_len];
         let guard = BombGuard::new(zipr_core::BombLimits::default());
         let cancel = std::sync::atomic::AtomicBool::new(false);
         self.stream_inode(
             inode,
             &entry.path,
             entry.packed_size,
-            &mut sink,
+            &mut buf,
+            Some(cap_u64),
+            None,
             &zero_buf,
             &guard,
             &cancel,
         )?;
-        Ok(sink.buf)
+        Ok(buf)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -921,6 +950,7 @@ impl ArchiveContainer for ExtFsContainer {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut files = 0u64;
         let mut total_bytes = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
@@ -932,6 +962,8 @@ impl ArchiveContainer for ExtFsContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut io::sink(),
+                    None,
+                    Some(&mut archive_written),
                     &zero_buf,
                     &guard,
                     &cancel,
@@ -951,7 +983,8 @@ impl ArchiveContainer for ExtFsContainer {
         cancel_flag: Option<&std::sync::atomic::AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -977,6 +1010,8 @@ impl ArchiveContainer for ExtFsContainer {
             &entry.path,
             entry.packed_size,
             out,
+            None,
+            None,
             &zero_buf,
             &guard,
             cancel,
@@ -998,6 +1033,7 @@ impl ArchiveContainer for ExtFsContainer {
         let mut processed_bytes = 0u64;
         let mut skipped = 0u64;
         let mut files_extracted = 0u64;
+        let mut archive_written = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
         let zero_buf = vec![0u8; STREAM_ZERO_BUF_BYTES];
 
@@ -1005,7 +1041,8 @@ impl ArchiveContainer for ExtFsContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let inode = self
                 .inodes
                 .get(idx)
@@ -1037,6 +1074,8 @@ impl ArchiveContainer for ExtFsContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut writer,
+                    None,
+                    Some(&mut archive_written),
                     &zero_buf,
                     &bomb_guard,
                     &options.cancel_flag,
@@ -1381,5 +1420,79 @@ mod tests {
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
         assert!(!opts.dest_dir.join("sub/sparse.bin").exists());
+    }
+
+    #[test]
+    fn ext4_verify_all_and_extract_block_shared_sparse_bomb() {
+        let mut img = build_synthetic_ext(true);
+        let bs = 4096usize;
+        let it_off = 2 * bs;
+        let off = it_off + (13 - 1) * 128;
+        let bomb_size = 4 * 1024 * 1024u64;
+        img[off + 4..off + 8].copy_from_slice(&(bomb_size as u32).to_le_bytes());
+        img[off + 108..off + 112].copy_from_slice(&((bomb_size >> 32) as u32).to_le_bytes());
+        let mut empty_ext = [0u8; 60];
+        empty_ext[0..2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        empty_ext[4..6].copy_from_slice(&4u16.to_le_bytes());
+        img[off + 40..off + 100].copy_from_slice(&empty_ext);
+
+        // Replace sub dir block (block 4) with 10 entries (< 32 MiB each) sharing inode 13.
+        let blk = &mut img[4 * bs..5 * bs];
+        blk.fill(0);
+        write_dir_entry(blk, 0, 12, 12, 2, b".");
+        write_dir_entry(blk, 12, 2, 12, 2, b"..");
+        for i in 0..10usize {
+            let pos = 24 + i * 12;
+            let rec_len = if i == 9 { (bs - pos) as u16 } else { 12 };
+            let name = format!("f{i}");
+            write_dir_entry(blk, pos, 13, rec_len, 1, name.as_bytes());
+        }
+
+        let c = ExtFsContainer::open(ArchiveSource::from_bytes("shared_bomb.ext4", img)).unwrap();
+        assert_eq!(c.entries().iter().filter(|e| !e.is_dir && !e.is_symlink).count(), 10);
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ExtractOptions::new(tmp.path().join("out"));
+        assert!(matches!(
+            c.extract_to(&opts, None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!opts.dest_dir.join("sub/f9").exists());
+    }
+
+    #[test]
+    fn ext4_read_entry_bytes_stops_early_and_checks_entry_id() {
+        let mut img = build_synthetic_ext(true);
+        let bs = 4096usize;
+        img[5 * bs..5 * bs + 16].copy_from_slice(b"0123456789abcdef");
+        // Keep block 5 valid but truncate before block 7 so reading past block 0 fails.
+        img.truncate(7 * bs);
+
+        let c = ExtFsContainer::open(ArchiveSource::from_bytes("preview.ext4", img)).unwrap();
+        let entry = c
+            .entries()
+            .iter()
+            .find(|e| e.path == "sub/sparse.bin")
+            .unwrap();
+        assert_eq!(
+            c.read_entry_bytes(entry.id, None, Some(0)).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            c.read_entry_bytes(entry.id, None, Some(16)).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(c.read_entry_bytes(entry.id, None, None).is_err());
+        assert!(matches!(
+            c.read_entry_bytes(u64::MAX, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(u64::MAX, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::EntryNotFound(_))
+        ));
     }
 }
