@@ -6,8 +6,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use zipr_codecs::{DigestSet, HashAlgorithm, hash_reader_single, hex_lower, run_live_benchmark};
 use zipr_core::{
-    ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, FormatSupport, PreviewKind,
-    classify_preview, human_size,
+    ArchiveSource, CodecId, ConflictPolicy, ExtractOptions, FormatId, FormatSupport,
+    IntegrationConfig, IntegrationOptions, IntegrationReport, IntegrationStatus, PreviewKind,
+    ZIPR_VERSION, classify_preview, human_size,
 };
 use zipr_format::ZiprPackOptions;
 use zipr_formats::{
@@ -33,7 +34,10 @@ use zipr_formats::{
   zipr p archive.zipr path/file   Preview an entry (alias: cat)
   zipr h file_or_dir              Compute CRC32/CRC64/SHA-1/SHA-256/BLAKE3/BLAKE2sp
   zipr b                          Run codec benchmark
-  zipr f                          List all supported formats"
+  zipr f                          List all supported formats
+  zipr setup                      Register OS integration, context menu, and PATH
+  zipr setup --status             Inspect current OS integration status
+  zipr setup --uninstall          Remove zipR OS integration"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Limit worker threads (useful for low-RAM or low-end devices)")]
@@ -614,6 +618,57 @@ enum Commands {
         #[arg(long, help = "Disable metadata header encryption when rewriting encrypted .7z archives")]
         no_encrypt_header: bool,
     },
+    /// Configure zero-admin OS integration, context menus, file associations, and PATH
+    #[command(visible_aliases = ["integrate", "install-integration"])]
+    Setup {
+        #[arg(
+            long,
+            conflicts_with_all = ["status", "uninstall"],
+            help = "Skip right-click context menu integration"
+        )]
+        no_context_menu: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["status", "uninstall"],
+            help = "Skip file association / Open With registration"
+        )]
+        no_assoc: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["status", "uninstall"],
+            help = "Skip adding install directory to user PATH"
+        )]
+        no_path: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["status", "uninstall"],
+            help = "Skip desktop entry, MIME XML, and icon registration (Linux)"
+        )]
+        no_desktop: bool,
+        #[arg(
+            long,
+            conflicts_with = "uninstall",
+            help = "Print current OS integration status without modifying the system"
+        )]
+        status: bool,
+        #[arg(
+            long,
+            conflicts_with = "status",
+            help = "Remove all zipR OS integration"
+        )]
+        uninstall: bool,
+        #[arg(
+            long,
+            help = "Emit structured JSON output (status for --status, report for install/uninstall)"
+        )]
+        json: bool,
+        #[arg(
+            short = 'y',
+            long,
+            help = "Accepted for non-interactive installer scripts (default is already non-interactive)"
+        )]
+        yes: bool,
+    },
 }
 
 const MAX_LISTFILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -894,6 +949,129 @@ fn resolve_max_ratio(max_ratio: f64) -> Result<Option<f64>> {
         Ok(Some(max_ratio))
     } else {
         Ok(None)
+    }
+}
+
+fn installed_label(installed: bool) -> &'static str {
+    if installed {
+        "installed"
+    } else {
+        "not installed"
+    }
+}
+
+fn format_integration_status(status: &IntegrationStatus) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let cli = status.cli_path.as_deref().map_or_else(
+        || "not found".to_string(),
+        |p| sanitize_terminal_text(&p.display().to_string(), false),
+    );
+    let gui = status.gui_path.as_deref().map_or_else(
+        || "not found".to_string(),
+        |p| sanitize_terminal_text(&p.display().to_string(), false),
+    );
+    let desktop = if status.platform == "windows" {
+        "n/a"
+    } else {
+        installed_label(status.desktop_entry)
+    };
+    let in_path = if status.in_path { "yes" } else { "no" };
+
+    let _ = writeln!(out, "zipR OS integration status");
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "Platform:",
+        sanitize_terminal_text(status.platform, false)
+    );
+    let _ = writeln!(out, "  {:<18} {cli}", "CLI binary:");
+    let _ = writeln!(out, "  {:<18} {gui}", "GUI binary:");
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "Context menu:",
+        installed_label(status.context_menu)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "File associations:",
+        installed_label(status.file_associations)
+    );
+    let _ = writeln!(out, "  {:<18} {desktop}", "Desktop entry:");
+    let _ = writeln!(out, "  {:<18} {in_path}", "In PATH:");
+
+    if !status.details.is_empty() {
+        let _ = writeln!(out, "Details:");
+        for detail in &status.details {
+            let _ = writeln!(out, "  - {}", sanitize_terminal_text(detail, false));
+        }
+    }
+
+    out
+}
+
+fn format_integration_report(report: &IntegrationReport, uninstalled: bool) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let heading = if uninstalled {
+        "zipR OS integration removed"
+    } else {
+        "zipR OS integration complete"
+    };
+    let _ = writeln!(out, "{heading}");
+
+    if report.actions.is_empty() {
+        let empty_note = if uninstalled {
+            "(no integration artifacts were found)"
+        } else {
+            "(no changes applied)"
+        };
+        let _ = writeln!(out, "  {empty_note}");
+    } else {
+        for action in &report.actions {
+            let _ = writeln!(out, "  ✓ {}", sanitize_terminal_text(action, false));
+        }
+    }
+
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings:");
+        for warning in &report.warnings {
+            let _ = writeln!(out, "  ! {}", sanitize_terminal_text(warning, false));
+        }
+    }
+
+    if !uninstalled {
+        if !report.status.details.is_empty() {
+            let _ = writeln!(out, "Details:");
+            for detail in &report.status.details {
+                let _ = writeln!(out, "  - {}", sanitize_terminal_text(detail, false));
+            }
+        }
+        let _ = writeln!(out, "Check status: zipr setup --status");
+        let _ = writeln!(out, "Undo anytime: zipr setup --uninstall");
+    }
+
+    out
+}
+
+fn save_integration_config_best_effort(opts: &IntegrationOptions) {
+    let cfg = IntegrationConfig {
+        prompted: true,
+        version: ZIPR_VERSION.to_string(),
+        context_menu: opts.context_menu,
+        file_associations: opts.file_associations,
+        add_to_path: opts.add_to_path,
+        desktop_entry: opts.desktop_entry,
+    };
+    if let Err(err) = cfg.save() {
+        eprintln!(
+            "warning: could not save integration config: {}",
+            sanitize_terminal_text(&err.to_string(), false)
+        );
     }
 }
 
@@ -1665,6 +1843,52 @@ fn main() -> Result<()> {
                 summary.elapsed_ms
             );
         }
+        Commands::Setup {
+            no_context_menu,
+            no_assoc,
+            no_path,
+            no_desktop,
+            status,
+            uninstall,
+            json,
+            yes: _,
+        } => {
+            if status {
+                let current = zipr_core::integration_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&current)?);
+                } else {
+                    print!("{}", format_integration_status(&current));
+                }
+            } else if uninstall {
+                let report = zipr_core::remove_integration()?;
+                save_integration_config_best_effort(&IntegrationOptions {
+                    context_menu: false,
+                    file_associations: false,
+                    add_to_path: false,
+                    desktop_entry: false,
+                });
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", format_integration_report(&report, true));
+                }
+            } else {
+                let opts = IntegrationOptions {
+                    context_menu: !no_context_menu,
+                    file_associations: !no_assoc,
+                    add_to_path: !no_path,
+                    desktop_entry: !no_desktop,
+                };
+                let report = zipr_core::apply_integration(&opts)?;
+                save_integration_config_best_effort(&opts);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", format_integration_report(&report, false));
+                }
+            }
+        }
     }
 
     Ok(())
@@ -2433,6 +2657,237 @@ mod tests {
             |_| unreachable!("non-password error must propagate"),
         );
         assert!(other.is_err());
+    }
+
+    #[test]
+    fn parses_setup_subcommand_aliases_and_flags() {
+        use clap::{CommandFactory, Parser};
+
+        match super::Cli::try_parse_from(["zipr", "setup"]).unwrap().command {
+            super::Commands::Setup {
+                no_context_menu,
+                no_assoc,
+                no_path,
+                no_desktop,
+                status,
+                uninstall,
+                json,
+                yes,
+            } => {
+                assert!(!no_context_menu);
+                assert!(!no_assoc);
+                assert!(!no_path);
+                assert!(!no_desktop);
+                assert!(!status);
+                assert!(!uninstall);
+                assert!(!json);
+                assert!(!yes);
+            }
+            _ => panic!("expected Setup subcommand"),
+        }
+
+        match super::Cli::try_parse_from([
+            "zipr",
+            "integrate",
+            "--no-context-menu",
+            "--no-assoc",
+            "--no-path",
+            "--no-desktop",
+            "--json",
+            "-y",
+        ])
+        .unwrap()
+        .command
+        {
+            super::Commands::Setup {
+                no_context_menu,
+                no_assoc,
+                no_path,
+                no_desktop,
+                status,
+                uninstall,
+                json,
+                yes,
+            } => {
+                assert!(no_context_menu);
+                assert!(no_assoc);
+                assert!(no_path);
+                assert!(no_desktop);
+                assert!(!status);
+                assert!(!uninstall);
+                assert!(json);
+                assert!(yes);
+            }
+            _ => panic!("expected Setup subcommand via integrate alias"),
+        }
+
+        match super::Cli::try_parse_from(["zipr", "install-integration", "--yes"])
+            .unwrap()
+            .command
+        {
+            super::Commands::Setup {
+                no_context_menu,
+                no_assoc,
+                no_path,
+                no_desktop,
+                status,
+                uninstall,
+                json,
+                yes,
+            } => {
+                assert!(!no_context_menu);
+                assert!(!no_assoc);
+                assert!(!no_path);
+                assert!(!no_desktop);
+                assert!(!status);
+                assert!(!uninstall);
+                assert!(!json);
+                assert!(yes);
+            }
+            _ => panic!("expected Setup subcommand via install-integration alias"),
+        }
+
+        match super::Cli::try_parse_from(["zipr", "setup", "--status", "--json"])
+            .unwrap()
+            .command
+        {
+            super::Commands::Setup {
+                status,
+                uninstall,
+                json,
+                ..
+            } => {
+                assert!(status);
+                assert!(!uninstall);
+                assert!(json);
+            }
+            _ => panic!("expected Setup subcommand with --status"),
+        }
+
+        match super::Cli::try_parse_from(["zipr", "setup", "--uninstall", "--json", "-y"])
+            .unwrap()
+            .command
+        {
+            super::Commands::Setup {
+                status,
+                uninstall,
+                json,
+                yes,
+                ..
+            } => {
+                assert!(!status);
+                assert!(uninstall);
+                assert!(json);
+                assert!(yes);
+            }
+            _ => panic!("expected Setup subcommand with --uninstall"),
+        }
+
+        let conflicting_cases: &[&[&str]] = &[
+            &["zipr", "setup", "--status", "--uninstall"],
+            &["zipr", "setup", "--status", "--no-context-menu"],
+            &["zipr", "setup", "--status", "--no-assoc"],
+            &["zipr", "setup", "--status", "--no-path"],
+            &["zipr", "setup", "--status", "--no-desktop"],
+            &["zipr", "setup", "--uninstall", "--no-context-menu"],
+            &["zipr", "setup", "--uninstall", "--no-assoc"],
+            &["zipr", "setup", "--uninstall", "--no-path"],
+            &["zipr", "setup", "--uninstall", "--no-desktop"],
+        ];
+        for bad_args in conflicting_cases {
+            assert!(
+                super::Cli::try_parse_from(bad_args.iter().copied()).is_err(),
+                "expected conflict error for {bad_args:?}"
+            );
+        }
+
+        let help = super::Cli::command().render_help().to_string();
+        assert!(help.contains("zipr setup"));
+        assert!(help.contains("zipr setup --status"));
+        assert!(help.contains("zipr setup --uninstall"));
+    }
+
+    #[test]
+    fn formats_integration_status_and_reports() {
+        use std::path::PathBuf;
+
+        let linux_status = zipr_core::IntegrationStatus {
+            platform: "linux",
+            context_menu: true,
+            file_associations: false,
+            desktop_entry: true,
+            in_path: true,
+            cli_path: Some(PathBuf::from("/home/user/.local/bin/zipr")),
+            gui_path: None,
+            details: vec!["Desktop entry: /tmp/zipr.desktop\x1b[31m".into()],
+        };
+        let rendered = super::format_integration_status(&linux_status);
+        assert!(rendered.contains("linux"));
+        assert!(rendered.contains("/home/user/.local/bin/zipr"));
+        assert!(rendered.contains("not found"));
+        assert!(rendered.contains("Context menu:      installed"));
+        assert!(rendered.contains("File associations: not installed"));
+        assert!(rendered.contains("Desktop entry:     installed"));
+        assert!(rendered.contains("In PATH:           yes"));
+        assert!(rendered.contains("Desktop entry: /tmp/zipr.desktop\\x1b[31m"));
+        assert!(!rendered.contains('\x1b'));
+
+        let windows_status = zipr_core::IntegrationStatus {
+            platform: "windows",
+            context_menu: false,
+            file_associations: true,
+            desktop_entry: false,
+            in_path: false,
+            cli_path: None,
+            gui_path: Some(PathBuf::from("C:\\Tools\\zipr-gui.exe")),
+            details: Vec::new(),
+        };
+        let win_rendered = super::format_integration_status(&windows_status);
+        assert!(win_rendered.contains("Desktop entry:     n/a"));
+        assert!(win_rendered.contains("In PATH:           no"));
+        assert!(!win_rendered.contains("Details:"));
+
+        let install_report = zipr_core::IntegrationReport {
+            actions: vec!["Installed desktop entry".into()],
+            warnings: vec!["update-desktop-database missing".into()],
+            status: linux_status.clone(),
+        };
+        let install_text = super::format_integration_report(&install_report, false);
+        assert!(install_text.contains("zipR OS integration complete"));
+        assert!(install_text.contains("✓ Installed desktop entry"));
+        assert!(install_text.contains("! update-desktop-database missing"));
+        assert!(install_text.contains("Details:"));
+        assert!(install_text.contains("zipr setup --status"));
+        assert!(install_text.contains("zipr setup --uninstall"));
+
+        let empty_install = zipr_core::IntegrationReport {
+            actions: Vec::new(),
+            warnings: Vec::new(),
+            status: windows_status,
+        };
+        let empty_install_text = super::format_integration_report(&empty_install, false);
+        assert!(empty_install_text.contains("(no changes applied)"));
+        assert!(!empty_install_text.contains("Warnings:"));
+        assert!(!empty_install_text.contains("Details:"));
+
+        let uninstall_report = zipr_core::IntegrationReport {
+            actions: vec!["Removed desktop entry".into()],
+            warnings: vec!["manual step required".into()],
+            status: linux_status,
+        };
+        let uninstall_text = super::format_integration_report(&uninstall_report, true);
+        assert!(uninstall_text.contains("zipR OS integration removed"));
+        assert!(uninstall_text.contains("✓ Removed desktop entry"));
+        assert!(uninstall_text.contains("! manual step required"));
+        assert!(!uninstall_text.contains("Undo anytime:"));
+
+        let empty_uninstall = zipr_core::IntegrationReport {
+            actions: Vec::new(),
+            warnings: Vec::new(),
+            status: uninstall_report.status,
+        };
+        let empty_uninstall_text = super::format_integration_report(&empty_uninstall, true);
+        assert!(empty_uninstall_text.contains("(no integration artifacts were found)"));
     }
 }
 
