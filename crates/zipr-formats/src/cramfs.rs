@@ -30,6 +30,7 @@ const CRAMFS_PAGE_SIZE: usize = 4096;
 const CRAMFS_MAX_DEPTH: usize = 64;
 const CRAMFS_MAX_ENTRIES: usize = 250_000;
 const CRAMFS_MAX_SYMLINK_LEN: usize = 65_536;
+const CRAMFS_MAX_TOTAL_SYMLINK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 const S_IFMT: u16 = 0o170000;
@@ -205,6 +206,25 @@ fn compute_cramfs_packed_size(bytes: &[u8], sb: &CramFsSuperblock, loc: CramFsFi
     physical
 }
 
+fn check_and_record_output(
+    bomb_guard: &BombGuard,
+    entry_name: &str,
+    entry_packed: u64,
+    archive_bytes: u64,
+    chunk_len: u64,
+    entry_written: &mut u64,
+    archive_written: &mut Option<&mut u64>,
+) -> Result<()> {
+    *entry_written = entry_written.saturating_add(chunk_len);
+    bomb_guard.record_bytes(chunk_len)?;
+    bomb_guard.check_ratio(entry_name, *entry_written, entry_packed)?;
+    if let Some(total) = archive_written.as_mut() {
+        **total = total.saturating_add(chunk_len);
+        bomb_guard.check_ratio(entry_name, **total, archive_bytes)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_cramfs_file<W: Write + ?Sized>(
     bytes: &[u8],
@@ -213,6 +233,8 @@ fn stream_cramfs_file<W: Write + ?Sized>(
     entry_name: &str,
     packed_size: u64,
     writer: &mut W,
+    max_output: Option<u64>,
+    mut archive_written: Option<&mut u64>,
     bomb_guard: &BombGuard,
     cancel_flag: &AtomicBool,
 ) -> Result<u64> {
@@ -235,11 +257,17 @@ fn stream_cramfs_file<W: Write + ?Sized>(
     }
 
     let zero_block = [0u8; CRAMFS_PAGE_SIZE];
+    let archive_bytes = sb.size as u64;
     let mut prev_end = data_start;
     let mut written = 0u64;
     let mut remaining = total_size;
 
     for i in 0..num_blocks {
+        if let Some(lim) = max_output
+            && written >= lim
+        {
+            return Ok(written);
+        }
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(ZiprError::Cancelled);
         }
@@ -264,10 +292,21 @@ fn stream_cramfs_file<W: Write + ?Sized>(
         }
 
         if raw_ptr == 0 || ptr == prev_end {
-            written = written.saturating_add(expected_len as u64);
-            bomb_guard.record_bytes(expected_len as u64)?;
-            bomb_guard.check_ratio(entry_name, written, packed_size)?;
-            writer.write_all(&zero_block[..expected_len])?;
+            let take = match max_output {
+                Some(lim) => expected_len
+                    .min(usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX)),
+                None => expected_len,
+            };
+            check_and_record_output(
+                bomb_guard,
+                entry_name,
+                packed_size,
+                archive_bytes,
+                take as u64,
+                &mut written,
+                &mut archive_written,
+            )?;
+            writer.write_all(&zero_block[..take])?;
             remaining -= expected_len;
             continue;
         }
@@ -288,12 +327,24 @@ fn stream_cramfs_file<W: Write + ?Sized>(
                     span.len()
                 )));
             }
-            written = written.saturating_add(expected_len as u64);
-            bomb_guard.record_bytes(expected_len as u64)?;
-            bomb_guard.check_ratio(entry_name, written, packed_size)?;
-            writer.write_all(span)?;
-            if span.len() < expected_len {
-                writer.write_all(&zero_block[..expected_len - span.len()])?;
+            let take = match max_output {
+                Some(lim) => expected_len
+                    .min(usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX)),
+                None => expected_len,
+            };
+            check_and_record_output(
+                bomb_guard,
+                entry_name,
+                packed_size,
+                archive_bytes,
+                take as u64,
+                &mut written,
+                &mut archive_written,
+            )?;
+            let data_take = span.len().min(take);
+            writer.write_all(&span[..data_take])?;
+            if data_take < take {
+                writer.write_all(&zero_block[..take - data_take])?;
             }
         } else {
             let decoded = decompress_zlib_bounded(span, CRAMFS_PAGE_SIZE)?;
@@ -303,10 +354,21 @@ fn stream_cramfs_file<W: Write + ?Sized>(
                     decoded.len()
                 )));
             }
-            written = written.saturating_add(expected_len as u64);
-            bomb_guard.record_bytes(expected_len as u64)?;
-            bomb_guard.check_ratio(entry_name, written, packed_size)?;
-            writer.write_all(&decoded[..expected_len])?;
+            let take = match max_output {
+                Some(lim) => expected_len
+                    .min(usize::try_from(lim.saturating_sub(written)).unwrap_or(usize::MAX)),
+                None => expected_len,
+            };
+            check_and_record_output(
+                bomb_guard,
+                entry_name,
+                packed_size,
+                archive_bytes,
+                take as u64,
+                &mut written,
+                &mut archive_written,
+            )?;
+            writer.write_all(&decoded[..take])?;
         }
         remaining -= expected_len;
     }
@@ -331,6 +393,8 @@ fn decode_symlink_target(bytes: &[u8], sb: &CramFsSuperblock, loc: CramFsFileLoc
         "symlink",
         compute_cramfs_packed_size(bytes, sb, loc),
         &mut out,
+        None,
+        None,
         &guard,
         &cancel,
     )?;
@@ -345,6 +409,8 @@ fn walk_dir(
     prefix: &str,
     depth: usize,
     visited_dirs: &mut HashSet<usize>,
+    total_symlink_bytes: &mut usize,
+    max_total_symlink_bytes: usize,
     entries: &mut Vec<VfsEntry>,
     files: &mut Vec<Option<CramFsFileLoc>>,
 ) -> Result<()> {
@@ -434,6 +500,8 @@ fn walk_dir(
                     &full_path,
                     depth + 1,
                     visited_dirs,
+                    total_symlink_bytes,
+                    max_total_symlink_bytes,
                     entries,
                     files,
                 )?;
@@ -456,6 +524,17 @@ fn walk_dir(
                     data_offset: child.offset,
                     size: child.size,
                 };
+                let next_symlink_bytes = total_symlink_bytes
+                    .checked_add(loc.size as usize)
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader("CramFS cumulative symlink size overflow".into())
+                    })?;
+                if next_symlink_bytes > max_total_symlink_bytes {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "CramFS cumulative symlink target bytes ({next_symlink_bytes}) exceeded safety limit ({max_total_symlink_bytes})"
+                    )));
+                }
+                *total_symlink_bytes = next_symlink_bytes;
                 let target = decode_symlink_target(bytes, sb, loc)?;
                 let mut e = VfsEntry::from_raw_path(id, &full_path, false);
                 e.is_symlink = true;
@@ -472,7 +551,6 @@ fn walk_dir(
         pos = name_end;
     }
 
-    visited_dirs.remove(&dir.offset);
     Ok(())
 }
 
@@ -485,9 +563,17 @@ pub struct CramFsContainer {
 
 impl CramFsContainer {
     pub fn open(source: ArchiveSource) -> Result<Self> {
+        Self::open_with_symlink_budget(source, CRAMFS_MAX_TOTAL_SYMLINK_BYTES)
+    }
+
+    fn open_with_symlink_budget(
+        source: ArchiveSource,
+        max_total_symlink_bytes: usize,
+    ) -> Result<Self> {
         let bytes = source.as_bytes();
         let sb = parse_superblock(bytes)?;
         let mut visited_dirs = HashSet::new();
+        let mut total_symlink_bytes = 0usize;
         let mut entries = Vec::new();
         let mut files = Vec::new();
         walk_dir(
@@ -497,6 +583,8 @@ impl CramFsContainer {
             "",
             0,
             &mut visited_dirs,
+            &mut total_symlink_bytes,
+            max_total_symlink_bytes,
             &mut entries,
             &mut files,
         )?;
@@ -552,25 +640,10 @@ impl ArchiveContainer for CramFsContainer {
                 ),
             });
         }
-        struct LimitedVec {
-            buf: Vec<u8>,
-            cap: usize,
+        if cap_u64 == 0 {
+            return Ok(Vec::new());
         }
-        impl Write for LimitedVec {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                let rem = self.cap.saturating_sub(self.buf.len());
-                let take = data.len().min(rem);
-                self.buf.extend_from_slice(&data[..take]);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(64 * 1024)),
-            cap: cap_u64 as usize,
-        };
+        let mut buf = Vec::with_capacity((cap_u64 as usize).min(64 * 1024));
         let guard = BombGuard::new(BombLimits::default());
         let cancel = AtomicBool::new(false);
         stream_cramfs_file(
@@ -579,11 +652,13 @@ impl ArchiveContainer for CramFsContainer {
             loc,
             &entry.path,
             entry.packed_size,
-            &mut sink,
+            &mut buf,
+            Some(cap_u64),
+            None,
             &guard,
             &cancel,
         )?;
-        Ok(sink.buf)
+        Ok(buf)
     }
 
     fn write_entry_to(
@@ -622,6 +697,8 @@ impl ArchiveContainer for CramFsContainer {
             &entry.path,
             entry.packed_size,
             out,
+            None,
+            None,
             &guard,
             cancel,
         )
@@ -632,6 +709,7 @@ impl ArchiveContainer for CramFsContainer {
         let cancel = AtomicBool::new(false);
         let mut files = 0u64;
         let mut total_bytes = 0u64;
+        let mut archive_written = 0u64;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.is_dir || entry.is_symlink {
                 continue;
@@ -645,6 +723,8 @@ impl ArchiveContainer for CramFsContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut io::sink(),
+                    None,
+                    Some(&mut archive_written),
                     &guard,
                     &cancel,
                 )?;
@@ -670,13 +750,15 @@ impl ArchiveContainer for CramFsContainer {
         let mut processed_bytes = 0u64;
         let mut skipped = 0u64;
         let mut files_extracted = 0u64;
+        let mut archive_written = 0u64;
         let bomb_guard = BombGuard::new(options.bomb_limits);
 
         for (entry, target_ref) in &file_targets {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let loc = self
                 .files
                 .get(idx)
@@ -710,6 +792,8 @@ impl ArchiveContainer for CramFsContainer {
                     &entry.path,
                     entry.packed_size,
                     &mut writer,
+                    None,
+                    Some(&mut archive_written),
                     &bomb_guard,
                     &options.cancel_flag,
                 )
@@ -992,5 +1076,178 @@ mod tests {
             c.write_entry_to(0, None, &tight, None, &mut io::sink()),
             Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
         ));
+    }
+
+    #[test]
+    fn cramfs_rejects_shared_directory_dag_and_symlink_byte_cap() {
+        // Non-cyclic diamond DAG: root -> d1 -> shared, root -> d2 -> shared.
+        let mut dag = vec![0u8; CRAMFS_MIN_IMAGE_SIZE];
+        let leaf_name = pad4(b"f");
+        let shared_off = dag.len();
+        dag.extend_from_slice(&encode_inode(
+            S_IFREG | 0o644,
+            0,
+            0,
+            0,
+            leaf_name.len(),
+            0,
+        ));
+        dag.extend_from_slice(&leaf_name);
+        let shared_size = (dag.len() - shared_off) as u32;
+
+        let root_off = dag.len();
+        let d1_name = pad4(b"d1");
+        dag.extend_from_slice(&encode_inode(
+            S_IFDIR | 0o755,
+            0,
+            shared_size,
+            0,
+            d1_name.len(),
+            shared_off,
+        ));
+        dag.extend_from_slice(&d1_name);
+        let d2_name = pad4(b"d2");
+        dag.extend_from_slice(&encode_inode(
+            S_IFDIR | 0o755,
+            0,
+            shared_size,
+            0,
+            d2_name.len(),
+            shared_off,
+        ));
+        dag.extend_from_slice(&d2_name);
+        let root_size = (dag.len() - root_off) as u32;
+        let root_inode = encode_inode(S_IFDIR | 0o755, 0, root_size, 0, 0, root_off);
+        finalize_superblock(&mut dag, CRAMFS_FLAG_FSID_VERSION_2, root_inode);
+
+        let err = CramFsContainer::open(ArchiveSource::from_bytes("dag.cramfs", dag))
+            .err()
+            .expect("shared directory DAG must fail");
+        assert!(err.to_string().contains("cycle"), "{err}");
+
+        // Cumulative symlink bytes cap.
+        let mut sym_img = vec![0u8; CRAMFS_MIN_IMAGE_SIZE];
+        let target = vec![b'a'; 100];
+        let s1_off = write_cramfs_file(&mut sym_img, &target, false, false);
+        let s2_off = write_cramfs_file(&mut sym_img, &target, false, false);
+        while sym_img.len() % 4 != 0 {
+            sym_img.push(0);
+        }
+        let s_root_off = sym_img.len();
+        let n1 = pad4(b"l1");
+        sym_img.extend_from_slice(&encode_inode(
+            S_IFLNK | 0o777,
+            0,
+            target.len() as u32,
+            0,
+            n1.len(),
+            s1_off,
+        ));
+        sym_img.extend_from_slice(&n1);
+        let n2 = pad4(b"l2");
+        sym_img.extend_from_slice(&encode_inode(
+            S_IFLNK | 0o777,
+            0,
+            target.len() as u32,
+            0,
+            n2.len(),
+            s2_off,
+        ));
+        sym_img.extend_from_slice(&n2);
+        let s_root_size = (sym_img.len() - s_root_off) as u32;
+        let s_root = encode_inode(S_IFDIR | 0o755, 0, s_root_size, 0, 0, s_root_off);
+        finalize_superblock(&mut sym_img, CRAMFS_FLAG_FSID_VERSION_2, s_root);
+
+        let err = CramFsContainer::open_with_symlink_budget(
+            ArchiveSource::from_bytes("sym.cramfs", sym_img),
+            150,
+        )
+        .err()
+        .expect("cumulative symlink cap must fail");
+        assert!(err.to_string().contains("cumulative symlink"), "{err}");
+    }
+
+    #[test]
+    fn cramfs_verify_all_and_extract_block_shared_bomb() {
+        let mut img = vec![0u8; CRAMFS_MIN_IMAGE_SIZE];
+        let hole_size = 4 * 1024 * 1024u32;
+        let num_blocks = (hole_size as usize) / CRAMFS_PAGE_SIZE;
+        let file_off = img.len();
+        img.resize(file_off + num_blocks * 4, 0);
+
+        let dir_off = img.len();
+        for i in 0..10u32 {
+            let name = pad4(format!("f{i}.bin").as_bytes());
+            img.extend_from_slice(&encode_inode(
+                S_IFREG | 0o644,
+                0,
+                hole_size,
+                0,
+                name.len(),
+                file_off,
+            ));
+            img.extend_from_slice(&name);
+        }
+        let dir_size = (img.len() - dir_off) as u32;
+        let root_inode = encode_inode(S_IFDIR | 0o755, 0, dir_size, 0, 0, dir_off);
+        finalize_superblock(&mut img, CRAMFS_FLAG_FSID_VERSION_2, root_inode);
+
+        let c = CramFsContainer::open(ArchiveSource::from_bytes("bomb.cramfs", img)).unwrap();
+        assert_eq!(c.entries().len(), 10);
+        assert!(matches!(
+            c.verify_all(None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            c.extract_to(&ExtractOptions::new(tmp.path()), None),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("decompression bomb")
+        ));
+        assert!(!tmp.path().join("f9.bin").exists());
+    }
+
+    #[test]
+    fn cramfs_read_entry_bytes_stops_early_at_cap() {
+        let mut img = vec![0u8; CRAMFS_MIN_IMAGE_SIZE];
+        let mut blk0 = vec![b'X'; CRAMFS_PAGE_SIZE];
+        blk0[..16].copy_from_slice(b"0123456789abcdef");
+        let comp0 = zlib_compress(&blk0);
+        let corrupt1 = [0xFFu8, 0xFE, 0xFD, 0xFC];
+
+        let file_off = img.len();
+        img.resize(file_off + 8, 0);
+        img.extend_from_slice(&comp0);
+        let end0 = img.len() as u32;
+        img.extend_from_slice(&corrupt1);
+        let end1 = img.len() as u32;
+        img[file_off..file_off + 4].copy_from_slice(&end0.to_le_bytes());
+        img[file_off + 4..file_off + 8].copy_from_slice(&end1.to_le_bytes());
+
+        while img.len() % 4 != 0 {
+            img.push(0);
+        }
+        let dir_off = img.len();
+        let name = pad4(b"preview.bin");
+        img.extend_from_slice(&encode_inode(
+            S_IFREG | 0o644,
+            0,
+            (CRAMFS_PAGE_SIZE * 2) as u32,
+            0,
+            name.len(),
+            file_off,
+        ));
+        img.extend_from_slice(&name);
+        let dir_size = (img.len() - dir_off) as u32;
+        let root_inode = encode_inode(S_IFDIR | 0o755, 0, dir_size, 0, 0, dir_off);
+        finalize_superblock(&mut img, CRAMFS_FLAG_FSID_VERSION_2, root_inode);
+
+        let c = CramFsContainer::open(ArchiveSource::from_bytes("preview.cramfs", img)).unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, Some(0)).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            c.read_entry_bytes(0, None, Some(16)).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(c.read_entry_bytes(0, None, None).is_err());
+        assert!(c.verify_all(None).is_err());
     }
 }
