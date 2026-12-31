@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -12,8 +12,8 @@ use zipr_core::set_file_permissions_safe;
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
-    open_target_for_policy_checked, prepare_extract_targets, restore_dir_mtimes,
-    set_file_mtime_safe, should_drop_source_cache,
+    has_duplicate_target_paths, open_target_for_policy_checked, prepare_extract_targets,
+    restore_dir_mtimes, set_file_mtime_safe, should_drop_source_cache,
 };
 
 use crate::rar29::Rar4SolidState;
@@ -24,6 +24,8 @@ const HEAD_MAIN: u8 = 0x73;
 const HEAD_FILE: u8 = 0x74;
 const HEAD_ENDARC: u8 = 0x7B;
 
+const LHD_SPLIT_BEFORE: u16 = 0x0001;
+const LHD_SPLIT_AFTER: u16 = 0x0002;
 const LHD_UNICODE: u16 = 0x0200;
 const LHD_SOLID: u16 = 0x0010;
 const LHD_PASSWORD: u16 = 0x0004;
@@ -119,7 +121,12 @@ impl Rar4Container {
                 let attr = u32::from_le_bytes(bytes[pos + 28..pos + 32].try_into().expect("4"));
 
                 let mut cursor = pos + 32;
-                let (pack_hi, unp_hi) = if (hflags & LHD_LARGE) != 0 && cursor + 8 <= hdr_end {
+                let (pack_hi, unp_hi) = if (hflags & LHD_LARGE) != 0 {
+                    if cursor.checked_add(8).is_none_or(|e| e > hdr_end) {
+                        return Err(ZiprError::CorruptHeader(
+                            "RAR4 LHD_LARGE flag set but header lacks 8-byte high sizes".into(),
+                        ));
+                    }
                     let ph = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().expect("4"))
                         as u64;
                     let uh =
@@ -142,6 +149,12 @@ impl Rar4Container {
                 } else {
                     String::from_utf8_lossy(name_raw).into_owned()
                 };
+
+                if (hflags & (LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER)) != 0 {
+                    return Err(ZiprError::UnsupportedFormat(format!(
+                        "multi-volume split RAR4 entry '{decoded_name}' is not supported"
+                    )));
+                }
 
                 let is_dir = (hflags & LHD_DIRECTORY_MASK) == LHD_DIRECTORY_MASK;
                 let is_solid = (hflags & LHD_SOLID) != 0;
@@ -396,17 +409,25 @@ impl Rar4Container {
             };
             if let Some(target_ver) = solid_ver {
                 if !meta.is_solid {
-                    let need_new = !matches!(
-                        (state.as_ref(), target_ver),
-                        (Some(Rar4SolidState::V29(_)), 29 | 30 | 36)
-                            | (Some(Rar4SolidState::V20(_)), 20 | 26)
-                    );
-                    if need_new {
+                    if state
+                        .as_ref()
+                        .is_none_or(|s| !state_matches_version(s, target_ver))
+                    {
                         *state = Some(Rar4SolidState::for_version(target_ver)?);
                     } else if let Some(dec) = state.as_mut() {
                         dec.reset_for_non_solid();
                     }
-                } else if state.is_none() {
+                } else if let Some(existing) = state.as_ref() {
+                    if !state_matches_version(existing, target_ver) {
+                        return Err(ZiprError::Codec {
+                            codec: format!("RAR4-v{target_ver}"),
+                            message: format!(
+                                "RAR4 solid chain mixes incompatible decoder versions (entry '{}' expects v{target_ver})",
+                                entry.path
+                            ),
+                        });
+                    }
+                } else {
                     *state = Some(Rar4SolidState::for_version(target_ver)?);
                 }
             }
@@ -433,15 +454,25 @@ impl Rar4Container {
             }
             Ok(())
         } else if (0x31..=0x35).contains(&meta.method) {
-            if state.is_none() || !meta.is_solid {
-                let need_new = match (state.as_ref(), meta.unp_ver) {
-                    (Some(Rar4SolidState::V29(_)), 29 | 30 | 36) => false,
-                    (Some(Rar4SolidState::V20(_)), 20 | 26) => false,
-                    _ => true,
-                };
-                if need_new {
+            if !meta.is_solid {
+                if state
+                    .as_ref()
+                    .is_none_or(|s| !state_matches_version(s, meta.unp_ver))
+                {
                     *state = Some(Rar4SolidState::for_version(meta.unp_ver)?);
                 }
+            } else if let Some(existing) = state.as_ref() {
+                if !state_matches_version(existing, meta.unp_ver) {
+                    return Err(ZiprError::Codec {
+                        codec: format!("RAR4-v{}", meta.unp_ver),
+                        message: format!(
+                            "RAR4 solid chain mixes incompatible decoder versions (entry '{}' expects v{})",
+                            entry.path, meta.unp_ver
+                        ),
+                    });
+                }
+            } else {
+                *state = Some(Rar4SolidState::for_version(meta.unp_ver)?);
             }
             let dec = state.as_mut().expect("initialized above");
             dec.decode_entry(
@@ -474,6 +505,37 @@ impl Rar4Container {
         res?;
         let crc = hasher.map_or(0, |h| h.finalize());
         Ok((total_out, crc))
+    }
+
+    fn replay_solid_entry(
+        &self,
+        cur: usize,
+        password: Option<&str>,
+        state: &mut Option<Rar4SolidState>,
+        cancel_flag: Option<&AtomicBool>,
+        guard: &BombGuard,
+    ) -> Result<()> {
+        let cur_entry = &self.entries[cur];
+        let mut replayed = 0u64;
+        self.decode_entry_streaming(
+            cur,
+            password,
+            state,
+            cancel_flag,
+            false,
+            true,
+            &mut |chunk| {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(ZiprError::Cancelled);
+                }
+                let next_total = replayed.saturating_add(chunk.len() as u64);
+                guard.record_bytes(chunk.len() as u64)?;
+                guard.check_ratio(&cur_entry.path, next_total, cur_entry.packed_size)?;
+                replayed = next_total;
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     fn verify_crc(entry: &VfsEntry, meta: &Rar4FileMeta, actual: u32) -> Result<()> {
@@ -531,32 +593,38 @@ impl ArchiveContainer for Rar4Container {
         }
         Self::check_encrypted(meta, password)?;
 
+        let is_preview = max_bytes.is_some();
+        if !is_preview && meta.unpacked_size > MAX_DECOMPRESS_LIMIT as u64 {
+            return Err(ZiprError::Codec {
+                codec: "RAR4".into(),
+                message: format!(
+                    "RAR4 entry '{}' unpacked size {} exceeds {MAX_DECOMPRESS_LIMIT} byte safety limit",
+                    entry.path, meta.unpacked_size
+                ),
+            });
+        }
         let cap = max_bytes
             .unwrap_or(MAX_DECOMPRESS_LIMIT)
             .min(MAX_DECOMPRESS_LIMIT);
         let mut out = Vec::new();
-        let mut truncated_by_cap = false;
+        let mut truncated_by_preview = false;
         let mut state: Option<Rar4SolidState> = None;
 
         if meta.is_solid {
+            let replay_guard = BombGuard::new(BombLimits {
+                max_total_bytes: Some(MAX_DECOMPRESS_LIMIT as u64),
+                ..BombLimits::default()
+            });
             let anchor = self.solid_chain_anchor(idx);
             for cur in anchor..idx {
                 if self.entries[cur].is_dir || self.entries[cur].is_symlink {
                     continue;
                 }
-                self.decode_entry_streaming(
-                    cur,
-                    password,
-                    &mut state,
-                    None,
-                    false,
-                    true,
-                    &mut |_| Ok(()),
-                )?;
+                self.replay_solid_entry(cur, password, &mut state, None, &replay_guard)?;
             }
         }
 
-        let verify_crc = max_bytes.is_none();
+        let verify_crc = !is_preview;
         let decode_res = self.decode_entry_streaming(
             idx,
             password,
@@ -566,21 +634,28 @@ impl ArchiveContainer for Rar4Container {
             false,
             &mut |chunk| {
                 let remaining = cap.saturating_sub(out.len());
+                if !is_preview {
+                    if chunk.len() > remaining {
+                        return Err(ZiprError::Codec {
+                            codec: "RAR4".into(),
+                            message: format!(
+                                "RAR4 entry '{}' exceeds {MAX_DECOMPRESS_LIMIT} byte safety limit",
+                                entry.path
+                            ),
+                        });
+                    }
+                    out.extend_from_slice(chunk);
+                    return Ok(());
+                }
                 if remaining == 0 {
-                    truncated_by_cap = true;
-                    return if max_bytes.is_some() {
-                        Err(ZiprError::Cancelled)
-                    } else {
-                        Ok(())
-                    };
+                    truncated_by_preview = true;
+                    return Err(ZiprError::Cancelled);
                 }
                 let take = chunk.len().min(remaining);
                 out.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() || (max_bytes.is_some() && out.len() >= cap) {
-                    truncated_by_cap = true;
-                    if max_bytes.is_some() {
-                        return Err(ZiprError::Cancelled);
-                    }
+                if take < chunk.len() || out.len() >= cap {
+                    truncated_by_preview = true;
+                    return Err(ZiprError::Cancelled);
                 }
                 Ok(())
             },
@@ -588,11 +663,11 @@ impl ArchiveContainer for Rar4Container {
 
         let crc = match decode_res {
             Ok((_written, crc)) => crc,
-            Err(ZiprError::Cancelled) if truncated_by_cap && max_bytes.is_some() => 0,
+            Err(ZiprError::Cancelled) if truncated_by_preview && is_preview => 0,
             Err(e) => return Err(e),
         };
 
-        if verify_crc && !truncated_by_cap {
+        if verify_crc {
             Self::verify_crc(entry, meta, crc)?;
         }
         Ok(out)
@@ -630,15 +705,7 @@ impl ArchiveContainer for Rar4Container {
                 if self.entries[cur].is_dir || self.entries[cur].is_symlink {
                     continue;
                 }
-                self.decode_entry_streaming(
-                    cur,
-                    password,
-                    &mut state,
-                    cancel_flag,
-                    false,
-                    true,
-                    &mut |_| Ok(()),
-                )?;
+                self.replay_solid_entry(cur, password, &mut state, cancel_flag, &guard)?;
             }
         }
 
@@ -795,14 +862,12 @@ impl ArchiveContainer for Rar4Container {
                 // if a later solid entry needs it.
                 skipped.fetch_add(1, Ordering::Relaxed);
                 if need_solid_after {
-                    let (_, _) = self.decode_entry_streaming(
+                    self.replay_solid_entry(
                         idx,
                         options.password.as_deref(),
                         state,
                         Some(&options.cancel_flag),
-                        false,
-                        true,
-                        &mut |_| Ok(()),
+                        &bomb_guard,
                     )?;
                 }
                 return Ok(());
@@ -898,11 +963,30 @@ impl ArchiveContainer for Rar4Container {
                     return Err(err);
                 }
                 let mut dup_writer = dup_opened.file;
-                let copy_res = std::fs::File::open(&opened_path).and_then(|mut src| {
-                    std::io::copy(&mut src, &mut dup_writer)
-                });
+                let copy_res: Result<()> = (|| {
+                    let mut src = std::fs::File::open(&opened_path)?;
+                    let mut buf = vec![0u8; STORE_CHUNK_SIZE];
+                    let mut copied = 0u64;
+                    loop {
+                        if options.cancel_flag.load(Ordering::Relaxed) {
+                            return Err(ZiprError::Cancelled);
+                        }
+                        let n = match src.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(ZiprError::Io(e)),
+                        };
+                        let next_total = copied.saturating_add(n as u64);
+                        bomb_guard.record_bytes(n as u64)?;
+                        bomb_guard.check_ratio(&entry.path, next_total, entry.packed_size)?;
+                        dup_writer.write_all(&buf[..n])?;
+                        copied = next_total;
+                    }
+                    Ok(())
+                })();
                 match copy_res {
-                    Ok(_) => {
+                    Ok(()) => {
                         #[cfg(unix)]
                         if options.preserve_permissions
                             && let Some(mode) = meta.mode
@@ -911,12 +995,12 @@ impl ArchiveContainer for Rar4Container {
                         }
                         set_file_mtime_safe(&dup_writer, meta.mtime);
                     }
-                    Err(e) => {
+                    Err(err) => {
                         drop(dup_writer);
                         if dup_created {
                             let _ = std::fs::remove_file(&dup_target);
                         }
-                        return Err(ZiprError::Io(e));
+                        return Err(err);
                     }
                 }
             }
@@ -938,51 +1022,72 @@ impl ArchiveContainer for Rar4Container {
             Ok(())
         };
 
-        let (res_non_solid, res_solid) = rayon::join(
-            || -> Result<()> {
-                non_solid.par_iter().try_for_each(|&idx| -> Result<()> {
+        let run_solid_chain = |&(chain_start, chain_end): &(usize, usize)| -> Result<()> {
+            let Some(last_needed) =
+                (chain_start..=chain_end).rfind(|k| target_map.contains_key(k))
+            else {
+                return Ok(());
+            };
+            let mut state: Option<Rar4SolidState> = None;
+            for cur in chain_start..=last_needed {
+                if options.cancel_flag.load(Ordering::Relaxed) {
+                    return Err(ZiprError::Cancelled);
+                }
+                if self.entries[cur].is_dir || self.entries[cur].is_symlink {
+                    continue;
+                }
+                if let Some(paths) = target_map.get(&cur) {
+                    extract_one(cur, paths.as_slice(), &mut state, cur < last_needed)?;
+                } else {
+                    self.replay_solid_entry(
+                        cur,
+                        options.password.as_deref(),
+                        &mut state,
+                        Some(&options.cancel_flag),
+                        &bomb_guard,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        let dup_targets = has_duplicate_target_paths(&file_targets);
+        if dup_targets {
+            let mut ns_idx = 0usize;
+            let mut sc_idx = 0usize;
+            while ns_idx < non_solid.len() || sc_idx < solid_chains.len() {
+                let take_non_solid = match (non_solid.get(ns_idx), solid_chains.get(sc_idx)) {
+                    (Some(&idx), Some(&(cs, _))) => idx < cs,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                if take_non_solid {
+                    let idx = non_solid[ns_idx];
+                    ns_idx += 1;
                     let mut state: Option<Rar4SolidState> = None;
                     let paths = target_map.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
-                    extract_one(idx, paths, &mut state, false)
-                })
-            },
-            || -> Result<()> {
-                solid_chains
-                    .par_iter()
-                    .try_for_each(|&(chain_start, chain_end)| -> Result<()> {
-                        let Some(last_needed) =
-                            (chain_start..=chain_end).rfind(|k| target_map.contains_key(k))
-                        else {
-                            return Ok(());
-                        };
+                    extract_one(idx, paths, &mut state, false)?;
+                } else {
+                    let range = &solid_chains[sc_idx];
+                    sc_idx += 1;
+                    run_solid_chain(range)?;
+                }
+            }
+        } else {
+            let (res_non_solid, res_solid) = rayon::join(
+                || -> Result<()> {
+                    non_solid.par_iter().try_for_each(|&idx| -> Result<()> {
                         let mut state: Option<Rar4SolidState> = None;
-                        for cur in chain_start..=last_needed {
-                            if options.cancel_flag.load(Ordering::Relaxed) {
-                                return Err(ZiprError::Cancelled);
-                            }
-                            if self.entries[cur].is_dir || self.entries[cur].is_symlink {
-                                continue;
-                            }
-                            if let Some(paths) = target_map.get(&cur) {
-                                extract_one(cur, paths.as_slice(), &mut state, cur < last_needed)?;
-                            } else {
-                                self.decode_entry_streaming(
-                                    cur,
-                                    options.password.as_deref(),
-                                    &mut state,
-                                    Some(&options.cancel_flag),
-                                    false,
-                                    true,
-                                    &mut |_| Ok(()),
-                                )?;
-                            }
-                        }
-                        Ok(())
+                        let paths = target_map.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
+                        extract_one(idx, paths, &mut state, false)
                     })
-            },
-        );
-        res_non_solid?;
-        res_solid?;
+                },
+                || -> Result<()> { solid_chains.par_iter().try_for_each(run_solid_chain) },
+            );
+            res_non_solid?;
+            res_solid?;
+        }
         restore_dir_mtimes(self.entries(), options);
 
         Ok(ExtractSummary {
@@ -993,6 +1098,13 @@ impl ArchiveContainer for Rar4Container {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+fn state_matches_version(state: &Rar4SolidState, unp_ver: u8) -> bool {
+    matches!(
+        (state, unp_ver),
+        (Rar4SolidState::V29(_), 29 | 30 | 36) | (Rar4SolidState::V20(_), 20 | 26)
+    )
 }
 
 /// Convert MS-DOS packed time/date (as stored in RAR4 file headers) to Unix epoch seconds.
@@ -2138,5 +2250,297 @@ mod tests {
         assert_eq!(surviving.len(), 1, "rejected newly-created file must be removed");
         assert_eq!(std::fs::metadata(out.join(surviving[0])).unwrap().len(), 4);
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn rar4_solid_replay_enforces_bomb_limits_on_all_paths() {
+        let seed = b"SEED_PAYLOAD_0123456789ABCDEF";
+        let packed_seed = encode_rar29_literals(seed);
+        let child = b"CHILD!";
+        let table = build_simple_rar29_table();
+        let ld = canonical_codes(&table[0..NC]);
+        let mut bw_child = BitWriter::new();
+        // seed's EOB (sym 256 + 0b00) keeps the Huffman table active for the solid child.
+        for &b in child {
+            write_ld(&mut bw_child, &ld, b as usize);
+        }
+        write_ld(&mut bw_child, &ld, 256);
+        bw_child.write_bits(0b00, 2);
+        let packed_child = bw_child.finish();
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"seed.txt",
+            &packed_seed,
+            seed.len() as u32,
+            crc32_hash(seed),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"child.txt",
+            &packed_child,
+            child.len() as u32,
+            crc32_hash(child),
+            0x33,
+            29,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("replay_bomb.rar", archive)).unwrap();
+
+        // write_entry_to enforces max_total_bytes on solid predecessor replay.
+        let tight = BombLimits {
+            max_total_bytes: Some(16),
+            ..BombLimits::default()
+        };
+        assert!(
+            c.write_entry_to(1, None, &tight, None, &mut Vec::new())
+                .is_err()
+        );
+
+        // extract_to enforces max_total_bytes on unselected solid predecessor replay.
+        let out_unsel = unique_tmp_dir("replay_unsel");
+        let mut unsel_opts = ExtractOptions::new(&out_unsel);
+        unsel_opts.selected_ids = Some(vec![1]);
+        unsel_opts.bomb_limits = tight;
+        assert!(c.extract_to(&unsel_opts, None).is_err());
+        assert!(!out_unsel.join("child.txt").exists());
+        let _ = std::fs::remove_dir_all(&out_unsel);
+
+        // extract_to enforces max_total_bytes on conflict-skipped solid predecessor replay.
+        let out_skip = unique_tmp_dir("replay_skip");
+        std::fs::write(out_skip.join("seed.txt"), b"KEEP_SEED").unwrap();
+        let mut skip_opts = ExtractOptions::new(&out_skip);
+        skip_opts.conflict = ConflictPolicy::Skip;
+        skip_opts.bomb_limits = tight;
+        assert!(c.extract_to(&skip_opts, None).is_err());
+        assert_eq!(std::fs::read(out_skip.join("seed.txt")).unwrap(), b"KEEP_SEED");
+        assert!(!out_skip.join("child.txt").exists());
+        let _ = std::fs::remove_dir_all(&out_skip);
+
+        // read_entry_bytes still replays valid predecessor cleanly.
+        assert_eq!(c.read_entry_bytes(1, None, None).unwrap(), child);
+    }
+
+    #[test]
+    fn rar4_duplicate_target_paths_extract_without_race() {
+        let first = b"FIRST_DUP_ENTRY_PAYLOAD";
+        let second = b"SECOND_DUP_ENTRY_PAYLOAD";
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"dup.txt",
+            first,
+            first.len() as u32,
+            crc32_hash(first),
+            0x30,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"dup.txt",
+            second,
+            second.len() as u32,
+            crc32_hash(second),
+            0x30,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("dups.rar", archive)).unwrap();
+        let out = unique_tmp_dir("dups");
+        let mut opts = ExtractOptions::new(&out);
+        opts.conflict = ConflictPolicy::Overwrite;
+        let summary = c.extract_to(&opts, None).unwrap();
+        assert_eq!(summary.files_extracted, 2);
+        assert_eq!(std::fs::read(out.join("dup.txt")).unwrap(), second);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn rar4_read_entry_bytes_rejects_unpacked_size_above_limit() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"x",
+            b"",
+            0,
+            0,
+            0x30,
+            29,
+            LHD_LARGE,
+            0,
+            3,
+            0o100644,
+        );
+        // Patch the header's LHD_LARGE high 32-bit fields so unpacked_size = 3 GiB (packed_size = 0).
+        let mut patched = Vec::new();
+        let name = b"huge.bin";
+        let mut hdr = Vec::new();
+        hdr.push(HEAD_FILE);
+        hdr.extend_from_slice(&(0x8000u16 | LHD_LARGE).to_le_bytes());
+        let total_hdr_len = (32 + 8 + name.len()) as u16;
+        hdr.extend_from_slice(&total_hdr_len.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // pack_lo
+        hdr.extend_from_slice(&0xC000_0000u32.to_le_bytes()); // unp_lo (3 GiB)
+        hdr.push(3); // host_os
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // dos_dt
+        hdr.push(29); // unp_ver
+        hdr.push(0x30); // store
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0o100644u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // pack_hi
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // unp_hi
+        hdr.extend_from_slice(name);
+        let crc16 = (crc32_hash(&hdr) & 0xFFFF) as u16;
+        patched.extend_from_slice(RAR4_MAGIC);
+        patched.extend_from_slice(&crc16.to_le_bytes());
+        patched.extend_from_slice(&hdr);
+
+        let c = Rar4Container::open(ArchiveSource::from_bytes("huge.rar", patched)).unwrap();
+        let err = c.read_entry_bytes(0, None, None).unwrap_err();
+        assert!(
+            matches!(err, ZiprError::Codec { .. }),
+            "expected ZiprError::Codec for entry above MAX_DECOMPRESS_LIMIT, got: {err}"
+        );
+
+        // Truncated LHD_LARGE header (missing 8-byte high sizes) must return CorruptHeader.
+        assert!(matches!(
+            Rar4Container::open(ArchiveSource::from_bytes("trunc_large.rar", archive)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+    }
+
+    #[test]
+    fn rar4_rejects_split_flags_and_mixed_solid_versions() {
+        for flag in [LHD_SPLIT_BEFORE, LHD_SPLIT_AFTER] {
+            let mut archive = Vec::new();
+            archive.extend_from_slice(RAR4_MAGIC);
+            push_rar4_file(
+                &mut archive,
+                b"part.bin",
+                b"abc",
+                3,
+                crc32_hash(b"abc"),
+                0x30,
+                29,
+                flag,
+                0,
+                3,
+                0o100644,
+            );
+            assert!(matches!(
+                Rar4Container::open(ArchiveSource::from_bytes("split.rar", archive)),
+                Err(ZiprError::UnsupportedFormat(_))
+            ));
+        }
+
+        // Mixed v29 -> mid-chain stored -> v20 inside one solid chain must return Codec error.
+        let file0 = b"AAAA";
+        let packed0 = encode_rar29_literals(file0);
+        let mid = b"MIDDLE";
+        let mut archive = Vec::new();
+        archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut archive,
+            b"a.txt",
+            &packed0,
+            file0.len() as u32,
+            crc32_hash(file0),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"b_store.txt",
+            mid,
+            mid.len() as u32,
+            crc32_hash(mid),
+            0x30,
+            29,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut archive,
+            b"c_v20.txt",
+            b"1234",
+            4,
+            0,
+            0x33,
+            20,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+        let c = Rar4Container::open(ArchiveSource::from_bytes("mixed_ver.rar", archive)).unwrap();
+        assert!(matches!(
+            c.read_entry_bytes(2, None, None),
+            Err(ZiprError::Codec { .. })
+        ));
+        assert!(matches!(c.verify_all(None), Err(ZiprError::Codec { .. })));
+
+        // Direct v29 -> v20 solid transition (without stored entry) must also return Codec error.
+        let mut direct_archive = Vec::new();
+        direct_archive.extend_from_slice(RAR4_MAGIC);
+        push_rar4_file(
+            &mut direct_archive,
+            b"a.txt",
+            &packed0,
+            file0.len() as u32,
+            crc32_hash(file0),
+            0x33,
+            29,
+            0,
+            0,
+            3,
+            0o100644,
+        );
+        push_rar4_file(
+            &mut direct_archive,
+            b"b_v20.txt",
+            b"1234",
+            4,
+            0,
+            0x33,
+            20,
+            LHD_SOLID,
+            0,
+            3,
+            0o100644,
+        );
+        let c_direct =
+            Rar4Container::open(ArchiveSource::from_bytes("mixed_direct.rar", direct_archive))
+                .unwrap();
+        assert!(matches!(
+            c_direct.read_entry_bytes(1, None, None),
+            Err(ZiprError::Codec { .. })
+        ));
     }
 }
