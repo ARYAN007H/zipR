@@ -4,13 +4,14 @@
 //! Bzip2, LZFSE/LZVN, and LZMA/XZ chunks.
 
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use zipr_codecs::{
-    decompress_bzip2, decompress_lzfse, decompress_lzma, decompress_xz, decompress_zlib_bounded,
-};
+use bzip2::read::BzDecoder;
+use flate2::read::ZlibDecoder;
+use lzma_rust2::{LzmaReader, XzReader};
+use zipr_codecs::decompress_lzfse;
 use zipr_core::{
     ArchiveContainer, ArchiveSource, BombGuard, BombLimits, CodecId, DropCacheBufWriter,
     ExtractOptions, ExtractSummary, FormatId, ProgressUpdate, Result, VfsEntry, ZiprError,
@@ -30,6 +31,8 @@ const MAX_CHUNKS_PER_PART: usize = 262_144;
 const MAX_PARTITION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_SCRATCH_BYTES: usize = 1024 * 1024;
+const STREAM_DECODE_CHUNK_BYTES: usize = 64 * 1024;
+const ADC_HISTORY_LEN: usize = 65_536;
 const MAX_XML_DEPTH: usize = 32;
 
 const CHUNK_ZERO_FILL: u32 = 0x0000_0000;
@@ -82,6 +85,7 @@ impl DmgContainer {
         part: &DmgPartition,
         entry_name: &str,
         packed_size: u64,
+        max_output: Option<u64>,
         out: &mut dyn Write,
         zero_buf: &[u8],
         guard: &BombGuard,
@@ -94,6 +98,11 @@ impl DmgContainer {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
+            if let Some(cap) = max_output
+                && written >= cap
+            {
+                break;
+            }
             match chunk.entry_type {
                 CHUNK_TERMINATOR => break,
                 CHUNK_COMMENT => continue,
@@ -101,11 +110,14 @@ impl DmgContainer {
                     let mut rem = chunk.sector_count.checked_mul(SECTOR_SIZE).ok_or_else(|| {
                         ZiprError::CorruptHeader("DMG zero-fill chunk size overflow".into())
                     })?;
+                    if let Some(cap) = max_output {
+                        rem = rem.min(cap.saturating_sub(written));
+                    }
                     while rem > 0 {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(ZiprError::Cancelled);
                         }
-                        let take = (rem as usize).min(zero_buf.len());
+                        let take = usize::try_from(rem).unwrap_or(usize::MAX).min(zero_buf.len());
                         let n = take as u64;
                         written = written.saturating_add(n);
                         guard.record_bytes(n)?;
@@ -126,45 +138,140 @@ impl DmgContainer {
                         )));
                     }
                     let payload = if expected > 0 {
-                        &slice[..expected as usize]
+                        let exp_usize = usize::try_from(expected).map_err(|_| {
+                            ZiprError::CorruptHeader("DMG raw chunk size overflow".into())
+                        })?;
+                        &slice[..exp_usize]
                     } else {
-                        slice
+                        &[]
+                    };
+                    let payload = match max_output {
+                        Some(cap) => {
+                            let need =
+                                usize::try_from(cap.saturating_sub(written)).unwrap_or(usize::MAX);
+                            &payload[..payload.len().min(need)]
+                        }
+                        None => payload,
                     };
                     write_slice_guarded(out, payload, entry_name, packed_size, &mut written, guard, cancel)?;
                 }
                 CHUNK_ADC => {
                     let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
                     let expected = chunk_expected_len(chunk.sector_count, "DMG/ADC")?;
-                    let decoded = decode_adc(slice, expected)?;
-                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
+                    decode_adc_guarded(
+                        slice,
+                        expected,
+                        max_output,
+                        out,
+                        entry_name,
+                        packed_size,
+                        &mut written,
+                        guard,
+                        cancel,
+                    )?;
                 }
                 CHUNK_ZLIB => {
                     let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
                     let expected = chunk_expected_len(chunk.sector_count, "DMG/Zlib")?;
-                    let decoded = decompress_zlib_bounded(slice, expected)?;
-                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
+                    if expected == 0 {
+                        continue;
+                    }
+                    stream_reader_guarded(
+                        ZlibDecoder::new(slice),
+                        "DMG/Zlib",
+                        expected,
+                        max_output,
+                        out,
+                        entry_name,
+                        packed_size,
+                        &mut written,
+                        guard,
+                        cancel,
+                    )?;
                 }
                 CHUNK_BZIP2 => {
                     let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
                     let expected = chunk_expected_len(chunk.sector_count, "DMG/Bzip2")?;
-                    let decoded = decompress_bzip2(slice, Some(expected))?;
-                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
+                    if expected == 0 {
+                        continue;
+                    }
+                    stream_reader_guarded(
+                        BzDecoder::new(slice),
+                        "DMG/Bzip2",
+                        expected,
+                        max_output,
+                        out,
+                        entry_name,
+                        packed_size,
+                        &mut written,
+                        guard,
+                        cancel,
+                    )?;
                 }
                 CHUNK_LZMA => {
                     let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
                     let expected = chunk_expected_len(chunk.sector_count, "DMG/LZMA")?;
-                    let decoded = if slice.starts_with(b"\xFD7zXZ\x00") {
-                        decompress_xz(slice, Some(expected))?
+                    if expected == 0 {
+                        continue;
+                    }
+                    if slice.starts_with(b"\xFD7zXZ\x00") {
+                        stream_reader_guarded(
+                            XzReader::new(slice, true),
+                            "DMG/XZ",
+                            expected,
+                            max_output,
+                            out,
+                            entry_name,
+                            packed_size,
+                            &mut written,
+                            guard,
+                            cancel,
+                        )?;
                     } else {
-                        decompress_lzma(slice, Some(expected))?
-                    };
-                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
+                        let dec =
+                            LzmaReader::new_mem_limit(slice, MAX_IN_MEMORY_BYTES as u32, None)
+                                .map_err(|e| ZiprError::Codec {
+                                    codec: "DMG/LZMA".into(),
+                                    message: e.to_string(),
+                                })?;
+                        stream_reader_guarded(
+                            dec,
+                            "DMG/LZMA",
+                            expected,
+                            max_output,
+                            out,
+                            entry_name,
+                            packed_size,
+                            &mut written,
+                            guard,
+                            cancel,
+                        )?;
+                    }
                 }
                 CHUNK_LZFSE => {
                     let slice = slice_chunk(bytes, part.data_base_offset, chunk)?;
                     let expected = chunk_expected_len(chunk.sector_count, "DMG/LZFSE")?;
+                    if expected == 0 {
+                        continue;
+                    }
+                    precheck_chunk_guard(
+                        expected,
+                        slice.len(),
+                        entry_name,
+                        packed_size,
+                        written,
+                        guard,
+                    )?;
                     let decoded = decompress_lzfse(slice, expected)?;
-                    write_slice_guarded(out, &decoded, entry_name, packed_size, &mut written, guard, cancel)?;
+                    let payload = match max_output {
+                        Some(cap) => {
+                            let need =
+                                usize::try_from(cap.saturating_sub(written)).unwrap_or(usize::MAX);
+                            &decoded[..decoded.len().min(need)]
+                        }
+                        None => &decoded[..],
+                    };
+                    write_slice_guarded(out, payload, entry_name, packed_size, &mut written, guard, cancel)?;
                 }
                 other => {
                     return Err(ZiprError::UnsupportedFormat(format!(
@@ -197,12 +304,16 @@ impl ArchiveContainer for DmgContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let part = self
             .partitions
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let cap_u64 = max_bytes.map_or(part.total_bytes, |m| part.total_bytes.min(m as u64));
         if cap_u64 > MAX_IN_MEMORY_BYTES as u64 {
             return Err(ZiprError::Codec {
@@ -232,11 +343,17 @@ impl ArchiveContainer for DmgContainer {
             }
         }
 
+        let cap_usize = usize::try_from(cap_u64).map_err(|_| ZiprError::Codec {
+            codec: "DMG".into(),
+            message: "DMG entry buffer size overflow".into(),
+        })?;
+        let stream_cap =
+            max_bytes.and_then(|m| ((m as u64) < part.total_bytes).then_some(m as u64));
         let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
-            cap: cap_u64 as usize,
+            buf: Vec::with_capacity(cap_usize.min(1024 * 1024)),
+            cap: cap_usize,
         };
-        let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES.min((cap_u64 as usize).max(4096))];
+        let zero_buf = vec![0u8; STREAM_SCRATCH_BYTES.min(cap_usize.max(4096))];
         let guard = BombGuard::new(BombLimits {
             max_compression_ratio: None,
             ..Default::default()
@@ -246,6 +363,7 @@ impl ArchiveContainer for DmgContainer {
             part,
             &entry.path,
             entry.packed_size,
+            stream_cap,
             &mut sink,
             &zero_buf,
             &guard,
@@ -262,12 +380,16 @@ impl ArchiveContainer for DmgContainer {
         cancel_flag: Option<&AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let part = self
             .partitions
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let default_cancel = AtomicBool::new(false);
         let cancel = cancel_flag.unwrap_or(&default_cancel);
         if cancel.load(Ordering::Relaxed) {
@@ -280,6 +402,7 @@ impl ArchiveContainer for DmgContainer {
             part,
             &entry.path,
             entry.packed_size,
+            None,
             out,
             &zero_buf,
             &guard,
@@ -303,6 +426,7 @@ impl ArchiveContainer for DmgContainer {
                     part,
                     &entry.path,
                     entry.packed_size,
+                    None,
                     &mut io::sink(),
                     &zero_buf,
                     &guard,
@@ -340,7 +464,8 @@ impl ArchiveContainer for DmgContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let part = self
                 .partitions
                 .get(idx)
@@ -370,6 +495,7 @@ impl ArchiveContainer for DmgContainer {
                     part,
                     &entry.path,
                     entry.packed_size,
+                    None,
                     &mut writer,
                     &zero_buf,
                     &bomb_guard,
@@ -439,7 +565,117 @@ fn chunk_expected_len(sector_count: u64, codec: &str) -> Result<usize> {
             message: format!("DMG chunk uncompressed size ({bytes} bytes) exceeds safety limit"),
         });
     }
-    Ok(bytes as usize)
+    usize::try_from(bytes)
+        .map_err(|_| ZiprError::CorruptHeader(format!("{codec} chunk size overflow")))
+}
+
+fn precheck_chunk_guard(
+    expected: usize,
+    chunk_comp_len: usize,
+    entry_name: &str,
+    packed_size: u64,
+    written: u64,
+    guard: &BombGuard,
+) -> Result<()> {
+    let limits = guard.limits();
+    let projected = written.saturating_add(expected as u64);
+    if let Some(max_total) = limits.max_total_bytes
+        && projected > max_total
+    {
+        return Err(ZiprError::CorruptHeader(format!(
+            "extraction bomb limit exceeded: total bytes {projected} > max {max_total}"
+        )));
+    }
+    guard.check_ratio(entry_name, projected, packed_size.max(chunk_comp_len as u64))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_reader_guarded<R: Read>(
+    mut reader: R,
+    codec: &str,
+    expected_len: usize,
+    max_output: Option<u64>,
+    out: &mut dyn Write,
+    entry_name: &str,
+    packed_size: u64,
+    written: &mut u64,
+    guard: &BombGuard,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let check_overflow = match max_output {
+        Some(cap) => cap.saturating_sub(*written) > expected_len as u64,
+        None => true,
+    };
+    let chunk_limit = match max_output {
+        Some(cap) => {
+            let need = usize::try_from(cap.saturating_sub(*written)).unwrap_or(usize::MAX);
+            expected_len.min(need)
+        }
+        None => expected_len,
+    };
+    if chunk_limit == 0 {
+        return Ok(());
+    }
+
+    let buf_len = chunk_limit.min(STREAM_DECODE_CHUNK_BYTES).max(1);
+    let mut buf = vec![0u8; buf_len];
+    let mut produced = 0usize;
+
+    while produced < chunk_limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        let want = (chunk_limit - produced).min(buf.len());
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ZiprError::Codec {
+                    codec: codec.into(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        let n_u64 = n as u64;
+        *written = written.saturating_add(n_u64);
+        guard.record_bytes(n_u64)?;
+        guard.check_ratio(entry_name, *written, packed_size)?;
+        out.write_all(&buf[..n])?;
+        produced += n;
+    }
+
+    if check_overflow {
+        let mut probe = [0u8; 1];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            match reader.read(&mut probe) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(ZiprError::Codec {
+                        codec: codec.into(),
+                        message: format!(
+                            "decompressed output exceeds safety limit ({expected_len} bytes)"
+                        ),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ZiprError::Codec {
+                        codec: codec.into(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn slice_chunk<'a>(bytes: &'a [u8], base: u64, chunk: &BlkxChunk) -> Result<&'a [u8]> {
@@ -481,14 +717,106 @@ fn write_slice_guarded(
 }
 
 /// Clean-room Apple Data Compression (ADC) decoder for DMG chunk type `0x80000004`.
+#[cfg(test)]
 fn decode_adc(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    if expected_len == 0 {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::with_capacity(expected_len.min(input.len().saturating_mul(16).max(4096)));
+    let guard = BombGuard::new(BombLimits {
+        max_compression_ratio: None,
+        ..Default::default()
+    });
+    let cancel = AtomicBool::new(false);
+    let mut written = 0u64;
+    decode_adc_guarded(
+        input,
+        expected_len,
+        None,
+        &mut out,
+        "DMG/ADC",
+        input.len() as u64,
+        &mut written,
+        &guard,
+        &cancel,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_adc_guarded(
+    input: &[u8],
+    expected_len: usize,
+    max_output: Option<u64>,
+    out: &mut dyn Write,
+    entry_name: &str,
+    packed_size: u64,
+    written: &mut u64,
+    guard: &BombGuard,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let (emit_limit, stop_early) = match max_output {
+        Some(cap) => {
+            let need = usize::try_from(cap.saturating_sub(*written)).unwrap_or(usize::MAX);
+            if need < expected_len {
+                (need, true)
+            } else {
+                (expected_len, false)
+            }
+        }
+        None => (expected_len, false),
+    };
+    if emit_limit == 0 {
+        return Ok(());
+    }
+
+    let mut window = Vec::with_capacity(
+        emit_limit
+            .min(input.len().saturating_mul(16).max(4096))
+            .min(ADC_HISTORY_LEN * 2),
+    );
+    let mut flush_pos = 0usize;
+    let mut total_produced = 0usize;
+    let mut total_emitted = 0usize;
     let mut pos = 0usize;
 
-    while pos < input.len() {
+    let flush_window = |window: &mut Vec<u8>,
+                        flush_pos: &mut usize,
+                        total_emitted: &mut usize,
+                        force: bool,
+                        out: &mut dyn Write,
+                        written: &mut u64|
+     -> Result<()> {
+        let pending = window.len().saturating_sub(*flush_pos);
+        if pending == 0 || (!force && pending < STREAM_DECODE_CHUNK_BYTES) {
+            return Ok(());
+        }
+        let remain = emit_limit.saturating_sub(*total_emitted);
+        let take = pending.min(remain);
+        if take > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ZiprError::Cancelled);
+            }
+            let n_u64 = take as u64;
+            *written = written.saturating_add(n_u64);
+            guard.record_bytes(n_u64)?;
+            guard.check_ratio(entry_name, *written, packed_size)?;
+            out.write_all(&window[*flush_pos..*flush_pos + take])?;
+            *total_emitted += take;
+        }
+        *flush_pos += pending;
+        if window.len() > ADC_HISTORY_LEN * 2 && *flush_pos > ADC_HISTORY_LEN {
+            let drop_n = (*flush_pos).min(window.len() - ADC_HISTORY_LEN);
+            window.drain(..drop_n);
+            *flush_pos -= drop_n;
+        }
+        Ok(())
+    };
+
+    while pos < input.len() && total_emitted < emit_limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
         let tag = input[pos];
         pos += 1;
 
@@ -505,13 +833,14 @@ fn decode_adc(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 codec: "DMG/ADC".into(),
                 message: "truncated ADC literal run".into(),
             })?;
-            if out.len().saturating_add(count) > expected_len {
+            if total_produced.saturating_add(count) > expected_len {
                 return Err(ZiprError::Codec {
                     codec: "DMG/ADC".into(),
                     message: "ADC output exceeds expected chunk size".into(),
                 });
             }
-            out.extend_from_slice(lit);
+            window.extend_from_slice(lit);
+            total_produced += count;
             pos = end;
         } else {
             let (count, offset) = if (tag & 0x40) != 0 {
@@ -539,38 +868,61 @@ fn decode_adc(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 )
             };
 
-            if offset == 0 || offset > out.len() {
+            if offset == 0 || offset > window.len() {
                 return Err(ZiprError::Codec {
                     codec: "DMG/ADC".into(),
-                    message: format!("ADC match offset {offset} out of range (len={})", out.len()),
+                    message: format!(
+                        "ADC match offset {offset} out of range (len={total_produced})"
+                    ),
                 });
             }
-            if out.len().saturating_add(count) > expected_len {
+            if total_produced.saturating_add(count) > expected_len {
                 return Err(ZiprError::Codec {
                     codec: "DMG/ADC".into(),
                     message: "ADC output exceeds expected chunk size".into(),
                 });
             }
-            let mut src = out.len() - offset;
+            let mut src = window.len() - offset;
             for _ in 0..count {
-                let b = out[src];
-                out.push(b);
+                let b = window[src];
+                window.push(b);
                 src += 1;
             }
+            total_produced += count;
         }
+
+        let hit_limit = stop_early && total_produced >= emit_limit;
+        flush_window(
+            &mut window,
+            &mut flush_pos,
+            &mut total_emitted,
+            hit_limit,
+            out,
+            written,
+        )?;
     }
 
-    if out.len() != expected_len {
+    flush_window(
+        &mut window,
+        &mut flush_pos,
+        &mut total_emitted,
+        true,
+        out,
+        written,
+    )?;
+
+    if (!stop_early && total_produced != expected_len)
+        || (stop_early && total_emitted < emit_limit)
+    {
         return Err(ZiprError::Codec {
             codec: "DMG/ADC".into(),
             message: format!(
-                "ADC output length mismatch: expected {expected_len} bytes, got {}",
-                out.len()
+                "ADC output length mismatch: expected {expected_len} bytes, got {total_produced}"
             ),
         });
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn read_u32_be(b: &[u8], off: usize) -> Result<u32> {
@@ -627,7 +979,11 @@ fn parse_dmg(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<DmgPartition>)> {
             "DMG XML plist extends past koly trailer".into(),
         ));
     }
-    let xml_str = std::str::from_utf8(&bytes[xml_offset as usize..xml_end as usize])
+    let xml_start = usize::try_from(xml_offset)
+        .map_err(|_| ZiprError::CorruptHeader("DMG XML offset overflow".into()))?;
+    let xml_end_idx = usize::try_from(xml_end)
+        .map_err(|_| ZiprError::CorruptHeader("DMG XML end overflow".into()))?;
+    let xml_str = std::str::from_utf8(&bytes[xml_start..xml_end_idx])
         .map_err(|_| ZiprError::CorruptHeader("DMG XML plist is not valid UTF-8".into()))?;
 
     let raw_parts = parse_blkx_plist(xml_str)?;
@@ -996,10 +1352,16 @@ fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let mut quad = [0u8; 4];
     let mut qlen = 0usize;
     let mut pad = 0usize;
+    let mut saw_padding = false;
 
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
+        }
+        if saw_padding {
+            return Err(ZiprError::CorruptHeader(
+                "invalid base64 padding in DMG plist".into(),
+            ));
         }
         let val = match b {
             b'A'..=b'Z' => b - b'A',
@@ -1025,7 +1387,12 @@ fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
         quad[qlen] = val;
         qlen += 1;
         if qlen == 4 {
-            let emit = 3usize.saturating_sub(pad);
+            if pad > 2 {
+                return Err(ZiprError::CorruptHeader(
+                    "invalid base64 padding in DMG plist".into(),
+                ));
+            }
+            let emit = 3 - pad;
             if out.len().saturating_add(emit) > max_bytes {
                 return Err(ZiprError::CorruptHeader(
                     "decoded DMG mish block exceeds safety limit".into(),
@@ -1037,6 +1404,9 @@ fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
             }
             if pad == 0 {
                 out.push((quad[2] << 6) | quad[3]);
+            }
+            if pad > 0 {
+                saw_padding = true;
             }
             qlen = 0;
             pad = 0;
@@ -1308,6 +1678,145 @@ mod tests {
         assert!(matches!(
             c.read_entry_bytes(0, None, None),
             Err(ZiprError::Codec { ref codec, .. }) if codec == "DMG/ADC"
+        ));
+    }
+
+    #[test]
+    fn dmg_decode_base64_rejects_invalid_padding() {
+        assert_eq!(decode_base64("", 16).unwrap(), b"");
+        assert_eq!(decode_base64("YQ==", 16).unwrap(), b"a");
+        assert_eq!(decode_base64("YWI=", 16).unwrap(), b"ab");
+        assert_eq!(decode_base64("YWJj", 16).unwrap(), b"abc");
+        assert_eq!(decode_base64("YWJj\nYQ==\n", 16).unwrap(), b"abca");
+
+        for bad in ["A===", "====", "=AAA", "AA=A", "YQ==AAAA", "YQ==   =", "YQ="] {
+            assert!(
+                matches!(decode_base64(bad, 16), Err(ZiprError::CorruptHeader(_))),
+                "expected CorruptHeader for base64 {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dmg_raw_zero_sector_chunk_emits_no_bytes() {
+        let mut data_fork = vec![0xCCu8; 16];
+        data_fork.extend_from_slice(&vec![0x55u8; 512]);
+        let chunks = [
+            (CHUNK_RAW, 0, 0, 16),
+            (CHUNK_RAW, 1, 16, 512),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let dmg = build_synthetic_dmg("ZeroRaw", &data_fork, &chunks);
+        let c = DmgContainer::open(ArchiveSource::from_bytes("zeroraw.dmg", dmg)).unwrap();
+        assert_eq!(c.entries()[0].size, 512);
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), vec![0x55u8; 512]);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 512));
+    }
+
+    #[test]
+    fn dmg_streams_all_codecs_guards_bombs_and_truncates_preview() {
+        let plain: Vec<u8> = (0..512).map(|i| (i * 13 + 7) as u8).collect();
+        let z_packed = {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+            z.write_all(&plain).unwrap();
+            z.finish().unwrap()
+        };
+        let bz_packed = zipr_codecs::compress_bytes(CodecId::Bzip2, &plain, 6).unwrap();
+        let lzma_packed = zipr_codecs::compress_bytes(CodecId::Lzma, &plain, 3).unwrap();
+        let xz_packed = zipr_codecs::compress_bytes(CodecId::Lzma2, &plain, 3).unwrap();
+
+        let mut data_fork = Vec::new();
+        let z_off = data_fork.len() as u64;
+        data_fork.extend_from_slice(&z_packed);
+        let bz_off = data_fork.len() as u64;
+        data_fork.extend_from_slice(&bz_packed);
+        let lzma_off = data_fork.len() as u64;
+        data_fork.extend_from_slice(&lzma_packed);
+        let xz_off = data_fork.len() as u64;
+        data_fork.extend_from_slice(&xz_packed);
+        let mut expected_all = Vec::with_capacity(512 * 4);
+        for _ in 0..4 {
+            expected_all.extend_from_slice(&plain);
+        }
+
+        let chunks = [
+            (CHUNK_ZLIB, 1, z_off, z_packed.len() as u64),
+            (CHUNK_BZIP2, 1, bz_off, bz_packed.len() as u64),
+            (CHUNK_LZMA, 1, lzma_off, lzma_packed.len() as u64),
+            (CHUNK_LZMA, 1, xz_off, xz_packed.len() as u64),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let dmg = build_synthetic_dmg("AllCodecs", &data_fork, &chunks);
+        let c = DmgContainer::open(ArchiveSource::from_bytes("all.dmg", dmg)).unwrap();
+        assert_eq!(c.read_entry_bytes(0, None, None).unwrap(), expected_all);
+        assert_eq!(c.verify_all(None).unwrap(), (1, 2048));
+
+        // Preview stops early before decoding a trailing corrupt chunk.
+        let mut preview_fork = z_packed.clone();
+        let mut adc_prefix = vec![0x8F]; // 16 literal bytes
+        adc_prefix.extend_from_slice(b"0123456789ABCDEF");
+        adc_prefix.push(0x85); // truncated literal run at tail
+        let adc_off = preview_fork.len() as u64;
+        preview_fork.extend_from_slice(&adc_prefix);
+        let bad_off = preview_fork.len() as u64;
+        preview_fork.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let preview_chunks = [
+            (CHUNK_ZLIB, 1, 0, z_packed.len() as u64),
+            (CHUNK_ADC, 1, adc_off, adc_prefix.len() as u64),
+            (CHUNK_ZLIB, 1, bad_off, 4),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let p_dmg = build_synthetic_dmg("Preview", &preview_fork, &preview_chunks);
+        let pc = DmgContainer::open(ArchiveSource::from_bytes("preview.dmg", p_dmg)).unwrap();
+        assert_eq!(pc.read_entry_bytes(0, None, Some(16)).unwrap(), &plain[..16]);
+        let mut mid = plain.clone();
+        mid.extend_from_slice(b"0123456789ABCDEF");
+        assert_eq!(pc.read_entry_bytes(0, None, Some(528)).unwrap(), mid);
+        assert!(pc.verify_all(None).is_err());
+
+        // Single-chunk streaming Zlib bomb stops when BombGuard byte limit trips.
+        let bomb_plain = vec![0u8; 256 * 1024];
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&bomb_plain).unwrap();
+        let z_bomb = z.finish().unwrap();
+        let bomb_chunks = [
+            (CHUNK_ZLIB, 512, 0, z_bomb.len() as u64),
+            (CHUNK_TERMINATOR, 0, 0, 0),
+        ];
+        let z_dmg = build_synthetic_dmg("ZBomb", &z_bomb, &bomb_chunks);
+        let zc = DmgContainer::open(ArchiveSource::from_bytes("zbomb.dmg", z_dmg)).unwrap();
+        let limit = BombLimits {
+            max_total_bytes: Some(1024),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        let err = zc
+            .write_entry_to(0, None, &limit, None, &mut io::sink())
+            .unwrap_err();
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("bomb limit exceeded")),
+            "expected streaming Zlib bomb limit error, got {err:?}"
+        );
+
+        // Non-streaming LZFSE chunk claiming 64 MiB from 16 garbage bytes must fail pre-guard.
+        let lzfse_chunks = [(CHUNK_LZFSE, 131_072, 0, 16), (CHUNK_TERMINATOR, 0, 0, 0)];
+        let l_dmg = build_synthetic_dmg("LzfseBomb", &[0xFFu8; 16], &lzfse_chunks);
+        let lc = DmgContainer::open(ArchiveSource::from_bytes("lbomb.dmg", l_dmg)).unwrap();
+        let err = lc.verify_all(None).unwrap_err();
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("decompression bomb")),
+            "expected pre-guard LZFSE ratio rejection before codec decode, got {err:?}"
+        );
+
+        // High entry_id (> u32::MAX) must return EntryNotFound without 32-bit wraparound.
+        let bad_id = u64::from(u32::MAX) + 1;
+        assert!(matches!(
+            c.read_entry_bytes(bad_id, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(bad_id, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::EntryNotFound(_))
         ));
     }
 }

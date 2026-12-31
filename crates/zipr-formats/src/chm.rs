@@ -33,6 +33,7 @@ const MAX_RESET_ENTRIES: usize = 262_144;
 const MAX_UNCOMPRESSED_SECTION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_SCRATCH_BYTES: usize = 1024 * 1024;
+const LZX_FRAME_SIZE: usize = 32_768;
 
 const CTRL_DATA_PATH: &str = "::DataSpace/Storage/MSCompressed/ControlData";
 const CONTENT_PATH: &str = "::DataSpace/Storage/MSCompressed/Content";
@@ -83,9 +84,20 @@ impl ChmContainer {
         })
     }
 
-    fn decode_reset_frame(&self, info: &MsCompressedInfo, frame_idx: usize) -> Result<Arc<Vec<u8>>> {
-        if let Ok(guard) = self.frame_cache.lock()
-            && let Some((cached_idx, ref data)) = *guard
+    #[allow(clippy::too_many_arguments)]
+    fn decode_reset_frame(
+        &self,
+        info: &MsCompressedInfo,
+        frame_idx: usize,
+        min_needed: usize,
+        allow_full_cache: bool,
+        entry_name: &str,
+        packed_size: u64,
+        written: u64,
+        guard: &BombGuard,
+    ) -> Result<Arc<Vec<u8>>> {
+        if let Ok(guard_lock) = self.frame_cache.lock()
+            && let Some((cached_idx, ref data)) = *guard_lock
             && cached_idx == frame_idx
         {
             return Ok(Arc::clone(data));
@@ -95,22 +107,36 @@ impl ChmContainer {
         let content_start = self
             .data_offset
             .checked_add(info.content_offset)
-            .ok_or_else(|| ZiprError::CorruptHeader("CHM compressed content offset overflow".into()))?;
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader("CHM compressed content offset overflow".into())
+            })?;
         let content_end = content_start
             .checked_add(info.content_length)
-            .ok_or_else(|| ZiprError::CorruptHeader("CHM compressed content end overflow".into()))?;
+            .ok_or_else(|| {
+                ZiprError::CorruptHeader("CHM compressed content end overflow".into())
+            })?;
+        let content_start_idx = usize::try_from(content_start).map_err(|_| {
+            ZiprError::CorruptHeader("CHM compressed content offset overflow".into())
+        })?;
+        let content_end_idx = usize::try_from(content_end).map_err(|_| {
+            ZiprError::CorruptHeader("CHM compressed content end overflow".into())
+        })?;
         let content = bytes
-            .get(content_start as usize..content_end as usize)
+            .get(content_start_idx..content_end_idx)
             .ok_or_else(|| ZiprError::CorruptHeader("CHM compressed content truncated".into()))?;
 
-        let frame_comp_start = *info.reset_offsets.get(frame_idx).ok_or_else(|| {
-            ZiprError::CorruptHeader(format!("CHM reset frame {frame_idx} out of bounds"))
-        })? as usize;
-        let frame_comp_end = info
-            .reset_offsets
-            .get(frame_idx + 1)
-            .map(|&v| v as usize)
-            .unwrap_or(content.len());
+        let frame_comp_start = usize::try_from(*info.reset_offsets.get(frame_idx).ok_or_else(
+            || ZiprError::CorruptHeader(format!("CHM reset frame {frame_idx} out of bounds")),
+        )?)
+        .map_err(|_| ZiprError::CorruptHeader("CHM reset frame start overflow".into()))?;
+        let frame_comp_end = match frame_idx
+            .checked_add(1)
+            .and_then(|i| info.reset_offsets.get(i))
+        {
+            Some(&v) => usize::try_from(v)
+                .map_err(|_| ZiprError::CorruptHeader("CHM reset frame end overflow".into()))?,
+            None => content.len(),
+        };
         let frame_in = content
             .get(frame_comp_start..frame_comp_end)
             .ok_or_else(|| ZiprError::CorruptHeader("CHM reset frame slice out of bounds".into()))?;
@@ -119,27 +145,70 @@ impl ChmContainer {
             .checked_mul(info.block_len)
             .ok_or_else(|| ZiprError::CorruptHeader("CHM logical frame offset overflow".into()))?;
         let remaining_uncomp = info.uncompressed_len.saturating_sub(logical_start);
-        let expected_len = remaining_uncomp.min(info.block_len);
-        if expected_len > MAX_IN_MEMORY_BYTES as u64 {
-            return Err(ZiprError::Codec {
-                codec: "CHM/LZXC".into(),
-                message: format!("CHM reset frame ({expected_len} bytes) exceeds safety limit"),
-            });
-        }
+        let full_expected_u64 = remaining_uncomp.min(info.block_len);
+        let full_expected_len = usize::try_from(full_expected_u64).unwrap_or(usize::MAX);
+
+        // Align partial decodes up to an LZX 32 KiB frame boundary so LZ77 matches and Intel E8
+        // call translation are never split across decode boundaries.
+        let aligned_needed = min_needed
+            .div_ceil(LZX_FRAME_SIZE)
+            .saturating_mul(LZX_FRAME_SIZE)
+            .min(full_expected_len);
+
+        let limits = guard.limits();
+        let frame_comp_len = frame_in.len().max(1) as u64;
+        let check_target_allowed = |target: usize| -> Result<()> {
+            if target > MAX_IN_MEMORY_BYTES {
+                return Err(ZiprError::Codec {
+                    codec: "CHM/LZXC".into(),
+                    message: format!("CHM reset frame ({target} bytes) exceeds safety limit"),
+                });
+            }
+            let target_u64 = target as u64;
+            if let Some(max_total) = limits.max_total_bytes
+                && written.saturating_add(target_u64) > max_total
+            {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "extraction bomb limit exceeded: total bytes {} > max {max_total}",
+                    written.saturating_add(target_u64)
+                )));
+            }
+            guard.check_ratio(entry_name, target_u64, frame_comp_len)?;
+            guard.check_ratio(
+                entry_name,
+                written.saturating_add(target_u64),
+                packed_size.max(frame_comp_len),
+            )?;
+            Ok(())
+        };
+
+        let decode_len = if allow_full_cache
+            && full_expected_len <= MAX_IN_MEMORY_BYTES
+            && check_target_allowed(full_expected_len).is_ok()
+        {
+            full_expected_len
+        } else {
+            check_target_allowed(aligned_needed)?;
+            aligned_needed
+        };
 
         let mut dec = LzxDecoder::new(info.window_bits, Some(info.reset_interval))?;
-        let decoded = Arc::new(dec.decompress(frame_in, expected_len as usize)?);
-        if let Ok(mut guard) = self.frame_cache.lock() {
-            *guard = Some((frame_idx, Arc::clone(&decoded)));
+        let decoded = Arc::new(dec.decompress(frame_in, decode_len)?);
+        if decode_len == full_expected_len
+            && let Ok(mut guard_lock) = self.frame_cache.lock()
+        {
+            *guard_lock = Some((frame_idx, Arc::clone(&decoded)));
         }
         Ok(decoded)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_span(
         &self,
         span: &ChmSpan,
         entry_name: &str,
         packed_size: u64,
+        max_output: Option<u64>,
         out: &mut dyn Write,
         guard: &BombGuard,
         cancel: &AtomicBool,
@@ -147,7 +216,8 @@ impl ChmContainer {
         if cancel.load(Ordering::Relaxed) {
             return Err(ZiprError::Cancelled);
         }
-        if span.length == 0 {
+        let target_len = max_output.map_or(span.length, |m| span.length.min(m));
+        if target_len == 0 {
             return Ok(0);
         }
 
@@ -162,10 +232,15 @@ impl ChmContainer {
                 let end_u64 = start_u64
                     .checked_add(span.length)
                     .ok_or_else(|| ZiprError::CorruptHeader("CHM section 0 end overflow".into()))?;
-                let slice = bytes
-                    .get(start_u64 as usize..end_u64 as usize)
+                let start = usize::try_from(start_u64)
+                    .map_err(|_| ZiprError::CorruptHeader("CHM section 0 offset overflow".into()))?;
+                let end = usize::try_from(end_u64)
+                    .map_err(|_| ZiprError::CorruptHeader("CHM section 0 end overflow".into()))?;
+                let full_slice = bytes
+                    .get(start..end)
                     .ok_or_else(|| ZiprError::CorruptHeader("CHM section 0 entry truncated".into()))?;
-                for chunk in slice.chunks(STREAM_SCRATCH_BYTES) {
+                let take_len = usize::try_from(target_len).unwrap_or(full_slice.len()).min(full_slice.len());
+                for chunk in full_slice[..take_len].chunks(STREAM_SCRATCH_BYTES) {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
@@ -197,21 +272,39 @@ impl ChmContainer {
                     ));
                 }
 
+                let allow_full_cache = max_output.is_none();
                 let mut cur = span.offset;
-                let mut left = span.length;
+                let mut left = target_len;
                 while left > 0 {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
-                    let frame_idx = (cur / info.block_len) as usize;
-                    let intra = (cur % info.block_len) as usize;
-                    let frame = self.decode_reset_frame(info, frame_idx)?;
+                    let frame_idx = usize::try_from(cur / info.block_len)
+                        .map_err(|_| ZiprError::CorruptHeader("CHM reset frame index overflow".into()))?;
+                    let intra = usize::try_from(cur % info.block_len).map_err(|_| {
+                        ZiprError::CorruptHeader("CHM reset frame intra offset overflow".into())
+                    })?;
+                    let frame_left = info.block_len.saturating_sub(intra as u64);
+                    let need = usize::try_from(left.min(frame_left)).unwrap_or(usize::MAX);
+                    let min_needed = intra.checked_add(need).ok_or_else(|| {
+                        ZiprError::CorruptHeader("CHM frame read offset overflow".into())
+                    })?;
+                    let frame = self.decode_reset_frame(
+                        info,
+                        frame_idx,
+                        min_needed,
+                        allow_full_cache,
+                        entry_name,
+                        packed_size,
+                        written,
+                        guard,
+                    )?;
                     if intra >= frame.len() {
                         return Err(ZiprError::CorruptHeader(
                             "CHM decoded LZXC frame shorter than entry offset".into(),
                         ));
                     }
-                    let take = (left as usize).min(frame.len() - intra);
+                    let take = usize::try_from(left).unwrap_or(usize::MAX).min(frame.len() - intra);
                     let slice = &frame[intra..intra + take];
                     for chunk in slice.chunks(STREAM_SCRATCH_BYTES) {
                         if cancel.load(Ordering::Relaxed) {
@@ -256,12 +349,16 @@ impl ArchiveContainer for ChmContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let span = self
             .spans
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         if entry.is_dir {
             return Ok(Vec::new());
         }
@@ -294,16 +391,29 @@ impl ArchiveContainer for ChmContainer {
             }
         }
 
+        let cap_usize = usize::try_from(cap_u64).map_err(|_| ZiprError::Codec {
+            codec: "CHM".into(),
+            message: "CHM entry buffer size overflow".into(),
+        })?;
+        let stream_cap = max_bytes.and_then(|m| ((m as u64) < span.length).then_some(m as u64));
         let mut sink = LimitedVec {
-            buf: Vec::with_capacity((cap_u64 as usize).min(1024 * 1024)),
-            cap: cap_u64 as usize,
+            buf: Vec::with_capacity(cap_usize.min(1024 * 1024)),
+            cap: cap_usize,
         };
         let guard = BombGuard::new(BombLimits {
             max_compression_ratio: None,
             ..Default::default()
         });
         let cancel = AtomicBool::new(false);
-        self.stream_span(span, &entry.path, entry.packed_size, &mut sink, &guard, &cancel)?;
+        self.stream_span(
+            span,
+            &entry.path,
+            entry.packed_size,
+            stream_cap,
+            &mut sink,
+            &guard,
+            &cancel,
+        )?;
         Ok(sink.buf)
     }
 
@@ -315,12 +425,16 @@ impl ArchiveContainer for ChmContainer {
         cancel_flag: Option<&AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let span = self
             .spans
             .get(idx)
             .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = &self.entries[idx];
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
         if entry.is_dir {
             return Ok(0);
         }
@@ -331,7 +445,7 @@ impl ArchiveContainer for ChmContainer {
         }
         let guard = BombGuard::new(*limits);
         guard.record_file()?;
-        self.stream_span(span, &entry.path, entry.packed_size, out, &guard, cancel)
+        self.stream_span(span, &entry.path, entry.packed_size, None, out, &guard, cancel)
     }
 
     fn verify_all(&self, _password: Option<&str>) -> Result<(u64, u64)> {
@@ -345,7 +459,15 @@ impl ArchiveContainer for ChmContainer {
             }
             if let Some(span) = self.spans.get(idx) {
                 guard.record_file()?;
-                let n = self.stream_span(span, &entry.path, entry.packed_size, &mut io::sink(), &guard, &cancel)?;
+                let n = self.stream_span(
+                    span,
+                    &entry.path,
+                    entry.packed_size,
+                    None,
+                    &mut io::sink(),
+                    &guard,
+                    &cancel,
+                )?;
                 files += 1;
                 total = total.checked_add(n).ok_or_else(|| ZiprError::Codec {
                     codec: "CHM".into(),
@@ -377,7 +499,8 @@ impl ArchiveContainer for ChmContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let span = self
                 .spans
                 .get(idx)
@@ -407,6 +530,7 @@ impl ArchiveContainer for ChmContainer {
                     span,
                     &entry.path,
                     entry.packed_size,
+                    None,
                     &mut writer,
                     &bomb_guard,
                     &options.cancel_flag,
@@ -539,7 +663,11 @@ fn parse_chm(bytes: &[u8]) -> Result<(u64, Vec<VfsEntry>, Vec<ChmSpan>, Option<M
         return Err(ZiprError::CorruptHeader("CHM data_offset past EOF".into()));
     }
 
-    let dir = &bytes[dir_offset as usize..dir_end as usize];
+    let dir_start = usize::try_from(dir_offset)
+        .map_err(|_| ZiprError::CorruptHeader("CHM directory offset overflow".into()))?;
+    let dir_end_idx = usize::try_from(dir_end)
+        .map_err(|_| ZiprError::CorruptHeader("CHM directory end overflow".into()))?;
+    let dir = &bytes[dir_start..dir_end_idx];
     if dir.len() < ITSP_MIN_LEN || &dir[0..4] != ITSP_MAGIC {
         return Err(ZiprError::CorruptHeader("missing CHM ITSP directory header".into()));
     }
@@ -575,11 +703,20 @@ fn parse_chm(bytes: &[u8]) -> Result<(u64, Vec<VfsEntry>, Vec<ChmSpan>, Option<M
 
     while cur_chunk_i >= 0 {
         let cur_chunk = cur_chunk_i as u32;
-        if !visited.insert(cur_chunk) || visited.len() > num_chunks.max(1) {
-            break;
+        if !visited.insert(cur_chunk) {
+            return Err(ZiprError::CorruptHeader(format!(
+                "CHM PMGL directory cycle detected at chunk {cur_chunk}"
+            )));
         }
+        if visited.len() > num_chunks.max(1) {
+            return Err(ZiprError::CorruptHeader(format!(
+                "CHM PMGL directory chain exceeds declared chunk count ({num_chunks})"
+            )));
+        }
+        let chunk_idx = usize::try_from(cur_chunk)
+            .map_err(|_| ZiprError::CorruptHeader("CHM PMGL chunk index overflow".into()))?;
         let c_off = chunks_base
-            .checked_add((cur_chunk as usize).checked_mul(chunk_size).ok_or_else(|| {
+            .checked_add(chunk_idx.checked_mul(chunk_size).ok_or_else(|| {
                 ZiprError::CorruptHeader("CHM PMGL chunk offset overflow".into())
             })?)
             .ok_or_else(|| ZiprError::CorruptHeader("CHM PMGL offset overflow".into()))?;
@@ -705,8 +842,12 @@ fn parse_mscompressed(
         let end = start
             .checked_add(sp.length)
             .ok_or_else(|| ZiprError::CorruptHeader(format!("CHM {label} end overflow")))?;
+        let start_idx = usize::try_from(start)
+            .map_err(|_| ZiprError::CorruptHeader(format!("CHM {label} offset overflow")))?;
+        let end_idx = usize::try_from(end)
+            .map_err(|_| ZiprError::CorruptHeader(format!("CHM {label} end overflow")))?;
         bytes
-            .get(start as usize..end as usize)
+            .get(start_idx..end_idx)
             .ok_or_else(|| ZiprError::CorruptHeader(format!("CHM {label} truncated")))
     };
 
@@ -1105,5 +1246,178 @@ mod tests {
             matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("overflow")),
             "expected CHM encint overflow error, got {err:?}"
         );
+    }
+
+    fn build_chm_with_mscompressed(
+        block_len: u64,
+        uncomp_len: u64,
+        reset_offsets: &[u64],
+        content: &[u8],
+        entry_len: u64,
+    ) -> Vec<u8> {
+        let mut ctrl = Vec::new();
+        ctrl.extend_from_slice(&6u32.to_le_bytes());
+        ctrl.extend_from_slice(LZXC_MAGIC);
+        ctrl.extend_from_slice(&2u32.to_le_bytes()); // ver 2
+        ctrl.extend_from_slice(&2u32.to_le_bytes()); // 64 KiB reset interval
+        ctrl.extend_from_slice(&2u32.to_le_bytes()); // 64 KiB window
+        ctrl.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut rt = Vec::new();
+        rt.extend_from_slice(&2u32.to_le_bytes());
+        rt.extend_from_slice(&(reset_offsets.len() as u32).to_le_bytes());
+        rt.extend_from_slice(&8u32.to_le_bytes());
+        rt.extend_from_slice(&40u32.to_le_bytes());
+        rt.extend_from_slice(&uncomp_len.to_le_bytes());
+        rt.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        rt.extend_from_slice(&block_len.to_le_bytes());
+        for &off in reset_offsets {
+            rt.extend_from_slice(&off.to_le_bytes());
+        }
+
+        let span_info = uncomp_len.to_le_bytes().to_vec();
+        let mut sec0 = Vec::new();
+        let ctrl_off = sec0.len() as u64;
+        sec0.extend_from_slice(&ctrl);
+        let rt_off = sec0.len() as u64;
+        sec0.extend_from_slice(&rt);
+        let si_off = sec0.len() as u64;
+        sec0.extend_from_slice(&span_info);
+        let content_off = sec0.len() as u64;
+        sec0.extend_from_slice(content);
+
+        let dir_entries = [
+            (CTRL_DATA_PATH, 0, ctrl_off, ctrl.len() as u64),
+            (RESET_TABLE_PATH, 0, rt_off, rt.len() as u64),
+            (SPAN_INFO_PATH, 0, si_off, span_info.len() as u64),
+            (CONTENT_PATH, 0, content_off, content.len() as u64),
+            ("/payload.bin", 1, 0, entry_len),
+        ];
+        build_synthetic_chm(3, &dir_entries, &sec0)
+    }
+
+    #[test]
+    fn chm_rejects_pmgl_cycle_and_chunk_count_overflow() {
+        let build_pmgl = |next_chunk: i32| -> Vec<u8> {
+            let chunk_size = 4096usize;
+            let mut pmgl = vec![0u8; chunk_size];
+            let mut body = Vec::new();
+            let name = "/a.txt";
+            write_encint(&mut body, name.len() as u64);
+            body.extend_from_slice(name.as_bytes());
+            write_encint(&mut body, 0);
+            write_encint(&mut body, 0);
+            write_encint(&mut body, 4);
+            let free_space = chunk_size - PMGL_HEADER_LEN - body.len();
+            pmgl[0..4].copy_from_slice(PMGL_MAGIC);
+            pmgl[4..8].copy_from_slice(&(free_space as u32).to_le_bytes());
+            pmgl[0x0C..0x10].copy_from_slice(&(-1i32).to_le_bytes());
+            pmgl[0x10..0x14].copy_from_slice(&next_chunk.to_le_bytes());
+            pmgl[PMGL_HEADER_LEN..PMGL_HEADER_LEN + body.len()].copy_from_slice(&body);
+            pmgl
+        };
+
+        let wrap_itsf = |num_chunks: u32, pmgl_bytes: &[u8]| -> Vec<u8> {
+            let mut itsp = vec![0u8; ITSP_MIN_LEN];
+            itsp[0..4].copy_from_slice(ITSP_MAGIC);
+            itsp[4..8].copy_from_slice(&1u32.to_le_bytes());
+            itsp[8..12].copy_from_slice(&(ITSP_MIN_LEN as u32).to_le_bytes());
+            itsp[0x10..0x14].copy_from_slice(&4096u32.to_le_bytes());
+            itsp[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+            itsp[0x1C..0x20].copy_from_slice(&(-1i32).to_le_bytes());
+            itsp[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+            itsp[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+            itsp[0x2C..0x30].copy_from_slice(&num_chunks.to_le_bytes());
+
+            let hdr_len = ITSF_V3_MIN_LEN;
+            let dir_offset = hdr_len as u64;
+            let dir_len = (itsp.len() + pmgl_bytes.len()) as u64;
+            let data_offset = dir_offset + dir_len;
+
+            let mut chm = vec![0u8; hdr_len];
+            chm[0..4].copy_from_slice(ITSF_MAGIC);
+            chm[4..8].copy_from_slice(&3u32.to_le_bytes());
+            chm[8..12].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+            chm[0x48..0x50].copy_from_slice(&dir_offset.to_le_bytes());
+            chm[0x50..0x58].copy_from_slice(&dir_len.to_le_bytes());
+            chm[0x58..0x60].copy_from_slice(&data_offset.to_le_bytes());
+            chm.extend_from_slice(&itsp);
+            chm.extend_from_slice(pmgl_bytes);
+            chm
+        };
+
+        // Self-cycle on chunk 0 must return CorruptHeader instead of silently breaking.
+        let cycle_chm = wrap_itsf(1, &build_pmgl(0));
+        let err = ChmContainer::open(ArchiveSource::from_bytes("cycle.chm", cycle_chm))
+            .err()
+            .expect("PMGL cycle must fail");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("cycle")),
+            "expected cycle error, got {err:?}"
+        );
+
+        // Chain length exceeding declared num_chunks must return CorruptHeader.
+        let mut two_chunks = build_pmgl(1);
+        two_chunks.extend_from_slice(&build_pmgl(-1));
+        let short_count_chm = wrap_itsf(1, &two_chunks);
+        let err = ChmContainer::open(ArchiveSource::from_bytes("short_cnt.chm", short_count_chm))
+            .err()
+            .expect("PMGL chain exceeding num_chunks must fail");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("chunk count")),
+            "expected chunk count error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn chm_pre_guard_rejects_bomb_and_truncates_preview_early() {
+        // Single 64 KiB reset frame: first 32 KiB valid uncompressed, second 32 KiB corrupt.
+        let first_half = vec![0xABu8; LZX_FRAME_SIZE];
+        let mut content = encode_lzx_uncompressed_frame(&first_half);
+        content.extend_from_slice(&[0xFFu8; 16]);
+        let chm = build_chm_with_mscompressed(65_536, 65_536, &[0], &content, 65_536);
+        let c = ChmContainer::open(ArchiveSource::from_bytes("partial.chm", chm)).unwrap();
+
+        // Preview read stops after the first 32 KiB LZX frame and skips corrupt tail.
+        assert_eq!(c.read_entry_bytes(0, None, Some(16)).unwrap(), vec![0xABu8; 16]);
+        // Partial decode must not pollute cache; full verification still fails on corrupt tail.
+        assert!(matches!(c.verify_all(None), Err(ZiprError::Codec { .. })));
+
+        // Claimed 64 MiB frame from 16 garbage bytes must fail BombGuard before LzxDecoder runs.
+        let bomb_size = 64 * 1024 * 1024u64;
+        let bomb_chm = build_chm_with_mscompressed(bomb_size, bomb_size, &[0], &[0xFFu8; 16], bomb_size);
+        let c_bomb = ChmContainer::open(ArchiveSource::from_bytes("bomb.chm", bomb_chm)).unwrap();
+        let err = c_bomb.verify_all(None).unwrap_err();
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("decompression bomb")),
+            "expected pre-guard ratio rejection before codec decode, got {err:?}"
+        );
+        let limit = BombLimits {
+            max_total_bytes: Some(1024),
+            max_compression_ratio: None,
+            ..Default::default()
+        };
+        let err = c_bomb
+            .write_entry_to(0, None, &limit, None, &mut io::sink())
+            .unwrap_err();
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("bomb limit exceeded")),
+            "expected pre-guard byte limit rejection before codec decode, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn chm_rejects_high_entry_id_without_truncating() {
+        let chm = build_synthetic_chm(2, &[("/a.txt", 0, 0, 4)], b"test");
+        let c = ChmContainer::open(ArchiveSource::from_bytes("ids.chm", chm)).unwrap();
+        let bad_id = u64::from(u32::MAX) + 1;
+        assert!(matches!(
+            c.read_entry_bytes(bad_id, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(bad_id, None, &BombLimits::default(), None, &mut io::sink()),
+            Err(ZiprError::EntryNotFound(_))
+        ));
     }
 }

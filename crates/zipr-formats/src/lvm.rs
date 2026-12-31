@@ -21,7 +21,10 @@ const LVM2_INITIAL_CRC: u32 = 0xF597_A6CF;
 const LVM2_SECTOR_SIZE: u64 = 512;
 const LVM2_MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const LVM2_MAX_VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_LVM_METADATA_DEPTH: usize = 16;
+const MAX_LVM_LVS: usize = 4_096;
 const MAX_LVM_STRIPES: usize = 1024;
+const MAX_TOTAL_RUNS: usize = 262_144;
 const MAX_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -154,7 +157,7 @@ impl<'a> LvmParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<LvmValue> {
-        if depth > 16 {
+        if depth > MAX_LVM_METADATA_DEPTH {
             return Err(ZiprError::CorruptHeader(
                 "LVM2 metadata nesting too deep".into(),
             ));
@@ -186,7 +189,11 @@ impl<'a> LvmParser<'a> {
                     self.pos += 1;
                 }
                 let num_str = &self.src[start..self.pos];
-                let v = num_str.parse::<u64>().unwrap_or(0);
+                let v = num_str.parse::<u64>().map_err(|_| {
+                    ZiprError::CorruptHeader(format!(
+                        "LVM2 metadata invalid unsigned integer '{num_str}'"
+                    ))
+                })?;
                 Ok(LvmValue::Int(v))
             }
             _ => {
@@ -197,6 +204,11 @@ impl<'a> LvmParser<'a> {
     }
 
     fn parse_block(&mut self, depth: usize) -> Result<BTreeMap<String, LvmValue>> {
+        if depth > MAX_LVM_METADATA_DEPTH {
+            return Err(ZiprError::CorruptHeader(
+                "LVM2 metadata nesting too deep".into(),
+            ));
+        }
         if self.peek() != Some(b'{') {
             return Err(ZiprError::CorruptHeader(
                 "LVM2 metadata expected '{'".into(),
@@ -460,14 +472,21 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
 
     let mut used_paths = HashSet::new();
     used_paths.insert("lvm_metadata.txt".to_string());
+    let mut total_lvs = 0usize;
+    let mut total_runs = 0usize;
 
     for (vg_raw, vg_val) in &root {
         let Some(vg) = vg_val.as_block() else {
             continue;
         };
-        let Some(extent_size_sec) = vg.get("extent_size").and_then(LvmValue::as_int) else {
+        let Some(extent_size_val) = vg.get("extent_size") else {
             continue;
         };
+        let extent_size_sec = extent_size_val.as_int().ok_or_else(|| {
+            ZiprError::CorruptHeader(format!(
+                "LVM2 VG '{vg_raw}' extent_size must be an integer"
+            ))
+        })?;
         if extent_size_sec == 0 {
             return Err(ZiprError::CorruptHeader(
                 "LVM2 extent_size must be non-zero".into(),
@@ -480,12 +499,33 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
         let mut pv_starts: HashMap<String, u64> = HashMap::new();
         if let Some(pvs) = vg.get("physical_volumes").and_then(LvmValue::as_block) {
             for (pv_name, pv_val) in pvs {
-                let pe_start_bytes = pv_val
-                    .as_block()
-                    .and_then(|b| b.get("pe_start"))
-                    .and_then(LvmValue::as_int)
-                    .and_then(|s| s.checked_mul(LVM2_SECTOR_SIZE))
-                    .unwrap_or(default_data_start);
+                let pv_block = pv_val.as_block().ok_or_else(|| {
+                    ZiprError::CorruptHeader(format!(
+                        "LVM2 physical volume '{pv_name}' must be a block"
+                    ))
+                })?;
+                let pe_start_bytes = match pv_block.get("pe_start") {
+                    Some(v) => {
+                        let pe_start_sec = v.as_int().ok_or_else(|| {
+                            ZiprError::CorruptHeader(format!(
+                                "LVM2 physical volume '{pv_name}' pe_start must be an integer"
+                            ))
+                        })?;
+                        pe_start_sec.checked_mul(LVM2_SECTOR_SIZE).ok_or_else(|| {
+                            ZiprError::CorruptHeader(format!(
+                                "LVM2 physical volume '{pv_name}' pe_start overflow"
+                            ))
+                        })?
+                    }
+                    None => {
+                        if default_data_start == 0 {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "LVM2 physical volume '{pv_name}' missing pe_start"
+                            )));
+                        }
+                        default_data_start
+                    }
+                };
                 pv_starts.insert(pv_name.clone(), pe_start_bytes);
             }
         }
@@ -496,6 +536,12 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
         let vg_name = sanitize_seg(vg_raw, "vg");
 
         for (lv_raw, lv_val) in lvs {
+            total_lvs = total_lvs.saturating_add(1);
+            if total_lvs > MAX_LVM_LVS {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "LVM2 logical volume count exceeds limit ({MAX_LVM_LVS})"
+                )));
+            }
             let Some(lv) = lv_val.as_block() else {
                 continue;
             };
@@ -504,6 +550,11 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                 if k.starts_with("segment")
                     && let Some(seg) = v.as_block()
                 {
+                    if segs.len() >= MAX_TOTAL_RUNS {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "LVM2 segment count exceeds limit ({MAX_TOTAL_RUNS})"
+                        )));
+                    }
                     let start_ext = seg
                         .get("start_extent")
                         .and_then(LvmValue::as_int)
@@ -550,12 +601,26 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                     )));
                 }
 
-                let seg_type = seg.get("type").and_then(LvmValue::as_str).unwrap_or("striped");
+                let seg_type = match seg.get("type") {
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 segment type in {vg_raw}/{lv_raw} must be a string"
+                        ))
+                    })?,
+                    None => "striped",
+                };
                 if seg_type != "striped" {
                     supported = false;
                     break;
                 }
-                let stripe_count_u64 = seg.get("stripe_count").and_then(LvmValue::as_int).unwrap_or(1);
+                let stripe_count_u64 = match seg.get("stripe_count") {
+                    Some(v) => v.as_int().ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 segment stripe_count in {vg_raw}/{lv_raw} must be an integer"
+                        ))
+                    })?,
+                    None => 1,
+                };
                 if stripe_count_u64 == 0 {
                     supported = false;
                     break;
@@ -573,18 +638,40 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                 let expected_stripes_len = stripe_count.checked_mul(2).ok_or_else(|| {
                     ZiprError::CorruptHeader("LVM2 stripe_count overflow".into())
                 })?;
-                let Some(stripes) = seg.get("stripes").and_then(LvmValue::as_array) else {
-                    supported = false;
-                    break;
-                };
+                let stripes = seg
+                    .get("stripes")
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 striped segment {vg_raw}/{lv_raw} missing stripes"
+                        ))
+                    })?
+                    .as_array()
+                    .ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 striped segment {vg_raw}/{lv_raw} stripes must be an array"
+                        ))
+                    })?;
                 if stripes.len() != expected_stripes_len {
                     supported = false;
                     break;
                 }
 
                 if stripe_count == 1 {
-                    let pv_name = stripes[0].as_str().unwrap_or("");
-                    let start_pe = stripes[1].as_int().unwrap_or(0);
+                    let pv_name = stripes[0].as_str().ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 segment stripe PV name in {vg_raw}/{lv_raw} must be a string"
+                        ))
+                    })?;
+                    if pv_name.is_empty() {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "LVM2 segment stripe PV name in {vg_raw}/{lv_raw} must not be empty"
+                        )));
+                    }
+                    let start_pe = stripes[1].as_int().ok_or_else(|| {
+                        ZiprError::CorruptHeader(format!(
+                            "LVM2 segment stripe start_pe in {vg_raw}/{lv_raw} must be an integer"
+                        ))
+                    })?;
                     let Some(&pv_base) = pv_starts.get(pv_name) else {
                         supported = false;
                         break;
@@ -593,13 +680,25 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                         .checked_add(start_pe.checked_mul(pe_bytes).ok_or_else(|| {
                             ZiprError::CorruptHeader("LVM2 PE offset overflow".into())
                         })?)
-                        .ok_or_else(|| ZiprError::CorruptHeader("LVM2 physical offset overflow".into()))?;
+                        .ok_or_else(|| {
+                            ZiprError::CorruptHeader("LVM2 physical offset overflow".into())
+                        })?;
                     let byte_end = byte_offset
                         .checked_add(seg_bytes)
-                        .ok_or_else(|| ZiprError::CorruptHeader("LVM2 physical end overflow".into()))?;
+                        .ok_or_else(|| {
+                            ZiprError::CorruptHeader("LVM2 physical end overflow".into())
+                        })?;
                     if byte_end > bytes.len() as u64 {
                         return Err(ZiprError::CorruptHeader(format!(
                             "LVM2 linear segment for {vg_raw}/{lv_raw} extends beyond image"
+                        )));
+                    }
+                    total_runs = total_runs.checked_add(1).ok_or_else(|| {
+                        ZiprError::CorruptHeader("LVM2 segment run count overflow".into())
+                    })?;
+                    if total_runs > MAX_TOTAL_RUNS {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "LVM2 segment run count exceeds limit ({MAX_TOTAL_RUNS})"
                         )));
                     }
                     runs.push(LvmSegmentRun {
@@ -607,21 +706,40 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                         byte_len: seg_bytes,
                     });
                 } else {
-                    let stripe_size_sec = seg
-                        .get("stripe_size")
-                        .and_then(LvmValue::as_int)
-                        .unwrap_or(extent_size_sec);
+                    let stripe_size_sec = match seg.get("stripe_size") {
+                        Some(v) => v.as_int().ok_or_else(|| {
+                            ZiprError::CorruptHeader(format!(
+                                "LVM2 segment stripe_size in {vg_raw}/{lv_raw} must be an integer"
+                            ))
+                        })?,
+                        None => extent_size_sec,
+                    };
                     let stripe_bytes = stripe_size_sec
                         .checked_mul(LVM2_SECTOR_SIZE)
-                        .ok_or_else(|| ZiprError::CorruptHeader("LVM2 stripe_size overflow".into()))?;
+                        .ok_or_else(|| {
+                            ZiprError::CorruptHeader("LVM2 stripe_size overflow".into())
+                        })?;
                     if stripe_bytes == 0 {
                         supported = false;
                         break;
                     }
                     let mut stripe_bases = Vec::with_capacity(stripe_count);
                     for si in 0..stripe_count {
-                        let pv_name = stripes[si * 2].as_str().unwrap_or("");
-                        let start_pe = stripes[si * 2 + 1].as_int().unwrap_or(0);
+                        let pv_name = stripes[si * 2].as_str().ok_or_else(|| {
+                            ZiprError::CorruptHeader(format!(
+                                "LVM2 segment stripe PV name in {vg_raw}/{lv_raw} must be a string"
+                            ))
+                        })?;
+                        if pv_name.is_empty() {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "LVM2 segment stripe PV name in {vg_raw}/{lv_raw} must not be empty"
+                            )));
+                        }
+                        let start_pe = stripes[si * 2 + 1].as_int().ok_or_else(|| {
+                            ZiprError::CorruptHeader(format!(
+                                "LVM2 segment stripe start_pe in {vg_raw}/{lv_raw} must be an integer"
+                            ))
+                        })?;
                         let Some(&pv_base) = pv_starts.get(pv_name) else {
                             supported = false;
                             break;
@@ -630,7 +748,9 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                             .checked_add(start_pe.checked_mul(pe_bytes).ok_or_else(|| {
                                 ZiprError::CorruptHeader("LVM2 stripe PE overflow".into())
                             })?)
-                            .ok_or_else(|| ZiprError::CorruptHeader("LVM2 stripe base overflow".into()))?;
+                            .ok_or_else(|| {
+                                ZiprError::CorruptHeader("LVM2 stripe base overflow".into())
+                            })?;
                         stripe_bases.push(base);
                     }
                     if !supported {
@@ -639,20 +759,34 @@ fn parse_lvm(bytes: &[u8]) -> Result<(Vec<VfsEntry>, Vec<LvmEntryBacking>)> {
                     let mut remaining = seg_bytes;
                     let mut chunk_idx = 0u64;
                     while remaining > 0 {
-                        let si = (chunk_idx % stripe_count_u64) as usize;
+                        let si = usize::try_from(chunk_idx % stripe_count_u64).map_err(|_| {
+                            ZiprError::CorruptHeader("LVM2 stripe index overflow".into())
+                        })?;
                         let row = chunk_idx / stripe_count_u64;
                         let take = remaining.min(stripe_bytes);
                         let byte_offset = stripe_bases[si]
                             .checked_add(row.checked_mul(stripe_bytes).ok_or_else(|| {
                                 ZiprError::CorruptHeader("LVM2 stripe row overflow".into())
                             })?)
-                            .ok_or_else(|| ZiprError::CorruptHeader("LVM2 stripe off overflow".into()))?;
+                            .ok_or_else(|| {
+                                ZiprError::CorruptHeader("LVM2 stripe off overflow".into())
+                            })?;
                         let byte_end = byte_offset
                             .checked_add(take)
-                            .ok_or_else(|| ZiprError::CorruptHeader("LVM2 stripe end overflow".into()))?;
+                            .ok_or_else(|| {
+                                ZiprError::CorruptHeader("LVM2 stripe end overflow".into())
+                            })?;
                         if byte_end > bytes.len() as u64 {
                             return Err(ZiprError::CorruptHeader(format!(
                                 "LVM2 striped segment for {vg_raw}/{lv_raw} extends beyond image"
+                            )));
+                        }
+                        total_runs = total_runs.checked_add(1).ok_or_else(|| {
+                            ZiprError::CorruptHeader("LVM2 segment run count overflow".into())
+                        })?;
+                        if total_runs > MAX_TOTAL_RUNS {
+                            return Err(ZiprError::CorruptHeader(format!(
+                                "LVM2 segment run count exceeds limit ({MAX_TOTAL_RUNS})"
                             )));
                         }
                         runs.push(LvmSegmentRun {
@@ -906,7 +1040,12 @@ impl ArchiveContainer for LvmContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let backing = &self.backings[entry.id as usize];
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
+            let backing = self
+                .backings
+                .get(idx)
+                .ok_or_else(|| ZiprError::EntryNotFound(entry.id.to_string()))?;
             #[cfg_attr(not(unix), allow(unused_variables))]
             let Some(opened) = open_target_for_policy_checked(target_ref, options.conflict, None)?
             else {
@@ -1200,5 +1339,187 @@ mod tests {
         let c = LvmContainer::open(ArchiveSource::from_bytes("mismatch.lvm", mismatch_img))
             .unwrap();
         assert_eq!(c.entries().len(), 1);
+    }
+
+    fn build_lvm_with_custom_mda(
+        meta_text: &[u8],
+        mda_size: usize,
+        pe_start_bytes: usize,
+        data_bytes: usize,
+    ) -> Vec<u8> {
+        let mda_off = 4096usize;
+        assert!(meta_text.len() <= mda_size - 512);
+        assert!(pe_start_bytes >= mda_off + mda_size);
+        let mut img = vec![0u8; pe_start_bytes + data_bytes];
+
+        let mut mda = [0u8; 512];
+        mda[4..20].copy_from_slice(LVM2_FMTT_MAGIC);
+        mda[20..24].copy_from_slice(&1u32.to_le_bytes());
+        mda[24..32].copy_from_slice(&(mda_off as u64).to_le_bytes());
+        mda[32..40].copy_from_slice(&(mda_size as u64).to_le_bytes());
+        mda[40..48].copy_from_slice(&512u64.to_le_bytes());
+        mda[48..56].copy_from_slice(&(meta_text.len() as u64).to_le_bytes());
+        mda[56..60].copy_from_slice(&lvm2_crc32(meta_text).to_le_bytes());
+        let mda_crc = lvm2_crc32(&mda[4..512]);
+        mda[0..4].copy_from_slice(&mda_crc.to_le_bytes());
+        img[mda_off..mda_off + 512].copy_from_slice(&mda);
+        img[mda_off + 512..mda_off + 512 + meta_text.len()].copy_from_slice(meta_text);
+
+        let mut sec = [0u8; 512];
+        sec[0..8].copy_from_slice(LVM2_LABEL_SIG);
+        sec[8..16].copy_from_slice(&1u64.to_le_bytes());
+        sec[20..24].copy_from_slice(&32u32.to_le_bytes());
+        sec[24..32].copy_from_slice(LVM2_TYPE_ID);
+        sec[32..64].copy_from_slice(b"12345678901234567890123456789012");
+        sec[64..72].copy_from_slice(&(img.len() as u64).to_le_bytes());
+        if pe_start_bytes > 0 {
+            sec[72..80].copy_from_slice(&(pe_start_bytes as u64).to_le_bytes());
+            sec[80..88].copy_from_slice(&(data_bytes as u64).to_le_bytes());
+        }
+        sec[104..112].copy_from_slice(&(mda_off as u64).to_le_bytes());
+        sec[112..120].copy_from_slice(&(mda_size as u64).to_le_bytes());
+        let crc = lvm2_crc32(&sec[20..512]);
+        sec[16..20].copy_from_slice(&crc.to_le_bytes());
+        img[512..1024].copy_from_slice(&sec);
+        img
+    }
+
+    #[test]
+    fn lvm2_rejects_deeply_nested_blocks() {
+        let mut meta = String::with_capacity(600);
+        for _ in 0..100 {
+            meta.push_str("a{");
+        }
+        for _ in 0..100 {
+            meta.push('}');
+        }
+        let img = build_lvm_with_custom_mda(meta.as_bytes(), 8192, 16 * 1024, 16 * 1024);
+        let err = LvmContainer::open(ArchiveSource::from_bytes("deep.lvm", img))
+            .err()
+            .expect("deeply nested LVM2 blocks must fail");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("nesting too deep")),
+            "expected nesting error, got {err:?}"
+        );
+
+        // Exact boundary: 17 nested blocks (depth 0..=16) succeeds; 18 (depth 17) fails.
+        let mut ok_meta = String::new();
+        for _ in 0..17 {
+            ok_meta.push_str("a{");
+        }
+        for _ in 0..17 {
+            ok_meta.push('}');
+        }
+        let ok_img = build_lvm_with_custom_mda(ok_meta.as_bytes(), 8192, 16 * 1024, 16 * 1024);
+        assert!(LvmContainer::open(ArchiveSource::from_bytes("ok_depth.lvm", ok_img)).is_ok());
+
+        let mut fail_meta = String::new();
+        for _ in 0..18 {
+            fail_meta.push_str("a{");
+        }
+        for _ in 0..18 {
+            fail_meta.push('}');
+        }
+        let fail_img = build_lvm_with_custom_mda(fail_meta.as_bytes(), 8192, 16 * 1024, 16 * 1024);
+        assert!(matches!(
+            LvmContainer::open(ArchiveSource::from_bytes("fail_depth.lvm", fail_img)),
+            Err(ZiprError::CorruptHeader(ref msg)) if msg.contains("nesting too deep")
+        ));
+    }
+
+    #[test]
+    fn lvm2_rejects_invalid_numbers_and_silent_fallbacks() {
+        let cases = [
+            // Negative integer
+            "vg0 { extent_size = -8 }",
+            // Overflowing unsigned integer
+            "vg0 { extent_size = 99999999999999999999999999 }",
+            // Non-integer pe_start
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = \"bad\" } } }",
+            // Overflowing pe_start * 512
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 18446744073709551615 } } }",
+            // Non-integer start_pe in linear segment
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ \"pv0\", \"zero\" ] } } } }",
+            // Non-string pv_name in linear segment
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 stripes = [ 0, 0 ] } } } }",
+            // Non-integer start_pe in striped segment
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 2 stripe_size = 4 stripes = [ \"pv0\", 0, \"pv0\", \"bad\" ] } } } }",
+            // Non-string pv_name in striped segment
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 2 stripe_size = 4 stripes = [ \"pv0\", 0, 42, 0 ] } } } }",
+            // Missing stripes array on striped segment
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 1 } } } }",
+            // Non-integer stripe_count
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = \"one\" stripes = [ \"pv0\", 0 ] } } } }",
+            // Non-integer stripe_size
+            "vg0 { extent_size = 8 physical_volumes { pv0 { pe_start = 32 } } logical_volumes { lv0 { segment1 { start_extent = 0 extent_count = 1 type = \"striped\" stripe_count = 2 stripe_size = \"four\" stripes = [ \"pv0\", 0, \"pv0\", 1 ] } } } }",
+        ];
+
+        for (i, meta) in cases.iter().enumerate() {
+            let img = build_lvm_with_custom_mda(meta.as_bytes(), 8192, 16 * 1024, 16 * 1024);
+            let res = LvmContainer::open(ArchiveSource::from_bytes(format!("bad_{i}.lvm"), img));
+            assert!(
+                matches!(res, Err(ZiprError::CorruptHeader(_))),
+                "case {i} must return CorruptHeader, got {:?}",
+                res.err()
+            );
+        }
+
+        // Missing pe_start with no PV header data area must fail instead of defaulting to 0.
+        let mut no_data_img = build_lvm_with_custom_mda(
+            b"vg0 { extent_size = 8 physical_volumes { pv0 {} } }",
+            8192,
+            16 * 1024,
+            16 * 1024,
+        );
+        // Zero out data area 0 descriptor and recompute LABELONE CRC.
+        no_data_img[512 + 72..512 + 88].fill(0);
+        let crc = lvm2_crc32(&no_data_img[512 + 20..1024]);
+        no_data_img[512 + 16..512 + 20].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            LvmContainer::open(ArchiveSource::from_bytes("no_pe_start.lvm", no_data_img)),
+            Err(ZiprError::CorruptHeader(_))
+        ));
+    }
+
+    #[test]
+    fn lvm2_rejects_excessive_lvs_and_segment_runs() {
+        let mut lv_meta = String::from(
+            "vg0 {\nextent_size = 8\nphysical_volumes { pv0 { pe_start = 288 } }\nlogical_volumes {\n",
+        );
+        for i in 0..=MAX_LVM_LVS {
+            lv_meta.push_str(&format!("l{i}{{}}\n"));
+        }
+        lv_meta.push_str("}\n}\n");
+        let lv_img =
+            build_lvm_with_custom_mda(lv_meta.as_bytes(), 128 * 1024, 144 * 1024, 16 * 1024);
+        let err = LvmContainer::open(ArchiveSource::from_bytes("many_lvs.lvm", lv_img))
+            .err()
+            .expect("excessive LV count must fail");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("logical volume count")),
+            "expected LV count error, got {err:?}"
+        );
+
+        // 1,025 segments * 256 runs/segment = 262,400 runs (> MAX_TOTAL_RUNS = 262,144).
+        let pe_start_bytes = 256 * 1024 + 16 * 1024;
+        let pe_start_sec = pe_start_bytes / 512;
+        let mut run_meta = format!(
+            "vg0 {{\nextent_size = 256\nphysical_volumes {{ pv0 {{ pe_start = {pe_start_sec} }} }}\nlogical_volumes {{\nlv0 {{\n"
+        );
+        for i in 0..1025 {
+            run_meta.push_str(&format!(
+                "segment{i} {{ start_extent = {i} extent_count = 1 type = \"striped\" stripe_count = 2 stripe_size = 1 stripes = [ \"pv0\", 0, \"pv0\", 0 ] }}\n"
+            ));
+        }
+        run_meta.push_str("}\n}\n}\n");
+        let run_img =
+            build_lvm_with_custom_mda(run_meta.as_bytes(), 256 * 1024, pe_start_bytes, 64 * 1024);
+        let err = LvmContainer::open(ArchiveSource::from_bytes("many_runs.lvm", run_img))
+            .err()
+            .expect("excessive segment run count must fail");
+        assert!(
+            matches!(err, ZiprError::CorruptHeader(ref msg) if msg.contains("segment run count")),
+            "expected segment run count error, got {err:?}"
+        );
     }
 }
