@@ -12,6 +12,7 @@ Author: **ARYAN007H**
    - `ExtractOptions`: `strip_components`, `ConflictPolicy` (`Ask`, `Skip`, `Overwrite`, `Rename`), `BombGuard` byte/file limits, optional entry filters, and permission/mtime restoration.
    - Safety layer: `sanitize_extract_path`, `verify_existing_dir_not_symlink`, `open_target_for_policy_checked`, `open_target_for_policy_atomic` / `create_atomic_temp_file` (atomic temp-file replacement for `ConflictPolicy::Overwrite`), Unix `O_NOFOLLOW`, descriptor-bound `fchmod`, BiDi control rejection (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`), reverse-depth symlink-safe `restore_dir_mtimes` (Unix + Windows `FILE_FLAG_BACKUP_SEMANTICS`), and partial-file cleanup on errors.
    - `SolidBlockCache` for single-pass solid archive reads without quadratic re-decompression.
+   - `integration`: Zero-admin cross-platform OS integration (`apply_integration`, `remove_integration`, `integration_status`, `IntegrationConfig`, `discover_binaries`) supporting Linux (XDG `.desktop`, MIME XML, Dolphin/Nemo/Nautilus/Caja menus, PATH), macOS (Finder Quick Actions `.workflow` bundles, `lsregister`, PATH), and Windows (`HKCU\Software\Classes` cascaded `zipR` submenu, `RegisteredApplications`/`Capabilities`, PowerShell user `PATH`).
 
 2. **`zipr-codecs`**
    - Codecs: `zlib-rs` (via `flate2`), `zstd` (including dictionary-aware `ZstdBulkCompressor` / `ZstdBulkDecompressor`), `lzma-rust2`, `bzip2`, `brotli`, `lz4_flex`, clean-room **LZX / XPRESS / LZMS / LZFSE / LZVN**, plus BCJ/Delta/LZW/SZDD filters.
@@ -36,10 +37,11 @@ Author: **ARYAN007H**
    - **Recursive extraction**: In-memory nested ZIP unwrap (`try_fast_unwrap_nested_zip`) guarded by `RecursiveGuard` (two-stage fingerprint + lazy BLAKE3 ancestor cycle detection, depth `<= 64`, files `<= 250,000`, bytes `<= 8 GiB`, nested archive inspection `<= 2 GiB`).
 
 6. **`zipr-cli`**
-   - Subcommands (with 7-Zip-style short aliases): `list` (`l`/`ls`), `extract` (`x`/`e`), `pack` (`a`/`add`/`c`), `preview` (`p`/`cat`), `verify` (`t`/`test`/`v`), `bench` (`b`), `formats` (`f`), `hash` (`h`), `delete` (`d`/`rm`), `rename` (`rn`/`mv`), `update` (`u`).
+   - Subcommands (with 7-Zip-style short aliases): `setup` (`integrate`/`install-integration`), `list` (`l`/`ls`), `extract` (`x`/`e`), `pack` (`a`/`add`/`c`), `preview` (`p`/`cat`), `verify` (`t`/`test`/`v`), `bench` (`b`), `formats` (`f`), `hash` (`h`), `delete` (`d`/`rm`), `rename` (`rn`/`mv`), `update` (`u`).
    - Global `--threads` control for low-RAM/low-end hardware, `--password-stdin` (capped at 4096 B), `--strip-components`, `--no-unwrap-tar`, `--no-dict`, `--stdout`, `--max-ratio`, `--conflict`, `-x`/`--exclude`, `-v`/`--volume-size`, `--ignore-errors`, `--no-encrypt-header`, `--identify`, bounded `@listfile` reads (capped at `16 MiB`), `bench --mb` cap (`1024 MiB`), `--level` across `zip`/`tar.zst`/`tar.gz`/`tar.xz`/`tar.bz2`, and per-file TTY conflict prompt (`[y]es / [n]o / [A]ll / [N]one / [r]ename / [R]ename all`).
 
 7. **`zipr-app` (`zipr-gui`)**
    - Built with `gpui` + `gpui-component` using virtualized `uniform_list` rows.
    - All heavy I/O (extract, zero-disk `verify_all`, 4 MiB benchmark, directory navigation, entry preview with stale-selection guard and syntax-highlight caching, nested archive diving) runs asynchronously off the UI thread via `cx.spawn` + `cx.background_executor()`.
+   - First-run OS integration & permissions modal (toggle right-click context menu, file associations, CLI `PATH`, desktop entry; persists choice in `IntegrationConfig`), top-bar **Setup** button, Command Palette entry, and headless `--setup`/`--uninstall` flags.
    - Supports unlocking header-encrypted archives, multi-entry extract selection, default extraction output `<archive_parent>/<stem>`, top-bar conflict toggle (`Skip`/`Overwrite`/`Rename`), live `Cmd/Ctrl+F` search, and `Cmd/Ctrl+K` command palette overlay.
