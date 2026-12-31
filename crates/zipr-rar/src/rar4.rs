@@ -2260,7 +2260,7 @@ mod tests {
         let table = build_simple_rar29_table();
         let ld = canonical_codes(&table[0..NC]);
         let mut bw_child = BitWriter::new();
-        write_rar29_table(&mut bw_child, true, &table);
+        // seed's EOB (sym 256 + 0b00) keeps the Huffman table active for the solid child.
         for &b in child {
             write_ld(&mut bw_child, &ld, b as usize);
         }
