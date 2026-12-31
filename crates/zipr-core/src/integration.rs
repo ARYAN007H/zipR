@@ -2905,7 +2905,7 @@ mod tests {
 
         let script = "cli='/opt/a&b/zipr'\nfor f in \"$@\"; do \"$cli\" a \"$f\" \"${f}.zipr\"; done";
         let wflow = build_macos_workflow_wflow(script);
-        assert!(wflow.contains("<key>inputMethod</key>\n          <integer>1</integer>"));
+        assert!(wflow.contains("<key>inputMethod</key>\n<integer>1</integer>"));
         assert!(wflow.contains("com.apple.RunShellScript"));
         assert!(wflow.contains("/opt/a&amp;b/zipr"));
         assert!(wflow.contains("&quot;$@&quot;"));
