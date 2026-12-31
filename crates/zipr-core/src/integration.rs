@@ -240,12 +240,8 @@ impl IntegrationConfig {
     }
 }
 
-fn deserialize_platform<'de, D>(deserializer: D) -> std::result::Result<&'static str, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let s = String::deserialize(deserializer)?;
-    Ok(match s.as_str() {
+fn static_platform_str(s: &str) -> &'static str {
+    match s {
         "linux" => "linux",
         "macos" => "macos",
         "windows" => "windows",
@@ -261,13 +257,12 @@ where
         "aix" => "aix",
         "hurd" => "hurd",
         _ => "unknown",
-    })
+    }
 }
 
 /// Snapshot of currently detected OS integration state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IntegrationStatus {
-    #[serde(deserialize_with = "deserialize_platform")]
     pub platform: &'static str,
     pub context_menu: bool,
     pub file_associations: bool,
@@ -276,6 +271,37 @@ pub struct IntegrationStatus {
     pub cli_path: Option<PathBuf>,
     pub gui_path: Option<PathBuf>,
     pub details: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for IntegrationStatus {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct IntegrationStatusDe {
+            platform: String,
+            context_menu: bool,
+            file_associations: bool,
+            desktop_entry: bool,
+            in_path: bool,
+            cli_path: Option<PathBuf>,
+            gui_path: Option<PathBuf>,
+            details: Vec<String>,
+        }
+
+        let raw = IntegrationStatusDe::deserialize(deserializer)?;
+        Ok(Self {
+            platform: static_platform_str(&raw.platform),
+            context_menu: raw.context_menu,
+            file_associations: raw.file_associations,
+            desktop_entry: raw.desktop_entry,
+            in_path: raw.in_path,
+            cli_path: raw.cli_path,
+            gui_path: raw.gui_path,
+            details: raw.details,
+        })
+    }
 }
 
 /// Result summary returned by [`apply_integration`] and [`remove_integration`].
