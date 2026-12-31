@@ -8,6 +8,7 @@ description = "Core VFS abstractions, parallel execution primitives, solid-block
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 rayon.workspace = true
 memmap2.workspace = true
 blake3.workspace = true
