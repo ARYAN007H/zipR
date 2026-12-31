@@ -7,7 +7,7 @@
     "logical_cores": 4
   },
   "versions": {
-    "zipr": "zipr 0.2.0",
+    "zipr": "zipr 0.2.1",
     "7z": "7-Zip 26.00 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-02-12",
     "unrar": "UNRAR 7.20 freeware      Copyright (c) 1993-2026 Alexander Roshal"
   },
@@ -18,9 +18,9 @@
       "title": "Mainstream .zip Extraction (Deflate Bundle)",
       "workload": "400 Deflate files (293.1 MiB raw)",
       "unit": "seconds",
-      "sevenz_val": 0.219,
-      "zipr_val": 0.073,
-      "speedup": 3.02,
+      "sevenz_val": 0.425,
+      "zipr_val": 0.05,
+      "speedup": 8.57,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "400 files + CRC32 checksums verified",
       "command": "zipr extract -o ./out release_artifacts.zip"
@@ -31,9 +31,9 @@
       "title": "Mainstream .zip Creation (Parallel Deflate)",
       "workload": "3,000 source files (155.3 MiB raw)",
       "unit": "seconds",
-      "sevenz_val": 1.518,
-      "zipr_val": 0.071,
-      "speedup": 21.31,
+      "sevenz_val": 1.522,
+      "zipr_val": 0.078,
+      "speedup": 19.48,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "Passed 7z t integrity check (1.96 MiB)",
       "command": "zipr pack -f zip ./src out.zip"
@@ -44,9 +44,9 @@
       "title": "Clean-Room RAR5 Archive Extraction",
       "workload": "300 files (210.2 MiB raw, Compressed RAR5 (-ma5 -m3))",
       "unit": "seconds",
-      "sevenz_val": 0.152,
-      "zipr_val": 0.036,
-      "speedup": 4.27,
+      "sevenz_val": 0.158,
+      "zipr_val": 0.037,
+      "speedup": 4.32,
       "baseline": "unrar (RARLAB)",
       "verified": "300 files + CRC32/BLAKE2sp verified",
       "command": "zipr extract -o ./out corpus_rar5.rar"
@@ -57,9 +57,9 @@
       "title": "Mainstream .tar.gz Extraction (zlib-rs + Mmap)",
       "workload": "1,500 files (258.7 MiB raw POSIX tarball)",
       "unit": "seconds",
-      "sevenz_val": 0.167,
-      "zipr_val": 0.078,
-      "speedup": 2.14,
+      "sevenz_val": 0.186,
+      "zipr_val": 0.082,
+      "speedup": 2.26,
       "baseline": "GNU tar + gzip",
       "verified": "1,500 files extracted directly in-memory",
       "command": "zipr extract -r -o ./out source_release.tar.gz"
@@ -70,9 +70,9 @@
       "title": "Nested Archive Recursive Unwrap",
       "workload": "5,000 nested ZIPs -> 10,000 files (351.6 MiB raw)",
       "unit": "seconds",
-      "sevenz_val": 10.678,
-      "zipr_val": 0.454,
-      "speedup": 23.53,
+      "sevenz_val": 10.623,
+      "zipr_val": 0.473,
+      "speedup": 22.47,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "10,000 files matched byte-for-byte",
       "command": "zipr extract -r -o ./out huge_nested.zip"
@@ -83,9 +83,9 @@
       "title": "Single-File Random Preview (Tail Index vs Solid)",
       "workload": "Open + decode pkg_15/mod_14/file_1999.rs from 2,000-file archive",
       "unit": "seconds",
-      "sevenz_val": 0.051,
+      "sevenz_val": 0.056,
       "zipr_val": 0.002,
-      "speedup": 29.65,
+      "speedup": 28.1,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "O(1) binary tail directory + single chunk decode",
       "command": "zipr preview corpus.zipr pkg_15/mod_14/file_1999.rs"
@@ -96,11 +96,11 @@
       "title": ".zipr vs .7z Packing (50% Dedup Corpus)",
       "workload": "2,000 files (85.7 MiB raw, BLAKE3 dedup + Zstd)",
       "unit": "seconds",
-      "sevenz_val": 0.515,
-      "zipr_val": 0.046,
-      "speedup": 11.24,
+      "sevenz_val": 0.569,
+      "zipr_val": 0.076,
+      "speedup": 7.54,
       "baseline": "7-Zip 26.00 (x64)",
-      "verified": ".zipr=204.8 KiB vs .7z=30.8 KiB",
+      "verified": ".zipr=204.8 KiB vs .7z=31.2 KiB",
       "command": "zipr pack -f zipr --codec zstd ./src corpus.zipr"
     },
     {
@@ -110,8 +110,8 @@
       "workload": "2,000 files (85.7 MiB raw, BLAKE3 verified)",
       "unit": "seconds",
       "sevenz_val": 0.143,
-      "zipr_val": 0.06,
-      "speedup": 2.38,
+      "zipr_val": 0.028,
+      "speedup": 5.07,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "2,000 files + 256-bit BLAKE3 verified",
       "command": "zipr extract -o ./out corpus.zipr"
@@ -123,8 +123,8 @@
       "workload": "3,000 files (155.3 MiB raw POSIX TAR)",
       "unit": "seconds",
       "sevenz_val": 0.101,
-      "zipr_val": 0.04,
-      "speedup": 2.5,
+      "zipr_val": 0.042,
+      "speedup": 2.42,
       "baseline": "7-Zip 26.00 (x64)",
       "verified": "3,000 files extracted directly from mmap",
       "command": "zipr extract -o ./out corpus.tar"
@@ -134,13 +134,13 @@
     "id": "solid_random_seek_100x",
     "title": "Solid Archive Tail Seek (2,800 files, O(N) vs O(1))",
     "workload": "2,800 unique files (350.1 MiB raw), extract tail entry pkg_27/file_2799.txt",
-    "sevenz_val": 2.0085,
-    "zipr_val": 0.0022,
-    "speedup": 927.54,
+    "sevenz_val": 1.9822,
+    "zipr_val": 0.0021,
+    "speedup": 925.04,
     "verified": "Full 131,107-byte entry verified against 7z -so & source",
     "sizes": {
-      "sevenz_bytes": 206480927,
-      "zipr_bytes": 207043636
+      "sevenz_bytes": 206480934,
+      "zipr_bytes": 207043663
     }
   },
   "sustained_1gb": {
@@ -152,11 +152,11 @@
         "id": "zip_1gib_extract",
         "title": "1.00 GiB .zip Sustained Extraction (Deflate)",
         "workload": "16 \u00d7 64 MiB shards (1,024 MiB raw, archive 284.7 MiB)",
-        "sevenz_val": 3.286,
+        "sevenz_val": 3.298,
         "zipr_val": 0.591,
-        "sevenz_mb_s": 311.6,
-        "zipr_mb_s": 1732.2,
-        "speedup": 5.56,
+        "sevenz_mb_s": 310.5,
+        "zipr_mb_s": 1732.3,
+        "speedup": 5.58,
         "baseline": "7-Zip 26.00 (x64)",
         "verified": "16 files / 1,073,741,824 B + CRC32 verified"
       },
@@ -164,128 +164,128 @@
         "id": "tar_1gib_extract",
         "title": "1.00 GiB .tar Sustained Extraction (POSIX TAR)",
         "workload": "16 \u00d7 64 MiB shards (1,024 MiB raw, archive 1024.0 MiB)",
-        "sevenz_val": 0.303,
-        "zipr_val": 0.14,
-        "sevenz_mb_s": 3381.4,
-        "zipr_mb_s": 7292.5,
-        "speedup": 2.16,
+        "sevenz_val": 0.338,
+        "zipr_val": 0.145,
+        "sevenz_mb_s": 3029.4,
+        "zipr_mb_s": 7069.7,
+        "speedup": 2.33,
         "baseline": "7-Zip 26.00 (x64)",
         "verified": "16 files / 1,073,741,824 B extracted cleanly"
       }
     ]
   },
   "hardware_proofs": {
-    "process_spawn_min_ms": 0.675,
-    "process_spawn_median_ms": 0.693,
+    "process_spawn_min_ms": 0.676,
+    "process_spawn_median_ms": 0.713,
     "logical_cores": 4,
     "strace_available": true,
     "tar_3000_syscalls": {
       "zipr": {
-        "total_calls": 13046,
+        "total_calls": 12942,
         "total_errors": 5,
-        "kernel_wait_seconds": 0.5779,
+        "kernel_wait_seconds": 0.5784,
         "top_syscalls": [
           {
             "syscall": "write",
-            "pct_time": 34.05,
-            "seconds": 0.196745,
+            "pct_time": 34.77,
+            "seconds": 0.201102,
             "calls": 3001
           },
           {
             "syscall": "futex",
-            "pct_time": 27.49,
-            "seconds": 0.158862,
-            "calls": 20
+            "pct_time": 27.27,
+            "seconds": 0.157711,
+            "calls": 14
           },
           {
             "syscall": "openat",
-            "pct_time": 16.71,
-            "seconds": 0.096547,
+            "pct_time": 16.8,
+            "seconds": 0.097179,
             "calls": 3017
           },
           {
             "syscall": "utimensat",
-            "pct_time": 9.29,
-            "seconds": 0.053708,
+            "pct_time": 9.34,
+            "seconds": 0.054008,
             "calls": 3000
           },
           {
             "syscall": "close",
-            "pct_time": 9.08,
-            "seconds": 0.052489,
+            "pct_time": 9.2,
+            "seconds": 0.053222,
             "calls": 3014
           },
           {
             "syscall": "mkdir",
-            "pct_time": 2.03,
-            "seconds": 0.011752,
+            "pct_time": 1.82,
+            "seconds": 0.010504,
             "calls": 545
           },
           {
-            "syscall": "sched_yield",
-            "pct_time": 0.74,
-            "seconds": 0.004293,
-            "calls": 249
+            "syscall": "munmap",
+            "pct_time": 0.28,
+            "seconds": 0.001592,
+            "calls": 8
           },
           {
-            "syscall": "munmap",
-            "pct_time": 0.33,
-            "seconds": 0.001902,
-            "calls": 8
+            "syscall": "sched_yield",
+            "pct_time": 0.25,
+            "seconds": 0.001434,
+            "calls": 151
           }
         ]
       },
       "sevenz": {
         "total_calls": 45293,
         "total_errors": 8477,
-        "kernel_wait_seconds": 0.1452,
+        "kernel_wait_seconds": 0.1399,
         "top_syscalls": [
           {
             "syscall": "write",
-            "pct_time": 28.93,
-            "seconds": 0.042006,
+            "pct_time": 29.36,
+            "seconds": 0.04106,
             "calls": 3003
           },
           {
             "syscall": "read",
-            "pct_time": 23.39,
-            "seconds": 0.033965,
+            "pct_time": 23.54,
+            "seconds": 0.03293,
             "calls": 12031
           },
           {
-            "syscall": "mkdir",
-            "pct_time": 10.8,
-            "seconds": 0.015689,
-            "calls": 6001
-          },
-          {
             "syscall": "openat",
-            "pct_time": 9.74,
-            "seconds": 0.014146,
+            "pct_time": 10.08,
+            "seconds": 0.014104,
             "calls": 3041
           },
           {
+            "syscall": "mkdir",
+            "pct_time": 9.88,
+            "seconds": 0.013816,
+            "calls": 6001
+          },
+          {
             "syscall": "newfstatat",
-            "pct_time": 8.63,
-            "seconds": 0.012533,
+            "pct_time": 8.62,
+            "seconds": 0.012061,
             "calls": 6010
           },
           {
             "syscall": "lseek",
-            "pct_time": 5.67,
-            "seconds": 0.008235,
+            "pct_time": 5.54,
+            "seconds": 0.007754,
             "calls": 6007
           },
           {
             "syscall": "utimensat",
-            "pct_time": 4.67,
-            "seconds": 0.006786,
+            "pct_time": 4.74,
+            "seconds": 0.006634,
             "calls": 3000
           },
           {
             "syscall": "chmod",
-            "pct_time": 4.44,
-            "seconds": 0.006441,
+            "pct_time": 4.43,
+            "seconds": 0.006195,
             "calls": 3000
           }
         ]
@@ -293,112 +293,112 @@
     },
     "zip_400_syscalls": {
       "zipr": {
-        "total_calls": 2391,
+        "total_calls": 2436,
         "total_errors": 6,
-        "kernel_wait_seconds": 0.3494,
+        "kernel_wait_seconds": 0.3829,
         "top_syscalls": [
           {
             "syscall": "write",
-            "pct_time": 52.2,
-            "seconds": 0.182382,
+            "pct_time": 51.83,
+            "seconds": 0.198446,
             "calls": 401
           },
           {
             "syscall": "futex",
-            "pct_time": 28.28,
-            "seconds": 0.098804,
-            "calls": 11
+            "pct_time": 28.42,
+            "seconds": 0.108803,
+            "calls": 14
           },
           {
             "syscall": "openat",
-            "pct_time": 9.06,
-            "seconds": 0.031636,
+            "pct_time": 8.75,
+            "seconds": 0.033485,
             "calls": 417
           },
           {
             "syscall": "utimensat",
-            "pct_time": 4.47,
-            "seconds": 0.015609,
+            "pct_time": 4.76,
+            "seconds": 0.018224,
             "calls": 400
           },
           {
             "syscall": "close",
-            "pct_time": 3.78,
-            "seconds": 0.013193,
+            "pct_time": 3.82,
+            "seconds": 0.014608,
             "calls": 414
           },
           {
             "syscall": "mkdir",
-            "pct_time": 1.25,
-            "seconds": 0.00437,
+            "pct_time": 1.13,
+            "seconds": 0.004337,
             "calls": 433
           },
           {
-            "syscall": "munmap",
-            "pct_time": 0.26,
-            "seconds": 0.000919,
-            "calls": 10
+            "syscall": "sched_yield",
+            "pct_time": 0.71,
+            "seconds": 0.002704,
+            "calls": 156
           },
           {
-            "syscall": "read",
-            "pct_time": 0.14,
-            "seconds": 0.000498,
-            "calls": 36
+            "syscall": "munmap",
+            "pct_time": 0.2,
+            "seconds": 0.000759,
+            "calls": 10
           }
         ]
       },
       "sevenz": {
         "total_calls": 16284,
         "total_errors": 789,
-        "kernel_wait_seconds": 0.077,
+        "kernel_wait_seconds": 0.0689,
         "top_syscalls": [
           {
             "syscall": "write",
-            "pct_time": 72.82,
-            "seconds": 0.056094,
+            "pct_time": 74.87,
+            "seconds": 0.051594,
             "calls": 9603
           },
           {
             "syscall": "mkdir",
-            "pct_time": 6.12,
-            "seconds": 0.004716,
+            "pct_time": 6.79,
+            "seconds": 0.004678,
             "calls": 801
           },
           {
             "syscall": "newfstatat",
-            "pct_time": 5.83,
-            "seconds": 0.00449,
+            "pct_time": 4.63,
+            "seconds": 0.003192,
             "calls": 1609
           },
           {
             "syscall": "read",
-            "pct_time": 3.8,
-            "seconds": 0.002926,
+            "pct_time": 3.39,
+            "seconds": 0.002339,
             "calls": 1619
           },
           {
             "syscall": "openat",
-            "pct_time": 3.01,
-            "seconds": 0.002318,
+            "pct_time": 2.88,
+            "seconds": 0.001986,
             "calls": 444
           },
           {
             "syscall": "utimensat",
-            "pct_time": 1.78,
-            "seconds": 0.001368,
+            "pct_time": 1.57,
+            "seconds": 0.001079,
             "calls": 400
           },
           {
             "syscall": "lseek",
-            "pct_time": 1.72,
-            "seconds": 0.001325,
+            "pct_time": 1.48,
+            "seconds": 0.001023,
             "calls": 813
           },
           {
-            "syscall": "close",
-            "pct_time": 1.55,
-            "seconds": 0.001194,
-            "calls": 431
+            "syscall": "chmod",
+            "pct_time": 1.35,
+            "seconds": 0.000929,
+            "calls": 400
           }
         ]
       }
@@ -413,11 +413,11 @@
       }
     },
     "roofline": {
-      "memcpy_gib_s": 2.88,
-      "crc32_gib_s": 4.86,
-      "deflate_1core_mib_s": 857.1,
-      "vfs_empty_file_us": 15.33,
-      "page_cache_write_gib_s": 4.03
+      "memcpy_gib_s": 2.37,
+      "crc32_gib_s": 2.65,
+      "deflate_1core_mib_s": 738.2,
+      "vfs_empty_file_us": 15.43,
+      "page_cache_write_gib_s": 4.02
     },
     "per_format_bounds": [
       {
@@ -425,11 +425,11 @@
         "domain": "Normal .zip Extract",
         "files": 400,
         "raw_mib": 293.1,
-        "baseline_s": 0.219,
-        "zipr_s": 0.073,
-        "achieved_speedup": 3.0,
-        "t_min_s": 0.0862,
-        "theoretical_max_speedup": 2.54,
+        "baseline_s": 0.425,
+        "zipr_s": 0.05,
+        "achieved_speedup": 8.5,
+        "t_min_s": 0.0999,
+        "theoretical_max_speedup": 4.25,
         "efficiency_vs_floor_pct": 100.0,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / (4\u00b7R_deflate_1c), B / W_cache, N\u00b7t_vfs / 4)",
@@ -440,11 +440,11 @@
         "domain": "Normal .zip Pack",
         "files": 3000,
         "raw_mib": 155.3,
-        "baseline_s": 1.518,
-        "zipr_s": 0.071,
-        "achieved_speedup": 21.38,
-        "t_min_s": 0.0913,
-        "theoretical_max_speedup": 16.63,
+        "baseline_s": 1.522,
+        "zipr_s": 0.078,
+        "achieved_speedup": 19.51,
+        "t_min_s": 0.1059,
+        "theoretical_max_speedup": 14.38,
         "efficiency_vs_floor_pct": 100.0,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / (4\u00b70.5\u00b7R_deflate_1c), N\u00b7t_vfs / 4)",
@@ -455,11 +455,11 @@
         "domain": "Mainstream .rar",
         "files": 300,
         "raw_mib": 210.2,
-        "baseline_s": 0.152,
-        "zipr_s": 0.036,
-        "achieved_speedup": 4.22,
-        "t_min_s": 0.0516,
-        "theoretical_max_speedup": 2.95,
+        "baseline_s": 0.158,
+        "zipr_s": 0.037,
+        "achieved_speedup": 4.27,
+        "t_min_s": 0.0517,
+        "theoretical_max_speedup": 3.05,
         "efficiency_vs_floor_pct": 100.0,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / W_cache, N\u00b7t_vfs / 4)",
@@ -470,11 +470,11 @@
         "domain": "Mainstream .tar.gz",
         "files": 1500,
         "raw_mib": 258.7,
-        "baseline_s": 0.167,
-        "zipr_s": 0.078,
-        "achieved_speedup": 2.14,
-        "t_min_s": 0.3025,
-        "theoretical_max_speedup": 0.55,
+        "baseline_s": 0.186,
+        "zipr_s": 0.082,
+        "achieved_speedup": 2.27,
+        "t_min_s": 0.3511,
+        "theoretical_max_speedup": 0.53,
         "efficiency_vs_floor_pct": 100.0,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / R_deflate_1c, max(B / W_cache, N\u00b7t_vfs / 4))",
@@ -485,13 +485,13 @@
         "domain": "Nested .zip Unwrap",
         "files": 10000,
         "raw_mib": 351.6,
-        "baseline_s": 10.678,
-        "zipr_s": 0.454,
-        "achieved_speedup": 23.52,
-        "t_min_s": 0.1032,
-        "theoretical_max_speedup": 103.44,
-        "efficiency_vs_floor_pct": 22.7,
-        "can_reach_100x": true,
+        "baseline_s": 10.623,
+        "zipr_s": 0.473,
+        "achieved_speedup": 22.46,
+        "t_min_s": 0.1197,
+        "theoretical_max_speedup": 88.71,
+        "efficiency_vs_floor_pct": 25.3,
+        "can_reach_100x": false,
         "formula": "T_spawn + max(B / (4\u00b7R_deflate_1c), B / W_cache, N\u00b7t_vfs / 4)",
         "limiting_constraint": "10,000 leaf files require O(10,000) VFS creates + Deflate decode"
       },
@@ -500,12 +500,12 @@
         "domain": "O(1) Tail Preview",
         "files": 1,
         "raw_mib": 0.05,
-        "baseline_s": 0.051,
+        "baseline_s": 0.056,
         "zipr_s": 0.002,
-        "achieved_speedup": 25.5,
+        "achieved_speedup": 28.0,
         "t_min_s": 0.0007,
-        "theoretical_max_speedup": 73.7,
-        "efficiency_vs_floor_pct": 34.6,
+        "theoretical_max_speedup": 80.39,
+        "efficiency_vs_floor_pct": 34.8,
         "can_reach_100x": false,
         "formula": "T_spawn + B_entry / R_memcpy",
         "limiting_constraint": "Process spawn + tail footer read + 1-chunk decode"
@@ -515,12 +515,12 @@
         "domain": ".zipr vs .7z Pack",
         "files": 2000,
         "raw_mib": 85.7,
-        "baseline_s": 0.515,
-        "zipr_s": 0.046,
-        "achieved_speedup": 11.2,
-        "t_min_s": 0.0214,
-        "theoretical_max_speedup": 24.02,
-        "efficiency_vs_floor_pct": 46.6,
+        "baseline_s": 0.569,
+        "zipr_s": 0.076,
+        "achieved_speedup": 7.49,
+        "t_min_s": 0.0215,
+        "theoretical_max_speedup": 26.47,
+        "efficiency_vs_floor_pct": 28.3,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / W_cache, N\u00b7t_vfs / 4)",
         "limiting_constraint": "2,000 openat/read + BLAKE3 dedup + Zstd parallel compress"
@@ -531,11 +531,11 @@
         "files": 2000,
         "raw_mib": 85.7,
         "baseline_s": 0.143,
-        "zipr_s": 0.06,
-        "achieved_speedup": 2.38,
-        "t_min_s": 0.0214,
-        "theoretical_max_speedup": 6.67,
-        "efficiency_vs_floor_pct": 35.7,
+        "zipr_s": 0.028,
+        "achieved_speedup": 5.11,
+        "t_min_s": 0.0215,
+        "theoretical_max_speedup": 6.65,
+        "efficiency_vs_floor_pct": 76.8,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / W_cache, N\u00b7t_vfs / 4)",
         "limiting_constraint": "2,000 openat/write/close + unique chunk Zstd decode + BLAKE3"
@@ -546,11 +546,11 @@
         "files": 3000,
         "raw_mib": 155.3,
         "baseline_s": 0.101,
-        "zipr_s": 0.04,
-        "achieved_speedup": 2.52,
-        "t_min_s": 0.0383,
-        "theoretical_max_speedup": 2.64,
-        "efficiency_vs_floor_pct": 95.8,
+        "zipr_s": 0.042,
+        "achieved_speedup": 2.4,
+        "t_min_s": 0.0384,
+        "theoretical_max_speedup": 2.63,
+        "efficiency_vs_floor_pct": 91.4,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / W_cache, N\u00b7t_vfs / 4)",
         "limiting_constraint": "3,000 openat/write/close syscalls + sequential page-cache write"
@@ -560,12 +560,12 @@
         "domain": "Solid Tail Seek (2,800 files)",
         "files": 1,
         "raw_mib": 0.13,
-        "baseline_s": 2.0085,
-        "zipr_s": 0.0022,
-        "achieved_speedup": 912.95,
+        "baseline_s": 1.9822,
+        "zipr_s": 0.0021,
+        "achieved_speedup": 943.9,
         "t_min_s": 0.0007,
-        "theoretical_max_speedup": 2793.15,
-        "efficiency_vs_floor_pct": 32.7,
+        "theoretical_max_speedup": 2716.96,
+        "efficiency_vs_floor_pct": 34.7,
         "can_reach_100x": true,
         "formula": "T_spawn + B_entry / R_memcpy",
         "limiting_constraint": "O(N_solid) baseline vs O(1) zipR tail directory seek (>100\u00d7 achieved!)"
@@ -575,12 +575,12 @@
         "domain": "1.00 GiB .zip Sustained",
         "files": 16,
         "raw_mib": 1024.0,
-        "baseline_s": 3.286,
+        "baseline_s": 3.298,
         "zipr_s": 0.591,
-        "achieved_speedup": 5.56,
-        "t_min_s": 0.2994,
-        "theoretical_max_speedup": 10.98,
-        "efficiency_vs_floor_pct": 50.7,
+        "achieved_speedup": 5.58,
+        "t_min_s": 0.3475,
+        "theoretical_max_speedup": 9.49,
+        "efficiency_vs_floor_pct": 58.8,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / (4\u00b7R_deflate_1c), B / W_cache, N\u00b7t_vfs / 4)",
         "limiting_constraint": "1,024 MiB parallel Deflate inflate + CRC32 + page-cache write"
@@ -590,11 +590,11 @@
         "domain": "1.00 GiB .tar Sustained",
         "files": 16,
         "raw_mib": 1024.0,
-        "baseline_s": 0.303,
-        "zipr_s": 0.14,
-        "achieved_speedup": 2.16,
-        "t_min_s": 0.3479,
-        "theoretical_max_speedup": 0.87,
+        "baseline_s": 0.338,
+        "zipr_s": 0.145,
+        "achieved_speedup": 2.33,
+        "t_min_s": 0.4226,
+        "theoretical_max_speedup": 0.8,
         "efficiency_vs_floor_pct": 100.0,
         "can_reach_100x": false,
         "formula": "T_spawn + max(B / W_cache, B / R_memcpy)",
@@ -653,52 +653,52 @@
       }
     ]
   },
+  "codec_bench_stdout": "Running live SIMD codec benchmark (16 MiB payload)...\nCODEC            COMPRESS       DECOMPRESS      RATIO       PACKED\nLZ4             2730.6 MB/s        1714.2 MB/s       0.4%      64.6 KB\nZstd            5657.5 MB/s        3072.0 MB/s       0.0%       1.6 KB\nDeflate         3467.9 MB/s        3790.6 MB/s       0.7%     111.3 KB\nBrotli           286.6 MB/s        1607.0 MB/s       0.0%         94 B\nBZip2              6.8 MB/s         190.5 MB/s       0.0%       8.1 KB\nLZMA2            138.1 MB/s         328.0 MB/s       0.0%       2.6 KB",
   "codecs_16mb": [
     {
       "codec": "LZ4",
-      "compress_mb_s": 2812.1,
-      "decompress_mb_s": 1743.9,
+      "compress_mb_s": 2730.6,
+      "decompress_mb_s": 1714.2,
       "ratio_pct": 0.4,
       "packed": "64.6 KB"
     },
     {
       "codec": "Zstd",
-      "compress_mb_s": 5814.8,
-      "decompress_mb_s": 3303.6,
+      "compress_mb_s": 5657.5,
+      "decompress_mb_s": 3072.0,
       "ratio_pct": 0.0,
       "packed": "1.6 KB"
     },
     {
       "codec": "Deflate",
-      "compress_mb_s": 3607.0,
-      "decompress_mb_s": 4015.9,
+      "compress_mb_s": 3467.9,
+      "decompress_mb_s": 3790.6,
       "ratio_pct": 0.7,
       "packed": "111.3 KB"
     },
     {
       "codec": "Brotli",
-      "compress_mb_s": 289.2,
-      "decompress_mb_s": 1686.0,
+      "compress_mb_s": 286.6,
+      "decompress_mb_s": 1607.0,
       "ratio_pct": 0.0,
       "packed": "94 B"
     },
     {
       "codec": "BZip2",
-      "compress_mb_s": 6.7,
-      "decompress_mb_s": 187.5,
+      "compress_mb_s": 6.8,
+      "decompress_mb_s": 190.5,
       "ratio_pct": 0.0,
       "packed": "8.1 KB"
     },
     {
       "codec": "LZMA2",
-      "compress_mb_s": 137.6,
-      "decompress_mb_s": 336.9,
+      "compress_mb_s": 138.1,
+      "decompress_mb_s": 328.0,
       "ratio_pct": 0.0,
       "packed": "2.6 KB"
     }
   ],
-  "codec_bench_stdout": "Running live SIMD codec benchmark (16 MiB payload)...\nCODEC            COMPRESS       DECOMPRESS      RATIO       PACKED\nLZ4             2812.1 MB/s        1743.9 MB/s       0.4%      64.6 KB\nZstd            5814.8 MB/s        3303.6 MB/s       0.0%       1.6 KB\nDeflate         3607.0 MB/s        4015.9 MB/s       0.7%     111.3 KB\nBrotli           289.2 MB/s        1686.0 MB/s       0.0%         94 B\nBZip2              6.7 MB/s         187.5 MB/s       0.0%       8.1 KB\nLZMA2            137.6 MB/s         336.9 MB/s       0.0%       2.6 KB",
-  "ci_run_id": 51789246569,
-  "ci_url": "https://github.com/ARYAN007H/zipR/actions/runs/51789246569",
-  "git_sha": "4f10845"
+  "ci_run_id": 52931701780,
+  "ci_url": "https://github.com/ARYAN007H/zipR/actions/runs/52931701780",
+  "git_sha": "7e18e45"
 }

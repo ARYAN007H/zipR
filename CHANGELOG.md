@@ -19,7 +19,7 @@ All notable changes to **zipR** by **ARYAN007H**.
 - Added native installers and packaging scripts: Debian `.deb` (`packaging/linux/build_deb.sh`), macOS `arm64` `.dmg` app bundle (`packaging/macos/build_app.sh` + `Info.plist.template`), Windows `x64` Inno Setup wizard (`packaging/windows/zipr.iss`, per-user zero-UAC default), and one-command Windows PowerShell installer (`packaging/windows/install.ps1`).
 - Updated `install.sh` to install `zipR.app` directly from the macOS `.dmg` (falling back to `.zip`), clear quarantine attributes best-effort, link `zipr` into `${INSTALL_DIR}`, and invoke `zipr setup` unless `ZIPR_NO_SETUP=1`.
 - Added pure-stdlib brand icon assets (`packaging/zipr.svg`, `packaging/generate_icons.py` emitting multi-size `.ico`, `.png`, and macOS `.iconset`) and automated cross-platform release workflow (`.github/workflows/release.yml`).
-- Bumped workspace version to `0.2.1` and refreshed `README.md` and GitHub Pages (`docs/`) with native download links and Unix/Windows install tabs.
+- Bumped workspace version to `0.2.1` and refreshed `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `walkthrough.md`, `server.js`, and GitHub Pages (`docs/`, including `docs/data/benchmarks.json` from Release CI Run [`#52931701780`](https://github.com/ARYAN007H/zipR/actions/runs/52931701780)) with native download links, Unix/Windows install tabs, and verified `v0.2.1` benchmarks (`925.04×` solid tail seek, `8.57×` 400-file `.zip`, `5.58×` 1 GiB `.zip`, `5.07×` `.zipr` extract).
 
 ### Earlier Post-`v0.2.0` Hardening (`#83`–`#116`)
 

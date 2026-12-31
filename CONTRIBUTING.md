@@ -14,6 +14,7 @@ Thank you for contributing to **zipR** (created and maintained by **ARYAN007H**)
 - `fuzz/`: Standalone `cargo-fuzz` libFuzzer targets (excluded from the main workspace).
 - `benchmarks/`: Deterministic multi-domain benchmark harness (`run_suite.py`).
 - `scripts/interop_test.sh`: Real-tool end-to-end interoperability suite (`zip`, `unzip`, `tar`, `gzip`, `xz`, `zstd`, `bzip2`, `7z`, `rar`).
+- `packaging/` & `.github/workflows/release.yml`: Native cross-platform installers (Linux `.deb`, macOS `.dmg`/`.app`, Windows Inno Setup `-setup.exe` + `install.ps1`), pure-stdlib icon generator, and tag-triggered release pipeline.
 - `docs/`: Static GitHub Pages site (`npm test`).
 
 ## Development Workflow

@@ -21,18 +21,18 @@ c.onpointerup=c.onpointercancel=()=>drag=null;
 $('#cue').onclick=()=>scrollTo({top:hero.offsetHeight-H,behavior:still?'instant':'smooth'});
 
 const Z='7-Zip 26.00',B=[
-['Extract .zip',.073,.219,3.02,Z,'400 Deflate files, 293.1 MiB raw. Both verified cleanly.'],
-['Pack .zip',.071,1.518,21.31,Z,'3,000 files, 155.3 MiB. zipR uses Deflate level 6; 7-Zip runs with -mmt=on at its default level. Output sizes were not compared.'],
-['1 GiB .zip',.591,3.286,5.56,Z,'16 × 64 MiB Deflate shards (1,732.2 vs 311.6 MiB/s).'],
-['1 GiB .tar',.140,.303,2.16,Z,'16 × 64 MiB POSIX TAR shards (7,292.5 vs 3,381.4 MiB/s). No decompression involved.'],
-['Solid tail seek',.0022,2.0085,927.54,Z,'Compares two formats: .zipr jumps directly by its O(1) tail index, while 7-Zip decodes a single-block solid .7z (-ms=4g) to reach the last file. Warm cache.'],
-['RAR5',.036,.152,4.27,'unrar 7.20','300 compressed RAR5 (-ma5 -m3) files, 210.2 MiB raw.'],
-['.tar.gz',.078,.167,2.14,'GNU tar','1,500 files, 258.7 MiB raw POSIX tarball (single-stream gzip).'],
-['Nested zip',.454,10.678,23.53,Z,'5,000 zips inside one outer zip (10,000 leaf files). The benchmark script invokes 7z once per inner zip, so process startup is included in its time; zipR runs once in memory.'],
-['Preview a file',.002,.051,29.65,Z,'Single file decoded from a 2,000-file archive: indexed .zipr vs solid .7z.'],
-['Pack .zipr vs .7z',.046,.515,11.24,Z,'Honest tradeoff: on this repetitive 50%-dedup corpus, .7z produces a much smaller file (30.8 KiB vs .zipr 204.8 KiB with Zstd).'],
-['Extract .zipr vs .7z',.060,.143,2.38,Z,'Different formats and codecs: 2,000 files, 85.7 MiB raw, BLAKE3 verified.'],
-['TAR zero-copy',.040,.101,2.50,Z,'3,000 files, 155.3 MiB POSIX TAR extracted via mmap.']];
+['Extract .zip',.050,.425,8.57,Z,'400 Deflate files, 293.1 MiB raw. Both verified cleanly.'],
+['Pack .zip',.078,1.522,19.48,Z,'3,000 files, 155.3 MiB. zipR uses Deflate level 6; 7-Zip runs with -mmt=on at its default level. Output sizes were not compared.'],
+['1 GiB .zip',.591,3.298,5.58,Z,'16 × 64 MiB Deflate shards (1,732.3 vs 310.5 MiB/s).'],
+['1 GiB .tar',.145,.338,2.33,Z,'16 × 64 MiB POSIX TAR shards (7,069.7 vs 3,029.4 MiB/s). No decompression involved.'],
+['Solid tail seek',.0021,1.9822,925.04,Z,'Compares two formats: .zipr jumps directly by its O(1) tail index, while 7-Zip decodes a single-block solid .7z (-ms=4g) to reach the last file. Warm cache.'],
+['RAR5',.037,.158,4.32,'unrar 7.20','300 compressed RAR5 (-ma5 -m3) files, 210.2 MiB raw.'],
+['.tar.gz',.082,.186,2.26,'GNU tar','1,500 files, 258.7 MiB raw POSIX tarball (single-stream gzip).'],
+['Nested zip',.473,10.623,22.47,Z,'5,000 zips inside one outer zip (10,000 leaf files). The benchmark script invokes 7z once per inner zip, so process startup is included in its time; zipR runs once in memory.'],
+['Preview a file',.002,.056,28.10,Z,'Single file decoded from a 2,000-file archive: indexed .zipr vs solid .7z.'],
+['Pack .zipr vs .7z',.076,.569,7.54,Z,'Honest tradeoff: on this repetitive 50%-dedup corpus, .7z produces a much smaller file (31.2 KiB vs .zipr 204.8 KiB with Zstd).'],
+['Extract .zipr vs .7z',.028,.143,5.07,Z,'Different formats and codecs: 2,000 files, 85.7 MiB raw, BLAKE3 verified.'],
+['TAR zero-copy',.042,.101,2.42,Z,'3,000 files, 155.3 MiB POSIX TAR extracted via mmap.']];
 let cur=0,raf,seen=false;
 function race(){cancelAnimationFrame(raf);const[,z,s,sp,bl,note]=B[cur];
 $('#bl').textContent=bl;$('#bs').textContent=bl.startsWith('unrar')?'rar':bl.startsWith('GNU')?'tar':'7z';
@@ -81,7 +81,7 @@ $('#self').onclick=()=>crush(new File([document.documentElement.outerHTML],'this
 bed.ondragover=e=>e.preventDefault();bed.ondrop=e=>{e.preventDefault();crush(e.dataTransfer.files[0])};
 const box=$('#crates');let on=0,vis=false,hold=false;
 const sync=()=>box.classList.toggle('auto',vis&&!hold),pick=i=>{on=i;[...box.children].forEach((k,j)=>k.setAttribute('aria-pressed',j==i))};
-[['core','Memory-mapped reading, parallel extraction and path safety.','mmap,BombGuard,Zip-Slip guard'],['codecs','Compression, hashing and encryption.','zlib-rs,Zstd,LZ4,BLAKE3,Argon2id'],['format','The native .zipr container.','chunk index,dedup,O(1) directory'],['rar','A clean-room RAR reader.','RAR4,RAR5,extract only'],['formats','Detection and containers for 59 formats.','ZIP,7z,TAR,ISO,MSI'],['cli','Everything from your terminal.','extract,pack,update,verify,bench'],['app','The desktop workbench.','GPUI,preview,Ctrl K']].forEach(([n,d,t],i)=>{const b=document.createElement('button');
+[['core','Memory-mapped reading, parallel extraction, path safety and OS integration.','mmap,BombGuard,OS setup'],['codecs','Compression, hashing and encryption.','zlib-rs,Zstd,LZ4,BLAKE3,Argon2id'],['format','The native .zipr container.','chunk index,dedup,O(1) directory'],['rar','A clean-room RAR reader.','RAR4,RAR5,extract only'],['formats','Detection and containers for 59 formats.','ZIP,7z,TAR,ISO,MSI'],['cli','Everything from your terminal.','setup,extract,pack,verify,bench'],['app','The desktop workbench.','GPUI,context menu,Ctrl K']].forEach(([n,d,t],i)=>{const b=document.createElement('button');
 b.innerHTML=`<i aria-hidden="true">zipr-${n}</i><span class="body"><b>zipr-${n}</b><span class="d">${d}</span><span class="t">${t.split(',').map(s=>`<em>${s}</em>`).join('')}</span></span><u></u>`;
 b.setAttribute('aria-pressed',i==0);b.onclick=b.onfocus=()=>pick(i);
 b.onpointermove=e=>{if(on!=i)pick(i);const r=b.getBoundingClientRect();b.style.setProperty('--mx',e.clientX-r.left+'px');b.style.setProperty('--my',e.clientY-r.top+'px')};box.append(b)});
