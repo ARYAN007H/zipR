@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroize;
 use zipr_codecs::CodecBenchRow;
 use zipr_core::{
-    ArchiveContainer, ArchiveSource, ConflictPolicy, FormatId, PreviewKind, VfsEntry,
-    VfsMountStack,
+    ArchiveContainer, ArchiveSource, ConflictPolicy, FormatId, IntegrationConfig,
+    IntegrationOptions, IntegrationReport, IntegrationStatus, PreviewKind, VfsEntry,
+    VfsMountStack, ZIPR_VERSION,
 };
 use zipr_formats::ZiprRegistry;
 
@@ -168,6 +169,11 @@ pub struct WorkbenchModel {
     pub conflict_policy: ConflictPolicy,
     pub source_path: Option<PathBuf>,
     pub benchmark_rows: Vec<CodecBenchRow>,
+    pub setup_modal_open: bool,
+    pub setup_options: IntegrationOptions,
+    pub setup_status: Option<IntegrationStatus>,
+    pub setup_prompted: bool,
+    pub setup_feedback: Option<String>,
 }
 
 impl Default for WorkbenchModel {
@@ -206,6 +212,154 @@ impl WorkbenchModel {
             conflict_policy: ConflictPolicy::Skip,
             source_path: None,
             benchmark_rows: Vec::new(),
+            setup_modal_open: false,
+            setup_options: IntegrationOptions::default(),
+            setup_status: None,
+            setup_prompted: false,
+            setup_feedback: None,
+        }
+    }
+
+    /// Loads persisted integration preferences and live OS status into the model.
+    /// Kept out of `WorkbenchModel::new()` so headless tests never touch user config or registry.
+    pub fn init_integration_state(&mut self) {
+        let cfg = IntegrationConfig::load();
+        let status = zipr_core::integration_status();
+        self.apply_loaded_integration_state(cfg, status);
+    }
+
+    /// Applies a loaded `IntegrationConfig` and live `IntegrationStatus` snapshot without I/O.
+    pub fn apply_loaded_integration_state(
+        &mut self,
+        cfg: IntegrationConfig,
+        status: IntegrationStatus,
+    ) {
+        self.setup_prompted = cfg.prompted;
+        if !cfg.prompted {
+            self.setup_options = IntegrationOptions::default();
+            self.setup_modal_open = true;
+        } else {
+            self.setup_options = IntegrationOptions {
+                context_menu: cfg.context_menu,
+                file_associations: cfg.file_associations,
+                add_to_path: cfg.add_to_path,
+                desktop_entry: cfg.desktop_entry,
+            };
+        }
+        self.setup_status = Some(status);
+    }
+
+    /// Builds a persisted `IntegrationConfig` snapshot for the current crate version.
+    pub fn integration_config(prompted: bool, opts: &IntegrationOptions) -> IntegrationConfig {
+        IntegrationConfig {
+            prompted,
+            version: ZIPR_VERSION.to_string(),
+            context_menu: opts.context_menu,
+            file_associations: opts.file_associations,
+            add_to_path: opts.add_to_path,
+            desktop_entry: opts.desktop_entry,
+        }
+    }
+
+    /// Returns whether any detected OS integration flag is currently active.
+    pub fn has_active_integration(&self) -> bool {
+        self.setup_status.as_ref().is_some_and(|s| {
+            s.context_menu || s.file_associations || s.desktop_entry || s.in_path
+        })
+    }
+
+    fn format_integration_feedback(
+        verb: &str,
+        report: &IntegrationReport,
+        save_err: Option<&str>,
+    ) -> (String, String) {
+        let action_count = report.actions.len();
+        let warning_count = report.warnings.len() + usize::from(save_err.is_some());
+        let noun = if action_count == 1 { "step" } else { "steps" };
+        let summary = if warning_count == 0 {
+            format!("{verb} ({action_count} {noun})")
+        } else {
+            let warn_noun = if warning_count == 1 {
+                "warning"
+            } else {
+                "warnings"
+            };
+            format!("{verb} ({action_count} {noun}, {warning_count} {warn_noun})")
+        };
+
+        let mut lines = vec![summary.clone()];
+        for action in report.actions.iter().take(6) {
+            lines.push(format!("[ok] {action}"));
+        }
+        if action_count > 6 {
+            lines.push(format!("[ok] … and {} more", action_count - 6));
+        }
+        for warning in &report.warnings {
+            lines.push(format!("[warn] {warning}"));
+        }
+        if let Some(err) = save_err {
+            lines.push(format!("[warn] Failed to save config: {err}"));
+        }
+        (summary, lines.join("\n"))
+    }
+
+    /// Updates model state from the result of a background `apply_integration` call.
+    pub fn apply_integration_outcome(
+        &mut self,
+        result: std::result::Result<(IntegrationReport, Option<String>), String>,
+    ) {
+        match result {
+            Ok((report, save_err)) => {
+                self.setup_status = Some(report.status.clone());
+                if save_err.is_none() {
+                    self.setup_prompted = true;
+                }
+                let (banner, feedback) = Self::format_integration_feedback(
+                    "Integration applied",
+                    &report,
+                    save_err.as_deref(),
+                );
+                self.status_banner = banner;
+                self.setup_feedback = Some(feedback);
+            }
+            Err(err) => {
+                let msg = format!("Integration failed: {err}");
+                self.status_banner = msg.clone();
+                self.setup_feedback = Some(msg);
+            }
+        }
+    }
+
+    /// Updates model state from the result of a background `remove_integration` call.
+    pub fn remove_integration_outcome(
+        &mut self,
+        result: std::result::Result<(IntegrationReport, Option<String>), String>,
+    ) {
+        match result {
+            Ok((report, save_err)) => {
+                self.setup_status = Some(report.status.clone());
+                self.setup_options = IntegrationOptions {
+                    context_menu: false,
+                    file_associations: false,
+                    add_to_path: false,
+                    desktop_entry: false,
+                };
+                if save_err.is_none() {
+                    self.setup_prompted = true;
+                }
+                let (banner, feedback) = Self::format_integration_feedback(
+                    "Integration removed",
+                    &report,
+                    save_err.as_deref(),
+                );
+                self.status_banner = banner;
+                self.setup_feedback = Some(feedback);
+            }
+            Err(err) => {
+                let msg = format!("Removal failed: {err}");
+                self.status_banner = msg.clone();
+                self.setup_feedback = Some(msg);
+            }
         }
     }
 
@@ -1028,5 +1182,126 @@ mod tests {
         let err = model.dive_into_entry(&huge).unwrap_err();
         assert!(err.to_string().contains("128 MiB"), "unexpected error: {err}");
         assert!(model.status_banner.contains("128 MiB"));
+    }
+
+    fn sample_integration_status(active: bool) -> IntegrationStatus {
+        IntegrationStatus {
+            platform: "linux",
+            context_menu: active,
+            file_associations: false,
+            desktop_entry: active,
+            in_path: false,
+            cli_path: Some(PathBuf::from("/usr/local/bin/zipr")),
+            gui_path: Some(PathBuf::from("/usr/local/bin/zipr-gui")),
+            details: vec!["Desktop entry: ~/.local/share/applications/zipr.desktop".into()],
+        }
+    }
+
+    #[test]
+    fn integration_state_defaults_are_headless_safe_and_transitions_work() {
+        let mut model = WorkbenchModel::new();
+        assert!(!model.setup_modal_open);
+        assert!(!model.setup_prompted);
+        assert!(model.setup_status.is_none());
+        assert!(model.setup_feedback.is_none());
+        assert_eq!(model.setup_options, IntegrationOptions::default());
+        assert!(!model.has_active_integration());
+
+        // Toggling each option flag works independently.
+        model.setup_options.context_menu = false;
+        model.setup_options.file_associations = false;
+        model.setup_options.add_to_path = true;
+        model.setup_options.desktop_entry = false;
+        let cfg = WorkbenchModel::integration_config(true, &model.setup_options);
+        assert!(cfg.prompted);
+        assert_eq!(cfg.version, ZIPR_VERSION);
+        assert!(!cfg.context_menu);
+        assert!(!cfg.file_associations);
+        assert!(cfg.add_to_path);
+        assert!(!cfg.desktop_entry);
+
+        // Unprompted config opens modal with all options seeded to true.
+        model.apply_loaded_integration_state(
+            IntegrationConfig::default(),
+            sample_integration_status(false),
+        );
+        assert!(model.setup_modal_open);
+        assert!(!model.setup_prompted);
+        assert_eq!(model.setup_options, IntegrationOptions::default());
+        assert!(!model.has_active_integration());
+
+        // Prompted config preserves saved option flags without reopening modal.
+        model.setup_modal_open = false;
+        model.apply_loaded_integration_state(cfg, sample_integration_status(true));
+        assert!(!model.setup_modal_open);
+        assert!(model.setup_prompted);
+        assert!(!model.setup_options.context_menu);
+        assert!(!model.setup_options.file_associations);
+        assert!(model.setup_options.add_to_path);
+        assert!(!model.setup_options.desktop_entry);
+        assert!(model.has_active_integration());
+
+        // Apply outcome with warning and save error preserves prompted flag and surfaces notes.
+        model.setup_prompted = false;
+        let warn_report = IntegrationReport {
+            actions: vec!["Wrote zipr.desktop".into()],
+            warnings: vec!["optional tool 'xdg-mime' not found; skipped".into()],
+            status: sample_integration_status(true),
+        };
+        model.apply_integration_outcome(Ok((warn_report, Some("read-only".into()))));
+        assert!(!model.setup_prompted);
+        assert!(model.status_banner.starts_with("Integration applied"));
+        assert!(model.status_banner.contains("2 warnings"));
+        let fb = model.setup_feedback.as_deref().unwrap();
+        assert!(fb.contains("Wrote zipr.desktop"));
+        assert!(fb.contains("[warn] optional tool 'xdg-mime' not found; skipped"));
+        assert!(fb.contains("read-only"));
+
+        // Clean apply sets prompted = true and clears warning count.
+        let clean_report = IntegrationReport {
+            actions: vec!["Wrote zipr.desktop".into()],
+            warnings: Vec::new(),
+            status: sample_integration_status(true),
+        };
+        model.apply_integration_outcome(Ok((clean_report, None)));
+        assert!(model.setup_prompted);
+        assert_eq!(model.status_banner, "Integration applied (1 step)");
+
+        // Hard error surfaces inside feedback and status banner.
+        model.apply_integration_outcome(Err("permission denied".into()));
+        assert_eq!(model.status_banner, "Integration failed: permission denied");
+        assert_eq!(
+            model.setup_feedback.as_deref(),
+            Some("Integration failed: permission denied")
+        );
+
+        // Clean remove clears option flags and updates status.
+        model.setup_options = IntegrationOptions::default();
+        let rm_report = IntegrationReport {
+            actions: vec!["Removed zipr.desktop".into()],
+            warnings: Vec::new(),
+            status: sample_integration_status(false),
+        };
+        model.remove_integration_outcome(Ok((rm_report, None)));
+        assert!(model.setup_prompted);
+        assert!(!model.has_active_integration());
+        assert_eq!(
+            model.setup_options,
+            IntegrationOptions {
+                context_menu: false,
+                file_associations: false,
+                add_to_path: false,
+                desktop_entry: false,
+            }
+        );
+        assert_eq!(model.status_banner, "Integration removed (1 step)");
+
+        // Remove error surfaces inside feedback and status banner.
+        model.remove_integration_outcome(Err("registry busy".into()));
+        assert_eq!(model.status_banner, "Removal failed: registry busy");
+        assert_eq!(
+            model.setup_feedback.as_deref(),
+            Some("Removal failed: registry busy")
+        );
     }
 }

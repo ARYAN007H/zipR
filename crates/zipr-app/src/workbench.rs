@@ -9,8 +9,8 @@ use gpui_component::resizable::{h_resizable, resizable_panel};
 use zeroize::Zeroize;
 use zipr_codecs::run_live_benchmark;
 use zipr_core::{
-    ArchiveSource, ExtractOptions, FormatId, FormatSupport, PreviewKind, VfsEntry,
-    classify_preview, human_size,
+    ArchiveSource, ExtractOptions, FormatId, FormatSupport, IntegrationConfig, PreviewKind,
+    VfsEntry, ZIPR_VERSION, classify_preview, human_size,
 };
 use zipr_formats::ZiprRegistry;
 
@@ -29,6 +29,7 @@ pub struct ZiprWorkbench {
 impl ZiprWorkbench {
     pub fn new(initial_path: Option<PathBuf>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut model = WorkbenchModel::new();
+        model.init_integration_state();
         if let Some(p) = initial_path {
             match ArchiveSource::open_file(&p) {
                 Ok(src) => {
@@ -99,6 +100,13 @@ impl ZiprWorkbench {
                 && !ch.chars().any(char::is_control)
             {
                 self.model.password_draft.push_str(ch);
+                cx.notify();
+            }
+            return;
+        }
+        if self.model.setup_modal_open {
+            if key == "escape" {
+                self.model.setup_modal_open = false;
                 cx.notify();
             }
             return;
@@ -549,6 +557,131 @@ impl ZiprWorkbench {
         })
         .detach();
     }
+
+    fn open_setup_modal(&mut self, cx: &mut Context<Self>) {
+        self.model.command_palette_open = false;
+        self.model.search_focused = false;
+        self.model.setup_modal_open = true;
+        cx.notify();
+        self.refresh_integration_status_async(cx);
+    }
+
+    fn refresh_integration_status_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { zipr_core::integration_status() })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if !wb.model.is_busy {
+                    wb.model.setup_status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_integration_async(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_busy || self.model.is_mounting {
+            return;
+        }
+        let opts = self.model.setup_options.clone();
+        if !opts.context_menu
+            && !opts.file_associations
+            && !opts.add_to_path
+            && !opts.desktop_entry
+        {
+            self.model.setup_feedback = Some(
+                "Select at least one integration option to enable, or click Remove integration."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.model.is_busy = true;
+        self.model.is_cancellable = false;
+        self.model.setup_feedback = None;
+        self.model.status_banner = "Applying system integration…".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = zipr_core::apply_integration(&opts).map_err(|e| e.to_string())?;
+                    let cfg = WorkbenchModel::integration_config(true, &opts);
+                    let save_err = cfg.save().err().map(|e| e.to_string());
+                    Ok::<_, String>((report, save_err))
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_busy = false;
+                wb.model.is_cancellable = false;
+                wb.model.apply_integration_outcome(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_integration_async(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_busy || self.model.is_mounting {
+            return;
+        }
+        self.model.is_busy = true;
+        self.model.is_cancellable = false;
+        self.model.setup_feedback = None;
+        self.model.status_banner = "Removing system integration…".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = zipr_core::remove_integration().map_err(|e| e.to_string())?;
+                    let cfg = IntegrationConfig {
+                        prompted: true,
+                        version: ZIPR_VERSION.to_string(),
+                        context_menu: false,
+                        file_associations: false,
+                        add_to_path: false,
+                        desktop_entry: false,
+                    };
+                    let save_err = cfg.save().err().map(|e| e.to_string());
+                    Ok::<_, String>((report, save_err))
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.model.is_busy = false;
+                wb.model.is_cancellable = false;
+                wb.model.remove_integration_outcome(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_integration_prompt(&mut self, cx: &mut Context<Self>) {
+        let was_prompted = self.model.setup_prompted;
+        self.model.setup_modal_open = false;
+        let mut cfg = IntegrationConfig::load();
+        cfg.prompted = true;
+        cfg.version = ZIPR_VERSION.to_string();
+        match cfg.save() {
+            Ok(()) => {
+                self.model.setup_prompted = true;
+                if !was_prompted {
+                    self.model.status_banner =
+                        "System integration skipped — open Setup anytime to enable".into();
+                }
+            }
+            Err(e) => {
+                self.model.status_banner = format!("Could not save integration preference: {e}");
+            }
+        }
+        cx.notify();
+    }
 }
 
 impl Focusable for ZiprWorkbench {
@@ -965,6 +1098,36 @@ impl Render for ZiprWorkbench {
                     )
                     .child(
                         div()
+                            .id("btn-setup")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(ZiprPalette::panel_bg())
+                            .border_1()
+                            .border_color(if self.model.setup_modal_open {
+                                ZiprPalette::accent_amber()
+                            } else {
+                                ZiprPalette::border_subtle()
+                            })
+                            .text_xs()
+                            .text_color(if self.model.setup_modal_open {
+                                ZiprPalette::accent_amber()
+                            } else {
+                                ZiprPalette::text_primary()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.model.setup_modal_open {
+                                    this.model.setup_modal_open = false;
+                                    cx.notify();
+                                } else {
+                                    this.open_setup_modal(cx);
+                                }
+                            }))
+                            .child("Setup"),
+                    )
+                    .child(
+                        div()
                             .id("btn-palette")
                             .px_2()
                             .py_1()
@@ -977,6 +1140,10 @@ impl Render for ZiprWorkbench {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model.command_palette_open = !this.model.command_palette_open;
+                                if this.model.command_palette_open {
+                                    this.model.setup_modal_open = false;
+                                    this.model.search_focused = false;
+                                }
                                 cx.notify();
                             }))
                             .child("Commands"),
@@ -1013,6 +1180,10 @@ impl Render for ZiprWorkbench {
                     .text_color(
                         if self.model.status_banner.starts_with("Verified")
                             || self.model.status_banner.starts_with("Extracted")
+                            || (self.model.status_banner.starts_with("Integration applied")
+                                && !self.model.status_banner.contains("warning"))
+                            || (self.model.status_banner.starts_with("Integration removed")
+                                && !self.model.status_banner.contains("warning"))
                         {
                             ZiprPalette::success_green()
                         } else {
@@ -1150,6 +1321,11 @@ impl Render for ZiprWorkbench {
                     "cmd-bench",
                     "Run 4 MiB SIMD codec benchmark".into(),
                     Box::new(|this, cx| this.run_benchmark_panel(cx)),
+                ))
+                .child(palette_item(
+                    "cmd-setup",
+                    "System integration & permissions…".into(),
+                    Box::new(|this, cx| this.open_setup_modal(cx)),
                 ));
 
             root = root.child(
@@ -1161,6 +1337,370 @@ impl Render for ZiprWorkbench {
                     .flex()
                     .justify_center()
                     .child(palette_modal),
+            );
+        }
+
+        if self.model.setup_modal_open {
+            let opt_context = self.model.setup_options.context_menu;
+            let opt_assoc = self.model.setup_options.file_associations;
+            let opt_path = self.model.setup_options.add_to_path;
+            let opt_desktop = self.model.setup_options.desktop_entry;
+            let setup_prompted = self.model.setup_prompted;
+            let setup_busy = self.model.is_busy || self.model.is_mounting;
+            let has_active = self.model.has_active_integration();
+            let feedback = self.model.setup_feedback.clone();
+            let status_summary = self.model.setup_status.as_ref().map(|s| {
+                let flag = |on: bool| if on { "on" } else { "off" };
+                let cli_state = if s.cli_path.is_some() {
+                    "detected"
+                } else {
+                    "not found"
+                };
+                let gui_state = if s.gui_path.is_some() {
+                    "detected"
+                } else {
+                    "not found"
+                };
+                let mut tip_lines = Vec::new();
+                if s.platform == "macos"
+                    && !s.details.iter().any(|d| d.contains("System Settings"))
+                {
+                    tip_lines.push(
+                        "macOS tip: Enable Quick Actions in System Settings → Privacy & Security → Extensions → Finder."
+                            .to_string(),
+                    );
+                } else if s.platform == "windows"
+                    && !s
+                        .details
+                        .iter()
+                        .any(|d| d.contains("Default Apps") || d.contains("Show more options"))
+                {
+                    tip_lines.push(
+                        "Windows 11 tip: Check \"Show more options\" (Shift+F10) or Settings → Default Apps."
+                            .to_string(),
+                    );
+                }
+                for detail in s.details.iter().take(6) {
+                    tip_lines.push(detail.clone());
+                }
+                if s.details.len() > 6 {
+                    tip_lines.push(format!("… and {} more", s.details.len() - 6));
+                }
+                (
+                    format!(
+                        "Platform: {} · CLI: {cli_state} · GUI: {gui_state}",
+                        s.platform
+                    ),
+                    format!(
+                        "Active: menu={} · assoc={} · PATH={} · desktop={}",
+                        flag(s.context_menu),
+                        flag(s.file_associations),
+                        flag(s.in_path),
+                        flag(s.desktop_entry),
+                    ),
+                    tip_lines,
+                )
+            });
+
+            let setup_toggle_row = |id: &'static str,
+                                    title: &'static str,
+                                    description: &'static str,
+                                    enabled: bool,
+                                    on_toggle: Box<dyn Fn(&mut ZiprWorkbench)>| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(ZiprPalette::panel_bg())
+                    .border_1()
+                    .border_color(if enabled {
+                        ZiprPalette::accent_amber()
+                    } else {
+                        ZiprPalette::border_subtle()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_toggle(this);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if enabled {
+                                ZiprPalette::accent_amber()
+                            } else {
+                                ZiprPalette::text_muted()
+                            })
+                            .child(if enabled { "[✓]" } else { "[ ]" }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ZiprPalette::text_primary())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ZiprPalette::text_muted())
+                                    .child(description),
+                            ),
+                    )
+            };
+
+            let toggle_context = setup_toggle_row(
+                "setup-toggle-context-menu",
+                "Right-click context menu",
+                "Explorer / Finder Quick Actions / Dolphin, Nemo, Nautilus, Caja",
+                opt_context,
+                Box::new(|this| {
+                    this.model.setup_options.context_menu = !this.model.setup_options.context_menu;
+                }),
+            );
+            let toggle_assoc = setup_toggle_row(
+                "setup-toggle-file-assoc",
+                "Open archive files with zipR",
+                ".zipr, .zip, .7z, .rar, .tar.*, and supported disk images",
+                opt_assoc,
+                Box::new(|this| {
+                    this.model.setup_options.file_associations =
+                        !this.model.setup_options.file_associations;
+                }),
+            );
+            let toggle_path = setup_toggle_row(
+                "setup-toggle-path",
+                "Add zipr CLI to PATH",
+                "Run zipr from your terminal using per-user PATH configuration",
+                opt_path,
+                Box::new(|this| {
+                    this.model.setup_options.add_to_path = !this.model.setup_options.add_to_path;
+                }),
+            );
+            let toggle_desktop = setup_toggle_row(
+                "setup-toggle-desktop",
+                "Desktop entry & MIME icon",
+                "Linux application launcher and icon (auto-skipped where N/A)",
+                opt_desktop,
+                Box::new(|this| {
+                    this.model.setup_options.desktop_entry =
+                        !this.model.setup_options.desktop_entry;
+                }),
+            );
+
+            let mut setup_modal = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .w(px(560.0))
+                .rounded(px(8.0))
+                .bg(ZiprPalette::elevated_bg())
+                .border_1()
+                .border_color(ZiprPalette::border_subtle())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(ZiprPalette::accent_amber())
+                                .child("Set up zipR on your system"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ZiprPalette::text_muted())
+                                .child(
+                                    "Per-user integration — no admin or sudo required (Esc to dismiss)",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(toggle_context)
+                        .child(toggle_assoc)
+                        .child(toggle_path)
+                        .child(toggle_desktop),
+                );
+
+            let mut note_lines = Vec::new();
+            if let Some((platform_line, flags_line, tip_lines)) = status_summary {
+                note_lines = tip_lines;
+                setup_modal = setup_modal.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(ZiprPalette::panel_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ZiprPalette::text_primary())
+                                .child(platform_line),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ZiprPalette::text_muted())
+                                .child(flags_line),
+                        ),
+                );
+            }
+
+            if feedback.is_some() || !note_lines.is_empty() {
+                let mut tips_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(ZiprPalette::canvas_bg())
+                    .border_1()
+                    .border_color(ZiprPalette::border_subtle())
+                    .overflow_hidden();
+                if let Some(msg) = feedback {
+                    let is_clean_success = (msg.starts_with("Integration applied")
+                        || msg.starts_with("Integration removed"))
+                        && !msg.contains("[warn]");
+                    tips_box = tips_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_clean_success {
+                                ZiprPalette::success_green()
+                            } else {
+                                ZiprPalette::accent_amber()
+                            })
+                            .child(msg),
+                    );
+                }
+                for line in note_lines {
+                    tips_box = tips_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(ZiprPalette::text_muted())
+                            .child(line),
+                    );
+                }
+                setup_modal = setup_modal.child(tips_box);
+            }
+
+            let mut left_actions = div().flex().items_center().gap_2();
+            if has_active {
+                left_actions = left_actions.child(if setup_busy {
+                    div()
+                        .id("setup-remove-busy")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(ZiprPalette::panel_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .text_xs()
+                        .text_color(ZiprPalette::text_muted())
+                        .child("Remove integration")
+                } else {
+                    div()
+                        .id("setup-remove")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(ZiprPalette::panel_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .text_xs()
+                        .text_color(ZiprPalette::accent_amber())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.remove_integration_async(cx)))
+                        .child("Remove integration")
+                });
+            }
+
+            let right_actions = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("setup-dismiss")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(ZiprPalette::panel_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .text_xs()
+                        .text_color(ZiprPalette::text_muted())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_integration_prompt(cx)))
+                        .child(if setup_prompted { "Close" } else { "Not now" }),
+                )
+                .child(if setup_busy {
+                    div()
+                        .id("setup-apply-busy")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(ZiprPalette::panel_bg())
+                        .border_1()
+                        .border_color(ZiprPalette::border_subtle())
+                        .text_xs()
+                        .text_color(ZiprPalette::text_muted())
+                        .child("Applying…")
+                } else {
+                    div()
+                        .id("setup-apply")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(ZiprPalette::accent_amber())
+                        .text_xs()
+                        .text_color(ZiprPalette::canvas_bg())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_integration_async(cx)))
+                        .child("Enable selected")
+                });
+
+            setup_modal = setup_modal.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(left_actions)
+                    .child(right_actions),
+            );
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(64.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(setup_modal),
             );
         }
 
