@@ -35,7 +35,7 @@ use zipr_core::{
     ExtractSummary, FormatId, FormatSupport, OutputCacheFlusher, ProgressUpdate, Result, ZiprError,
     has_unsafe_path_chars, is_clean_rel_vfs, is_tight_memory_budget, normalize_vfs_path,
     open_or_replace_safe_file, open_target_for_policy_checked, sanitize_extract_path,
-    set_file_mtime_safe, set_file_permissions_safe, strip_vfs_components, unique_rename_path,
+    set_file_mtime_safe, set_file_permissions_safe, strip_vfs_components,
     verify_existing_dir_not_symlink,
 };
 use zipr_format::{ZiprContainer, ZiprPackOptions, ZiprPackStats};
@@ -513,6 +513,7 @@ impl ZiprRegistry {
                     let got_hdr = read_exact_or_eof(&mut reader, &mut hdr)
                         .map_err(|e| ZiprError::CorruptHeader(format!("TAR.GZ stream: {e}")))?;
                     if !got_hdr || hdr.iter().all(|&b| b == 0) {
+                        drain_reader_to_eof(&mut reader, &options.cancel_flag)?;
                         break;
                     }
 
@@ -638,8 +639,7 @@ impl ZiprRegistry {
                             .or_else(|| core_archives::parse_tar_octal(&hdr[124..136]))
                             && sz > 0
                         {
-                            let skip_bytes = sz.div_ceil(512).saturating_mul(512);
-                            io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                            skip_tar_bytes(&mut reader, sz)?;
                         }
                         if is_sparse {
                             skipped.fetch_add(1, Ordering::Relaxed);
@@ -683,8 +683,7 @@ impl ZiprRegistry {
                         validate_raw_and_strip_path(&base_dest, &raw_name, strip_n)?
                     else {
                         if raw_size > 0 {
-                            let skip_bytes = raw_size.div_ceil(512).saturating_mul(512);
-                            io::copy(&mut (&mut reader).take(skip_bytes), &mut io::sink())?;
+                            skip_tar_bytes(&mut reader, raw_size)?;
                         }
                         continue;
                     };
@@ -1112,12 +1111,15 @@ impl ZiprRegistry {
         let (tx, rx) = flume::bounded::<TarWriteItem>(POOL_CAP);
         let (pool_tx, pool_rx) = flume::bounded::<Vec<u8>>(POOL_CAP);
         let workers = 2usize;
+        let conflict = options.conflict;
+        let mut completed_iter = false;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let rx_w = rx.clone();
                 let pool_tx_w = pool_tx.clone();
                 let files_ref = &files_extracted;
+                let skipped_ref = &skipped;
                 let bytes_ref = &bytes_written;
                 let err_ref = &first_err;
                 let abort_ref = &aborted;
@@ -1128,13 +1130,27 @@ impl ZiprRegistry {
                             continue;
                         }
                         let res = (|| -> Result<()> {
-                            if let Some(mut f) = open_or_replace_safe_file(&item.target)? {
-                                f.write_all(&item.data)?;
-                                if preserve_perms
-                                    && let Some(mode) = item.mode
-                                {
-                                    set_file_permissions_safe(&f, mode);
+                            let req_mode = if preserve_perms { item.mode } else { None };
+                            let Some(mut opened) =
+                                open_target_for_policy_checked(&item.target, conflict, req_mode)?
+                            else {
+                                skipped_ref.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            };
+                            if let Err(e) = opened.file.write_all(&item.data) {
+                                let created_new = opened.created_new;
+                                let opened_path = opened.path;
+                                drop(opened.file);
+                                if created_new {
+                                    let _ = fs::remove_file(&opened_path);
                                 }
+                                return Err(ZiprError::Io(e));
+                            }
+                            #[cfg(unix)]
+                            if opened.needs_fchmod
+                                && let Some(mode) = req_mode
+                            {
+                                set_file_permissions_safe(&opened.file, mode);
                             }
                             let n = item.data.len() as u64;
                             let done_b = bytes_ref.fetch_add(n, Ordering::Relaxed) + n;
@@ -1170,11 +1186,13 @@ impl ZiprRegistry {
             drop(pool_tx);
 
             let prod_res: Result<()> = (|| {
+                let mut finished_loop = true;
                 for item_res in iter {
                     if options.cancel_flag.load(Ordering::Relaxed) {
                         return Err(ZiprError::Cancelled);
                     }
                     if aborted.load(Ordering::Relaxed) {
+                        finished_loop = false;
                         break;
                     }
                     let mut entry =
@@ -1343,20 +1361,7 @@ impl ZiprRegistry {
                         continue;
                     }
 
-                    let target = if options.conflict != ConflictPolicy::Overwrite
-                        && target_base.exists()
-                    {
-                        match options.conflict {
-                            ConflictPolicy::Skip => {
-                                skipped.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            ConflictPolicy::Rename => unique_rename_path(&target_base),
-                            ConflictPolicy::Overwrite => target_base,
-                        }
-                    } else {
-                        target_base
-                    };
+                    let target = target_base;
 
                     let len = usize::try_from(raw_size).map_err(|_| {
                         ZiprError::CorruptHeader("TAR entry exceeds addressable memory".into())
@@ -1430,9 +1435,11 @@ impl ZiprRegistry {
                         })
                         .is_err()
                     {
+                        finished_loop = false;
                         break;
                     }
                 }
+                completed_iter = finished_loop;
                 Ok(())
             })();
 
@@ -1449,6 +1456,10 @@ impl ZiprRegistry {
 
         if let Some(err) = first_err.into_inner().ok().flatten() {
             return Err(err);
+        }
+        if completed_iter {
+            let mut raw_reader = tar.into_inner();
+            drain_reader_to_eof(&mut raw_reader, &options.cancel_flag)?;
         }
 
         Ok(Some(ExtractSummary {
@@ -2316,6 +2327,13 @@ fn try_fast_unwrap_nested_zip(
 
         guard.check_entry_ratio(rel_path, rec.uncomp_size as u64, rec.comp_size as u64)?;
         let payload: &[u8] = if rec.method == 0 {
+            if raw_slice.len() != rec.uncomp_size {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "nested ZIP Store size mismatch for '{rel_path}': expected {}, got {}",
+                    rec.uncomp_size,
+                    raw_slice.len()
+                )));
+            }
             if options.verify_checksums {
                 let actual = crc32_hash(raw_slice);
                 if actual != rec.crc32 {
@@ -2590,10 +2608,54 @@ fn write_fast_file_with_policy(
     }
 }
 
+fn drain_reader_to_eof<R: Read>(reader: &mut R, cancel_flag: &AtomicBool) -> Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut drained = 0u64;
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ZiprError::Cancelled);
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                drained = drained.saturating_add(n as u64);
+                if drained > zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT as u64 {
+                    return Err(ZiprError::CorruptHeader(format!(
+                        "trailing compressed stream data exceeds safety limit ({} bytes)",
+                        zipr_codecs::codecs::MAX_DECOMPRESS_LIMIT
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ZiprError::CorruptHeader(format!(
+                    "TAR.GZ stream integrity check failed: {e}"
+                )));
+            }
+        }
+    }
+}
+
+fn skip_tar_bytes<R: Read>(reader: &mut R, sz: u64) -> Result<()> {
+    let skip_bytes = sz
+        .div_ceil(512)
+        .checked_mul(512)
+        .ok_or_else(|| ZiprError::CorruptHeader("TAR skip size overflow".into()))?;
+    let copied = io::copy(&mut reader.take(skip_bytes), &mut io::sink())
+        .map_err(|e| ZiprError::CorruptHeader(format!("TAR skipped entry body: {e}")))?;
+    if copied != skip_bytes {
+        return Err(ZiprError::CorruptHeader(
+            "truncated TAR skipped entry".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn strip_nested_ext(name: &str) -> String {
-    match name.rsplit_once('.') {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    match base.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem.to_string(),
-        _ => format!("{name}_extracted"),
+        _ => format!("{base}_extracted"),
     }
 }
 
@@ -6478,5 +6540,615 @@ mod chaos_and_security_tests {
             "{err_nested}"
         );
         assert!(!outside_nested.join("sub").exists());
+    }
+
+    #[test]
+    fn recursive_tar_gz_batched_and_fallback_verify_gzip_trailers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // Helper for trailing corrupt gzip member (valid empty fixed-Huffman deflate, wrong CRC).
+        const CORRUPT_MEMBER: &[u8] = &[
+            0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0xDE, 0xAD,
+            0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        // 1) Batched <2 MiB (MultiGzDecoder): bad CRC32, bad ISIZE, and corrupt trailing member.
+        let raw_small = make_minimal_tar("hello.txt", b"trailer-check");
+        let small_gz = compress_gzip(&raw_small, 6).unwrap();
+        assert!(small_gz.len() < 2 * 1024 * 1024);
+
+        for (label, bad_gz) in [
+            ("crc", {
+                let mut b = small_gz.clone();
+                let len = b.len();
+                b[len - 6] ^= 0xFF;
+                b
+            }),
+            ("isize", {
+                let mut b = small_gz.clone();
+                let len = b.len();
+                b[len - 1] ^= 0xFF;
+                b
+            }),
+            ("member2", {
+                let mut b = small_gz.clone();
+                b.extend_from_slice(CORRUPT_MEMBER);
+                b
+            }),
+        ] {
+            let out = tmp.path().join(format!("batched_small_{label}"));
+            fs::create_dir_all(&out).unwrap();
+            let src = ArchiveSource::from_bytes(format!("bad_{label}.tar.gz"), bad_gz);
+            let guard = RecursiveGuard::with_source_size(BombLimits::default(), src.len() as u64);
+            let err = reg
+                .try_stream_tar_gz_batched(
+                    &src,
+                    &ExtractOptions::new(&out),
+                    0,
+                    4,
+                    &guard,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ZiprError::CorruptHeader(_)),
+                "batched small {label}: {err}"
+            );
+        }
+
+        // 2) Batched >=2 MiB (PipelinedStreamReader): valid passes, bad CRC32/ISIZE fail.
+        let mut state = 0xCAFE_BABE_DEAD_BEEFu64;
+        let mut big_payload = vec![0u8; 2 * 1024 * 1024 + 16 * 1024];
+        for byte in &mut big_payload {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 33) as u8;
+        }
+        let raw_big = make_minimal_tar("blob.bin", &big_payload);
+        let big_gz = compress_gzip(&raw_big, 1).unwrap();
+        assert!(big_gz.len() >= 2 * 1024 * 1024);
+
+        let out_big_ok = tmp.path().join("batched_big_ok");
+        fs::create_dir_all(&out_big_ok).unwrap();
+        let big_src = ArchiveSource::from_bytes("big.tar.gz", big_gz.clone());
+        let big_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), big_src.len() as u64);
+        let big_sum = reg
+            .try_stream_tar_gz_batched(
+                &big_src,
+                &ExtractOptions::new(&out_big_ok),
+                0,
+                4,
+                &big_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected batched path");
+        assert_eq!(big_sum.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_big_ok.join("big/blob.bin")).unwrap(),
+            big_payload
+        );
+
+        for (label, bad_big) in [
+            ("crc", {
+                let mut b = big_gz.clone();
+                let len = b.len();
+                b[len - 6] ^= 0xFF;
+                b
+            }),
+            ("isize", {
+                let mut b = big_gz.clone();
+                let len = b.len();
+                b[len - 1] ^= 0xFF;
+                b
+            }),
+        ] {
+            let out = tmp.path().join(format!("batched_big_{label}"));
+            fs::create_dir_all(&out).unwrap();
+            let src = ArchiveSource::from_bytes(format!("bad_big_{label}.tar.gz"), bad_big);
+            let guard = RecursiveGuard::with_source_size(BombLimits::default(), src.len() as u64);
+            let err = reg
+                .try_stream_tar_gz_batched(
+                    &src,
+                    &ExtractOptions::new(&out),
+                    0,
+                    4,
+                    &guard,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ZiprError::CorruptHeader(_)),
+                "batched big {label}: {err}"
+            );
+        }
+
+        // 3) Fallback <2 MiB: valid passes, bad CRC32, bad ISIZE, and corrupt trailing member fail.
+        let mut raw_fb = Vec::new();
+        let g_rec = pax_record("comment", "hi");
+        append_raw_tar_entry(&mut raw_fb, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut raw_fb, "hello.txt", b'0', b"fb-trailer");
+        finish_raw_tar(&mut raw_fb);
+        let fb_gz = compress_gzip(&raw_fb, 6).unwrap();
+
+        let out_fb_ok = tmp.path().join("fb_ok");
+        fs::create_dir_all(&out_fb_ok).unwrap();
+        let fb_src = ArchiveSource::from_bytes("fb.tar.gz", fb_gz.clone());
+        let fb_guard = RecursiveGuard::with_source_size(BombLimits::default(), fb_src.len() as u64);
+        let fb_sum = reg
+            .try_stream_tar_gz_fallback(
+                &fb_src,
+                &ExtractOptions::new(&out_fb_ok),
+                0,
+                4,
+                &fb_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected fallback path");
+        assert_eq!(fb_sum.files_extracted, 1);
+        assert_eq!(fs::read(out_fb_ok.join("fb/hello.txt")).unwrap(), b"fb-trailer");
+
+        for (label, bad_fb) in [
+            ("crc", {
+                let mut b = fb_gz.clone();
+                let len = b.len();
+                b[len - 6] ^= 0xFF;
+                b
+            }),
+            ("isize", {
+                let mut b = fb_gz.clone();
+                let len = b.len();
+                b[len - 1] ^= 0xFF;
+                b
+            }),
+            ("member2", {
+                let mut b = fb_gz.clone();
+                b.extend_from_slice(CORRUPT_MEMBER);
+                b
+            }),
+        ] {
+            let out = tmp.path().join(format!("fb_{label}"));
+            fs::create_dir_all(&out).unwrap();
+            let src = ArchiveSource::from_bytes(format!("bad_fb_{label}.tar.gz"), bad_fb);
+            let guard = RecursiveGuard::with_source_size(BombLimits::default(), src.len() as u64);
+            let err = reg
+                .try_stream_tar_gz_fallback(
+                    &src,
+                    &ExtractOptions::new(&out),
+                    0,
+                    4,
+                    &guard,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ZiprError::CorruptHeader(_)),
+                "fallback {label}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_tar_gz_nested_archive_does_not_double_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let inner_zip = make_minimal_zip("payload.txt", b"no-double-parent");
+
+        // 1) Batched .tar.gz with dir/sub/inner.zip
+        let mut raw_batched = Vec::new();
+        append_raw_tar_entry(&mut raw_batched, "dir/sub/inner.zip", b'0', &inner_zip);
+        finish_raw_tar(&mut raw_batched);
+        let gz_batched = compress_gzip(&raw_batched, 6).unwrap();
+
+        let out_batched = tmp.path().join("out_batched");
+        let sum = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("outer.tar.gz", gz_batched),
+                &ExtractOptions::new(&out_batched),
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_batched.join("outer/dir/sub/inner/payload.txt")).unwrap(),
+            b"no-double-parent"
+        );
+        assert!(!out_batched.join("outer/dir/sub/dir").exists());
+
+        // 2) Fallback .tar.gz with dir/sub/inner.zip
+        let mut raw_fb = Vec::new();
+        let g_rec = pax_record("comment", "hi");
+        append_raw_tar_entry(&mut raw_fb, "pax_global_header", b'g', g_rec.as_bytes());
+        append_raw_tar_entry(&mut raw_fb, "dir/sub/inner.zip", b'0', &inner_zip);
+        finish_raw_tar(&mut raw_fb);
+        let gz_fb = compress_gzip(&raw_fb, 6).unwrap();
+
+        let out_fb = tmp.path().join("out_fb");
+        let sum_fb = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("outer_fb.tar.gz", gz_fb),
+                &ExtractOptions::new(&out_fb),
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum_fb.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_fb.join("outer_fb/dir/sub/inner/payload.txt")).unwrap(),
+            b"no-double-parent"
+        );
+        assert!(!out_fb.join("outer_fb/dir/sub/dir").exists());
+
+        // 3) Nested .tar.gz inside dir/sub/ also strips basename only.
+        let inner_tgz = compress_gzip(&make_minimal_tar("leaf.txt", b"nested-tgz"), 6).unwrap();
+        let mut raw_nested_tgz = Vec::new();
+        append_raw_tar_entry(&mut raw_nested_tgz, "dir/sub/inner.tar.gz", b'0', &inner_tgz);
+        finish_raw_tar(&mut raw_nested_tgz);
+        let gz_nested_tgz = compress_gzip(&raw_nested_tgz, 6).unwrap();
+
+        let out_nested_tgz = tmp.path().join("out_nested_tgz");
+        let sum_nested = reg
+            .extract_recursive(
+                ArchiveSource::from_bytes("outer2.tar.gz", gz_nested_tgz),
+                &ExtractOptions::new(&out_nested_tgz),
+                4,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sum_nested.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_nested_tgz.join("outer2/dir/sub/inner.tar/inner/leaf.txt")).unwrap(),
+            b"nested-tgz"
+        );
+        assert!(!out_nested_tgz.join("outer2/dir/sub/inner.tar/dir").exists());
+        assert!(!out_nested_tgz.join("outer2/dir/sub/dir").exists());
+    }
+
+    #[test]
+    fn fallback_tar_gz_enforces_conflict_policy_on_existing_duplicates_and_dangling_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+        let g_rec = pax_record("comment", "hi");
+
+        let make_fb = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            append_raw_tar_entry(&mut raw, "pax_global_header", b'g', g_rec.as_bytes());
+            for (name, data) in entries {
+                append_raw_tar_entry(&mut raw, name, b'0', data);
+            }
+            finish_raw_tar(&mut raw);
+            compress_gzip(&raw, 6).unwrap()
+        };
+
+        // 1) Duplicate in-archive entries under Skip and Rename.
+        let dup_gz = make_fb(&[("dup.txt", b"first"), ("dup.txt", b"second")]);
+
+        let out_dup_skip = tmp.path().join("dup_skip");
+        fs::create_dir_all(&out_dup_skip).unwrap();
+        let mut opts_dup_skip = ExtractOptions::new(&out_dup_skip);
+        opts_dup_skip.conflict = ConflictPolicy::Skip;
+        let dup_skip_src = ArchiveSource::from_bytes("dup.tar.gz", dup_gz.clone());
+        let dup_skip_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), dup_skip_src.len() as u64);
+        let sum_dup_skip = reg
+            .try_stream_tar_gz_fallback(
+                &dup_skip_src,
+                &opts_dup_skip,
+                0,
+                4,
+                &dup_skip_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected fallback path");
+        assert_eq!(sum_dup_skip.files_extracted, 1);
+        assert_eq!(sum_dup_skip.skipped, 1);
+        let kept = fs::read(out_dup_skip.join("dup/dup.txt")).unwrap();
+        assert!(kept == b"first" || kept == b"second");
+        assert_eq!(sum_dup_skip.bytes_written, kept.len() as u64);
+        assert!(!out_dup_skip.join("dup/dup (1).txt").exists());
+
+        let out_dup_ren = tmp.path().join("dup_ren");
+        fs::create_dir_all(&out_dup_ren).unwrap();
+        let mut opts_dup_ren = ExtractOptions::new(&out_dup_ren);
+        opts_dup_ren.conflict = ConflictPolicy::Rename;
+        let dup_ren_src = ArchiveSource::from_bytes("dup.tar.gz", dup_gz);
+        let dup_ren_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), dup_ren_src.len() as u64);
+        let sum_dup_ren = reg
+            .try_stream_tar_gz_fallback(
+                &dup_ren_src,
+                &opts_dup_ren,
+                0,
+                4,
+                &dup_ren_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .expect("expected fallback path");
+        assert_eq!(sum_dup_ren.files_extracted, 2);
+        assert_eq!(sum_dup_ren.skipped, 0);
+        assert_eq!(sum_dup_ren.bytes_written, 11);
+        let mut contents = vec![
+            fs::read(out_dup_ren.join("dup/dup.txt")).unwrap(),
+            fs::read(out_dup_ren.join("dup/dup (1).txt")).unwrap(),
+        ];
+        contents.sort();
+        assert_eq!(contents, vec![b"first".to_vec(), b"second".to_vec()]);
+
+        // 2) Pre-existing regular file counts skipped/written accurately.
+        let single_gz = make_fb(&[("file.txt", b"new-data")]);
+        for (policy, label, exp_files, exp_bytes, exp_skipped, exp_orig) in [
+            (ConflictPolicy::Skip, "skip", 0u64, 0u64, 1u64, b"old".as_slice()),
+            (ConflictPolicy::Rename, "ren", 1u64, 8u64, 0u64, b"old".as_slice()),
+            (
+                ConflictPolicy::Overwrite,
+                "ovr",
+                1u64,
+                8u64,
+                0u64,
+                b"new-data".as_slice(),
+            ),
+        ] {
+            let out = tmp.path().join(format!("reg_{label}"));
+            fs::create_dir_all(out.join("reg")).unwrap();
+            fs::write(out.join("reg/file.txt"), b"old").unwrap();
+            let mut opts = ExtractOptions::new(&out);
+            opts.conflict = policy;
+            let src = ArchiveSource::from_bytes("reg.tar.gz", single_gz.clone());
+            let guard = RecursiveGuard::with_source_size(BombLimits::default(), src.len() as u64);
+            let sum = reg
+                .try_stream_tar_gz_fallback(
+                    &src,
+                    &opts,
+                    0,
+                    4,
+                    &guard,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap()
+                .expect("expected fallback path");
+            assert_eq!(sum.files_extracted, exp_files, "reg {label} files");
+            assert_eq!(sum.bytes_written, exp_bytes, "reg {label} bytes");
+            assert_eq!(sum.skipped, exp_skipped, "reg {label} skipped");
+            assert_eq!(fs::read(out.join("reg/file.txt")).unwrap(), exp_orig);
+            if policy == ConflictPolicy::Rename {
+                assert_eq!(fs::read(out.join("reg/file (1).txt")).unwrap(), b"new-data");
+            }
+        }
+
+        // 3) Dangling symlink under Skip, Rename, and Overwrite (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_gz = make_fb(&[("target.txt", b"payload")]);
+            let missing_target = tmp.path().join("does_not_exist");
+
+            let out_skip = tmp.path().join("sym_skip");
+            fs::create_dir_all(out_skip.join("sym")).unwrap();
+            symlink(&missing_target, out_skip.join("sym/target.txt")).unwrap();
+            let mut opts_skip = ExtractOptions::new(&out_skip);
+            opts_skip.conflict = ConflictPolicy::Skip;
+            let src_skip = ArchiveSource::from_bytes("sym.tar.gz", sym_gz.clone());
+            let guard_skip =
+                RecursiveGuard::with_source_size(BombLimits::default(), src_skip.len() as u64);
+            let sum_skip = reg
+                .try_stream_tar_gz_fallback(
+                    &src_skip,
+                    &opts_skip,
+                    0,
+                    4,
+                    &guard_skip,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap()
+                .expect("expected fallback path");
+            assert_eq!(sum_skip.files_extracted, 0);
+            assert_eq!(sum_skip.bytes_written, 0);
+            assert_eq!(sum_skip.skipped, 1);
+            assert!(
+                fs::symlink_metadata(out_skip.join("sym/target.txt"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!missing_target.exists());
+
+            let out_ren = tmp.path().join("sym_ren");
+            fs::create_dir_all(out_ren.join("sym")).unwrap();
+            symlink(&missing_target, out_ren.join("sym/target.txt")).unwrap();
+            let mut opts_ren = ExtractOptions::new(&out_ren);
+            opts_ren.conflict = ConflictPolicy::Rename;
+            let src_ren = ArchiveSource::from_bytes("sym.tar.gz", sym_gz.clone());
+            let guard_ren =
+                RecursiveGuard::with_source_size(BombLimits::default(), src_ren.len() as u64);
+            let sum_ren = reg
+                .try_stream_tar_gz_fallback(
+                    &src_ren,
+                    &opts_ren,
+                    0,
+                    4,
+                    &guard_ren,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap()
+                .expect("expected fallback path");
+            assert_eq!(sum_ren.files_extracted, 1);
+            assert_eq!(sum_ren.bytes_written, 7);
+            assert_eq!(sum_ren.skipped, 0);
+            assert_eq!(fs::read(out_ren.join("sym/target (1).txt")).unwrap(), b"payload");
+            assert!(!missing_target.exists());
+
+            let out_ovr = tmp.path().join("sym_ovr");
+            fs::create_dir_all(out_ovr.join("sym")).unwrap();
+            symlink(&missing_target, out_ovr.join("sym/target.txt")).unwrap();
+            let mut opts_ovr = ExtractOptions::new(&out_ovr);
+            opts_ovr.conflict = ConflictPolicy::Overwrite;
+            let src_ovr = ArchiveSource::from_bytes("sym.tar.gz", sym_gz);
+            let guard_ovr =
+                RecursiveGuard::with_source_size(BombLimits::default(), src_ovr.len() as u64);
+            let err_ovr = reg
+                .try_stream_tar_gz_fallback(
+                    &src_ovr,
+                    &opts_ovr,
+                    0,
+                    4,
+                    &guard_ovr,
+                    None,
+                    None,
+                    std::time::Instant::now(),
+                )
+                .unwrap_err();
+            assert!(matches!(err_ovr, ZiprError::PathTraversal(_)), "{err_ovr}");
+            assert!(!missing_target.exists());
+        }
+    }
+
+    #[test]
+    fn batched_tar_gz_rejects_truncated_skipped_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = ZiprRegistry;
+
+        // 1) Truncated GNU sparse ('S') entry body.
+        let mut raw_sparse = Vec::new();
+        append_raw_tar_entry(&mut raw_sparse, "sparse.bin", b'S', &vec![0u8; 1024]);
+        raw_sparse.truncate(512 + 200);
+        let sparse_gz = compress_gzip(&raw_sparse, 6).unwrap();
+
+        let out_sparse = tmp.path().join("trunc_sparse");
+        fs::create_dir_all(&out_sparse).unwrap();
+        let sparse_src = ArchiveSource::from_bytes("trunc_sparse.tar.gz", sparse_gz);
+        let sparse_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), sparse_src.len() as u64);
+        let err_sparse = reg
+            .try_stream_tar_gz_batched(
+                &sparse_src,
+                &ExtractOptions::new(&out_sparse),
+                0,
+                4,
+                &sparse_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_sparse, ZiprError::CorruptHeader(_)),
+            "{err_sparse}"
+        );
+
+        // 2) Truncated stripped entry body (strip_components removes full path).
+        let mut raw_stripped = Vec::new();
+        append_raw_tar_entry(&mut raw_stripped, "top/file.txt", b'0', &vec![b'x'; 600]);
+        raw_stripped.truncate(512 + 100);
+        let stripped_gz = compress_gzip(&raw_stripped, 6).unwrap();
+
+        let out_stripped = tmp.path().join("trunc_stripped");
+        fs::create_dir_all(&out_stripped).unwrap();
+        let mut stripped_opts = ExtractOptions::new(&out_stripped);
+        stripped_opts.strip_components = 2;
+        let stripped_src = ArchiveSource::from_bytes("trunc_stripped.tar.gz", stripped_gz);
+        let stripped_guard =
+            RecursiveGuard::with_source_size(BombLimits::default(), stripped_src.len() as u64);
+        let err_stripped = reg
+            .try_stream_tar_gz_batched(
+                &stripped_src,
+                &stripped_opts,
+                0,
+                4,
+                &stripped_guard,
+                None,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_stripped, ZiprError::CorruptHeader(_)),
+            "{err_stripped}"
+        );
+    }
+
+    #[test]
+    fn fast_unwrap_nested_zip_rejects_store_size_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("a.txt", opts).unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut zip_bytes = buf.into_inner();
+        let cd_off = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        // Tamper CD uncompressed_size (5 -> 12) while leaving comp_size (5) and CRC intact.
+        zip_bytes[cd_off + 24..cd_off + 28].copy_from_slice(&12u32.to_le_bytes());
+
+        for (label, verify_checksums) in [("no_verify", false), ("verify", true)] {
+            let layer_dest = tmp.path().join(label);
+            fs::create_dir_all(&layer_dest).unwrap();
+            let nested_dest = layer_dest.join("inner");
+            let mut opts = ExtractOptions::new(&layer_dest);
+            opts.verify_checksums = verify_checksums;
+            let guard = RecursiveGuard::with_source_size(
+                opts.bomb_limits,
+                zip_bytes.len() as u64,
+            );
+            let mut dec = Decompress::new(false);
+            let mut scratch = Vec::new();
+            let mut recs = Vec::new();
+            let mut path_buf = PathBuf::new();
+
+            let err = try_fast_unwrap_nested_zip(
+                &zip_bytes,
+                &layer_dest,
+                &nested_dest,
+                &opts,
+                &guard,
+                1,
+                &mut dec,
+                &mut scratch,
+                &mut recs,
+                &mut path_buf,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ZiprError::CorruptHeader(ref msg) if msg.contains("Store size mismatch")
+                ),
+                "{label}: {err}"
+            );
+            assert!(!nested_dest.join("a.txt").exists());
+        }
     }
 }
