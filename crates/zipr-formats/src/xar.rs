@@ -18,6 +18,10 @@ const XAR_MAGIC: &[u8; 4] = b"xar!";
 const XAR_MIN_HEADER: usize = 28;
 const XAR_MAX_TOC_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
 const XAR_MAX_DEPTH: usize = 64;
+const XAR_MAX_FILE_DEPTH: usize = 48;
+const XAR_MAX_NAME_BYTES: usize = 1024;
+const XAR_MAX_PATH_BYTES: usize = 4096;
+const XAR_MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
 const XAR_MAX_ENTRIES: usize = 250_000;
 const MAX_DISK_IN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
@@ -180,10 +184,29 @@ fn find_attr(attrs: &str, attr_name: &str) -> Option<String> {
     None
 }
 
+fn checked_joined_path_len(prefix: &str, name: &str) -> Result<usize> {
+    let len = if prefix.is_empty() {
+        name.len()
+    } else {
+        prefix
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(name.len()))
+            .ok_or_else(|| ZiprError::CorruptHeader("XAR path length overflow".into()))?
+    };
+    if len > XAR_MAX_PATH_BYTES {
+        return Err(ZiprError::CorruptHeader(format!(
+            "XAR entry path length ({len}) exceeds limit ({XAR_MAX_PATH_BYTES})"
+        )));
+    }
+    Ok(len)
+}
+
 fn emit_file_frame(
     frame: &mut XarFileFrame,
     entries: &mut Vec<VfsEntry>,
     specs: &mut Vec<Option<XarDataSpec>>,
+    total_path_bytes: &mut usize,
 ) -> Result<()> {
     if frame.emitted {
         return Ok(());
@@ -200,11 +223,27 @@ fn emit_file_frame(
             format!("invalid XAR entry name: {:?}", frame.name).into(),
         ));
     }
+    if frame.name.len() > XAR_MAX_NAME_BYTES {
+        return Err(ZiprError::CorruptHeader(format!(
+            "XAR entry name length ({}) exceeds limit ({XAR_MAX_NAME_BYTES})",
+            frame.name.len()
+        )));
+    }
     if entries.len() >= XAR_MAX_ENTRIES {
         return Err(ZiprError::CorruptHeader(format!(
             "XAR entry count exceeded safety limit ({XAR_MAX_ENTRIES})"
         )));
     }
+    let full_path_len = checked_joined_path_len(&frame.path_prefix, &frame.name)?;
+    let new_total_path_bytes = total_path_bytes
+        .checked_add(full_path_len)
+        .ok_or_else(|| ZiprError::CorruptHeader("XAR cumulative path size overflow".into()))?;
+    if new_total_path_bytes > XAR_MAX_TOTAL_PATH_BYTES {
+        return Err(ZiprError::CorruptHeader(format!(
+            "XAR cumulative path bytes ({new_total_path_bytes}) exceed safety limit ({XAR_MAX_TOTAL_PATH_BYTES})"
+        )));
+    }
+    *total_path_bytes = new_total_path_bytes;
     let full_path = if frame.path_prefix.is_empty() {
         frame.name.clone()
     } else {
@@ -296,6 +335,7 @@ fn parse_xar_toc_xml(xml: &str) -> Result<(Vec<VfsEntry>, Vec<Option<XarDataSpec
     let mut cur_text = String::new();
     let mut in_data = false;
     let mut cur_ext_cksum_style: Option<String> = None;
+    let mut total_path_bytes = 0usize;
 
     let bytes = xml.as_bytes();
     let mut i = 0usize;
@@ -338,7 +378,15 @@ fn parse_xar_toc_xml(xml: &str) -> Result<(Vec<VfsEntry>, Vec<Option<XarDataSpec
                         }
                     } else if tag_stack.iter().rev().nth(1).map(|s| s.as_str()) == Some("file") {
                         match top.as_str() {
-                            "name" => frame.name = txt,
+                            "name" => {
+                                if txt.len() > XAR_MAX_NAME_BYTES {
+                                    return Err(ZiprError::CorruptHeader(format!(
+                                        "XAR entry name length ({}) exceeds limit ({XAR_MAX_NAME_BYTES})",
+                                        txt.len()
+                                    )));
+                                }
+                                frame.name = txt;
+                            }
                             "type" => frame.file_type = trimmed.to_string(),
                             "mode" => {
                                 frame.mode = u32::from_str_radix(trimmed, 8).ok();
@@ -407,7 +455,7 @@ fn parse_xar_toc_xml(xml: &str) -> Result<(Vec<VfsEntry>, Vec<Option<XarDataSpec
                 } else if close_name == "file"
                     && let Some(mut frame) = file_stack.pop()
                 {
-                    emit_file_frame(&mut frame, &mut entries, &mut specs)?;
+                    emit_file_frame(&mut frame, &mut entries, &mut specs, &mut total_path_bytes)?;
                 }
             } else {
                 let (self_closing, body) = match inside.strip_suffix('/') {
@@ -436,8 +484,14 @@ fn parse_xar_toc_xml(xml: &str) -> Result<(Vec<VfsEntry>, Vec<Option<XarDataSpec
                 } else if tag_name == "extracted-checksum" && in_data {
                     cur_ext_cksum_style = find_attr(attrs, "style");
                 } else if tag_name == "file" && !self_closing {
+                    if file_stack.len() >= XAR_MAX_FILE_DEPTH {
+                        return Err(ZiprError::CorruptHeader(format!(
+                            "XAR <file> nesting exceeded max depth {XAR_MAX_FILE_DEPTH}"
+                        )));
+                    }
                     if let Some(parent) = file_stack.last_mut() {
-                        emit_file_frame(parent, &mut entries, &mut specs)?;
+                        emit_file_frame(parent, &mut entries, &mut specs, &mut total_path_bytes)?;
+                        checked_joined_path_len(&parent.path_prefix, &parent.name)?;
                         let next_prefix = if parent.path_prefix.is_empty() {
                             parent.name.clone()
                         } else {
@@ -683,7 +737,8 @@ impl ArchiveContainer for XarContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -760,7 +815,8 @@ impl ArchiveContainer for XarContainer {
         cancel_flag: Option<&std::sync::atomic::AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -804,7 +860,8 @@ impl ArchiveContainer for XarContainer {
             if options.cancel_flag.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let spec = self
                 .specs
                 .get(idx)
@@ -1219,6 +1276,86 @@ mod tests {
                 build_xar(no_style_toc, b"ok")
             )),
             Err(ZiprError::CorruptHeader(_))
+        ));
+    }
+
+    #[test]
+    fn xar_enforces_name_path_depth_and_cumulative_path_limits() {
+        // Component name length limit.
+        let long_name = "a".repeat(XAR_MAX_NAME_BYTES + 1);
+        let name_toc = format!(
+            "<xar><toc><file><name>{long_name}</name><type>file</type><data><offset>0</offset><length>0</length><size>0</size></data></file></toc></xar>"
+        );
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes("name.xar", build_xar(&name_toc, b""))),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("name length")
+        ));
+
+        // Full path length limit (each component <= 1024, depth 5 <= 48, total > 4096).
+        let mut path_toc = String::from("<xar><toc>");
+        for ch in ['a', 'b', 'c', 'd', 'e'] {
+            let seg = ch.to_string().repeat(900);
+            path_toc.push_str("<file><name>");
+            path_toc.push_str(&seg);
+            path_toc.push_str("</name><type>directory</type>");
+        }
+        path_toc.push_str("</file></file></file></file></file></toc></xar>");
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes("path.xar", build_xar(&path_toc, b""))),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("path length")
+        ));
+
+        // Nested <file> depth limit.
+        let mut depth_toc = String::from("<xar><toc>");
+        for i in 0..=XAR_MAX_FILE_DEPTH {
+            depth_toc.push_str("<file><name>d");
+            depth_toc.push_str(&i.to_string());
+            depth_toc.push_str("</name><type>directory</type>");
+        }
+        for _ in 0..=XAR_MAX_FILE_DEPTH {
+            depth_toc.push_str("</file>");
+        }
+        depth_toc.push_str("</toc></xar>");
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes(
+                "depth.xar",
+                build_xar(&depth_toc, b"")
+            )),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("nesting")
+        ));
+
+        // Cumulative path byte limit across many leaf entries under a long directory chain.
+        let mut cum_toc = String::from("<xar><toc>");
+        for ch in ['a', 'b', 'c', 'd'] {
+            let seg = ch.to_string().repeat(990);
+            cum_toc.push_str("<file><name>");
+            cum_toc.push_str(&seg);
+            cum_toc.push_str("</name><type>directory</type>");
+        }
+        for i in 0..4_300usize {
+            cum_toc.push_str("<file><name>f");
+            cum_toc.push_str(&i.to_string());
+            cum_toc.push_str(
+                "</name><type>file</type><data><offset>0</offset><length>0</length><size>0</size></data></file>",
+            );
+        }
+        cum_toc.push_str("</file></file></file></file></toc></xar>");
+        assert!(matches!(
+            XarContainer::open(ArchiveSource::from_bytes("cum.xar", build_xar(&cum_toc, b""))),
+            Err(ZiprError::CorruptHeader(ref m)) if m.contains("cumulative path")
+        ));
+
+        // Overflowing entry_id returns EntryNotFound cleanly.
+        let ok_toc = r#"<xar><toc><file><name>ok.bin</name><type>file</type><data><offset>0</offset><length>0</length><size>0</size></data></file></toc></xar>"#;
+        let c = XarContainer::open(ArchiveSource::from_bytes("ok.xar", build_xar(ok_toc, b"")))
+            .unwrap();
+        assert!(matches!(
+            c.read_entry_bytes(u64::MAX, None, None),
+            Err(ZiprError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            c.write_entry_to(u64::MAX, None, &BombLimits::default(), None, &mut Vec::new()),
+            Err(ZiprError::EntryNotFound(_))
         ));
     }
 }

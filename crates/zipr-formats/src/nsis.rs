@@ -78,6 +78,13 @@ enum NsisFileLoc {
     NonSolid { datablock_offset: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputCap {
+    None,
+    Truncate(usize),
+    ErrorIfExceeds(usize),
+}
+
 /// Streaming read-only container for NSIS installer executables.
 pub struct NsisContainer {
     source: ArchiveSource,
@@ -109,12 +116,12 @@ impl NsisContainer {
         data_offset: usize,
         entry_name: &str,
         packed: u64,
-        max_output: Option<usize>,
+        cap: OutputCap,
         out: &mut dyn Write,
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
-        if max_output == Some(0) {
+        if cap == OutputCap::Truncate(0) {
             return Ok(0);
         }
         let bytes = self.source.as_bytes();
@@ -175,9 +182,20 @@ impl NsisContainer {
             guard.check_ratio(entry_name, total_decoded, packed)?;
         }
         let entry_len = u32::from_le_bytes(len_buf) as u64;
-        let target = match max_output {
-            Some(cap) => entry_len.min(cap as u64),
-            None => entry_len,
+        let target = match cap {
+            OutputCap::None => entry_len,
+            OutputCap::Truncate(limit) => entry_len.min(limit as u64),
+            OutputCap::ErrorIfExceeds(limit) => {
+                if entry_len > limit as u64 {
+                    return Err(ZiprError::Codec {
+                        codec: "NSIS".into(),
+                        message: format!(
+                            "NSIS entry ({entry_len} bytes) exceeds in-memory limit ({limit} bytes); use extract_to"
+                        ),
+                    });
+                }
+                entry_len
+            }
         };
 
         let mut written = 0u64;
@@ -213,7 +231,7 @@ impl NsisContainer {
         &self,
         idx: usize,
         out: &mut dyn Write,
-        max_output: Option<usize>,
+        cap: OutputCap,
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
@@ -222,7 +240,7 @@ impl NsisContainer {
         let Some(loc) = self.locs.get(idx).and_then(|o| o.as_ref()) else {
             return Ok(0);
         };
-        if max_output == Some(0) {
+        if cap == OutputCap::Truncate(0) {
             return Ok(0);
         }
         match loc {
@@ -236,7 +254,7 @@ impl NsisContainer {
                     *data_offset,
                     &entry.path,
                     packed,
-                    max_output,
+                    cap,
                     out,
                     guard,
                     cancel,
@@ -267,15 +285,27 @@ impl NsisContainer {
                         raw,
                         &entry.path,
                         comp_len as u64,
-                        max_output,
+                        cap,
                         out,
                         guard,
                         cancel,
                     )
                 } else {
-                    let slice = match max_output {
-                        Some(cap) => &raw[..raw.len().min(cap)],
-                        None => raw,
+                    let slice = match cap {
+                        OutputCap::None => raw,
+                        OutputCap::Truncate(limit) => &raw[..raw.len().min(limit)],
+                        OutputCap::ErrorIfExceeds(limit) => {
+                            if raw.len() > limit {
+                                return Err(ZiprError::Codec {
+                                    codec: "NSIS".into(),
+                                    message: format!(
+                                        "NSIS entry ({} bytes) exceeds in-memory limit ({limit} bytes); use extract_to",
+                                        raw.len()
+                                    ),
+                                });
+                            }
+                            raw
+                        }
                     };
                     let mut written = 0u64;
                     for chunk in slice.chunks(STREAM_CHUNK_BYTES) {
@@ -294,6 +324,32 @@ impl NsisContainer {
         }
     }
 
+    fn read_entry_bytes_with_limit(
+        &self,
+        entry_id: u64,
+        max_bytes: Option<usize>,
+        mem_limit: usize,
+    ) -> Result<Vec<u8>> {
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
+        if entry.is_dir || entry.is_symlink {
+            return Ok(Vec::new());
+        }
+        let cap = match max_bytes {
+            Some(req) if req <= mem_limit => OutputCap::Truncate(req),
+            _ => OutputCap::ErrorIfExceeds(mem_limit),
+        };
+        let mut out = Vec::new();
+        let guard = BombGuard::new(BombLimits::default());
+        let cancel = AtomicBool::new(false);
+        self.stream_entry_bounded(idx, &mut out, cap, &guard, &cancel)?;
+        Ok(out)
+    }
+
     fn stream_entry(
         &self,
         idx: usize,
@@ -301,7 +357,7 @@ impl NsisContainer {
         guard: &BombGuard,
         cancel: &AtomicBool,
     ) -> Result<u64> {
-        self.stream_entry_bounded(idx, out, None, guard, cancel)
+        self.stream_entry_bounded(idx, out, OutputCap::None, guard, cancel)
     }
 }
 
@@ -324,21 +380,7 @@ impl ArchiveContainer for NsisContainer {
         _password: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let idx = usize::try_from(entry_id)
-            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        let entry = self
-            .entries
-            .get(idx)
-            .ok_or_else(|| ZiprError::EntryNotFound(entry_id.to_string()))?;
-        if entry.is_dir || entry.is_symlink {
-            return Ok(Vec::new());
-        }
-        let cap = max_bytes.unwrap_or(MAX_IN_MEMORY_BYTES).min(MAX_IN_MEMORY_BYTES);
-        let mut out = Vec::new();
-        let guard = BombGuard::new(BombLimits::default());
-        let cancel = AtomicBool::new(false);
-        self.stream_entry_bounded(idx, &mut out, Some(cap), &guard, &cancel)?;
-        Ok(out)
+        self.read_entry_bytes_with_limit(entry_id, max_bytes, MAX_IN_MEMORY_BYTES)
     }
 
     fn write_entry_to(
@@ -349,7 +391,8 @@ impl ArchiveContainer for NsisContainer {
         cancel_flag: Option<&AtomicBool>,
         out: &mut dyn Write,
     ) -> Result<u64> {
-        let idx = entry_id as usize;
+        let idx = usize::try_from(entry_id)
+            .map_err(|_| ZiprError::EntryNotFound(entry_id.to_string()))?;
         let entry = self
             .entries
             .get(idx)
@@ -410,7 +453,8 @@ impl ArchiveContainer for NsisContainer {
             }
             // Extra defense-in-depth path confinement check.
             let _ = sanitize_extract_path(&options.dest_dir, &entry.path)?;
-            let idx = entry.id as usize;
+            let idx = usize::try_from(entry.id)
+                .map_err(|_| ZiprError::EntryNotFound(entry.id.to_string()))?;
             let Some(opened) = open_target_for_policy_checked(target_ref, options.conflict, None)?
             else {
                 skipped += 1;
@@ -908,7 +952,7 @@ fn stream_non_solid_compressed(
     raw: &[u8],
     entry_name: &str,
     packed: u64,
-    max_output: Option<usize>,
+    cap: OutputCap,
     out: &mut dyn Write,
     guard: &BombGuard,
     cancel: &AtomicBool,
@@ -916,7 +960,7 @@ fn stream_non_solid_compressed(
     if raw.is_empty() {
         return Err(ZiprError::CorruptHeader("empty NSIS compressed stream".into()));
     }
-    if max_output == Some(0) {
+    if cap == OutputCap::Truncate(0) {
         return Ok(0);
     }
     let mut last_err = None;
@@ -934,9 +978,16 @@ fn stream_non_solid_compressed(
                 continue;
             }
         };
-        let first_want = match max_output {
-            Some(cap) => cap.min(buf.len()),
-            None => buf.len(),
+        let first_want = match cap {
+            OutputCap::None => buf.len(),
+            OutputCap::Truncate(limit) => limit.min(buf.len()),
+            OutputCap::ErrorIfExceeds(limit) => {
+                if limit == usize::MAX {
+                    buf.len()
+                } else {
+                    (limit as u64).saturating_add(1).min(buf.len() as u64) as usize
+                }
+            }
         };
         if cancel.load(Ordering::Relaxed) {
             return Err(ZiprError::Cancelled);
@@ -975,6 +1026,16 @@ fn stream_non_solid_compressed(
         if first_len > 0 {
             let n = first_len as u64;
             written = written.saturating_add(n);
+            if let OutputCap::ErrorIfExceeds(limit) = cap
+                && written > limit as u64
+            {
+                return Err(ZiprError::Codec {
+                    codec: "NSIS".into(),
+                    message: format!(
+                        "NSIS entry exceeds in-memory limit ({limit} bytes); use extract_to"
+                    ),
+                });
+            }
             guard.record_bytes(n)?;
             guard.check_ratio(entry_name, written, packed)?;
             out.write_all(&buf[..first_len])?;
@@ -983,17 +1044,29 @@ fn stream_non_solid_compressed(
         }
 
         loop {
-            if let Some(cap) = max_output
-                && written >= cap as u64
+            if let OutputCap::Truncate(limit) = cap
+                && written >= limit as u64
             {
                 break;
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(ZiprError::Cancelled);
             }
-            let want = match max_output {
-                Some(cap) => (cap as u64).saturating_sub(written).min(buf.len() as u64) as usize,
-                None => buf.len(),
+            let want = match cap {
+                OutputCap::None => buf.len(),
+                OutputCap::Truncate(limit) => {
+                    (limit as u64).saturating_sub(written).min(buf.len() as u64) as usize
+                }
+                OutputCap::ErrorIfExceeds(limit) => {
+                    if limit == usize::MAX {
+                        buf.len()
+                    } else {
+                        (limit as u64)
+                            .saturating_add(1)
+                            .saturating_sub(written)
+                            .min(buf.len() as u64) as usize
+                    }
+                }
             };
             let n = match reader.read(&mut buf[..want]) {
                 Ok(0) => break,
@@ -1008,6 +1081,16 @@ fn stream_non_solid_compressed(
             };
             let n_u64 = n as u64;
             written = written.saturating_add(n_u64);
+            if let OutputCap::ErrorIfExceeds(limit) = cap
+                && written > limit as u64
+            {
+                return Err(ZiprError::Codec {
+                    codec: "NSIS".into(),
+                    message: format!(
+                        "NSIS entry exceeds in-memory limit ({limit} bytes); use extract_to"
+                    ),
+                });
+            }
             guard.record_bytes(n_u64)?;
             guard.check_ratio(entry_name, written, packed)?;
             out.write_all(&buf[..n])?;
@@ -1154,7 +1237,7 @@ fn parse_nsis(
                 Err(ZiprError::CorruptHeader("NSIS uncompressed header truncated".into()))
             };
             if let Ok((h, c)) = parsed_hdr
-                && h.len() >= 68
+                && h.len() >= header_len
             {
                 (h, None, payload_off + 4 + hdr_raw_len, c)
             } else {
@@ -1224,10 +1307,14 @@ fn parse_nsis(
     let mut cur_dir = String::new();
 
     for i in 0..entries_num {
-        let eo = entries_off
-            .checked_add(i * NSIS_ENTRY_SIZE)
+        let eo = i
+            .checked_mul(NSIS_ENTRY_SIZE)
+            .and_then(|off| entries_off.checked_add(off))
             .ok_or_else(|| ZiprError::CorruptHeader("NSIS instruction offset overflow".into()))?;
-        if eo + NSIS_ENTRY_SIZE > header_bytes.len() {
+        let eo_end = eo
+            .checked_add(NSIS_ENTRY_SIZE)
+            .ok_or_else(|| ZiprError::CorruptHeader("NSIS instruction offset overflow".into()))?;
+        if eo_end > header_bytes.len() {
             break;
         }
         let which = read_i32_le(&header_bytes, eo)?;
@@ -1257,15 +1344,22 @@ fn parse_nsis(
                 }
                 let db_off = o2 as usize;
                 let (size, packed_size, loc) = if let Some(solid) = solid_info {
-                    let abs = solid_data_base.saturating_add(db_off);
+                    let Some(abs) = solid_data_base.checked_add(db_off) else {
+                        continue;
+                    };
                     (
                         0u64,
                         (solid.payload_end.saturating_sub(solid.payload_off)) as u64,
                         NsisFileLoc::Solid { data_offset: abs },
                     )
                 } else {
-                    let abs = non_solid_base.saturating_add(db_off);
-                    if abs + 4 > bytes.len() {
+                    let Some(abs) = non_solid_base.checked_add(db_off) else {
+                        continue;
+                    };
+                    let Some(abs_end) = abs.checked_add(4) else {
+                        continue;
+                    };
+                    if abs_end > bytes.len() {
                         continue;
                     }
                     let raw_hdr = read_u32_le(bytes, abs)?;
@@ -1599,5 +1693,117 @@ mod tests {
             actual_big.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(actual_big, expected_big);
+    }
+
+    #[test]
+    fn nsis_read_entry_bytes_errors_when_exceeding_memory_limit_and_allows_preview() {
+        let raw_bytes = vec![b'R'; 32];
+        let comp_plain = vec![b'C'; 32];
+        let solid_plain = vec![b'S'; 32];
+
+        let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&comp_plain).unwrap();
+        let comp_encoded = z.finish().unwrap();
+
+        let mut db = Vec::new();
+        let off_raw = db.len() as u32;
+        db.extend_from_slice(&(raw_bytes.len() as u32).to_le_bytes());
+        db.extend_from_slice(&raw_bytes);
+        let off_comp = db.len() as u32;
+        db.extend_from_slice(&((comp_encoded.len() as u32) | FLAG_COMPRESSED).to_le_bytes());
+        db.extend_from_slice(&comp_encoded);
+
+        let ns_hdr = build_nsis_header(
+            &[
+                ("raw.bin", off_raw),
+                ("comp.bin", off_comp),
+                ("oob.bin", i32::MAX as u32),
+            ],
+            &[],
+        );
+        let mut ns_payload = Vec::new();
+        ns_payload.extend_from_slice(&(ns_hdr.len() as u32).to_le_bytes());
+        ns_payload.extend_from_slice(&ns_hdr);
+        ns_payload.extend_from_slice(&db);
+        let ns_exe = wrap_nsis_overlay(ns_hdr.len() as u32, &ns_payload);
+        let c_ns = NsisContainer::open(ArchiveSource::from_bytes("mem_ns.exe", ns_exe)).unwrap();
+        assert_eq!(c_ns.entries().len(), 2);
+
+        let s_hdr = build_nsis_header(&[("solid.bin", 0)], &[]);
+        let mut raw_solid = Vec::new();
+        raw_solid.extend_from_slice(&(s_hdr.len() as u32).to_le_bytes());
+        raw_solid.extend_from_slice(&s_hdr);
+        raw_solid.extend_from_slice(&(solid_plain.len() as u32).to_le_bytes());
+        raw_solid.extend_from_slice(&solid_plain);
+        let mut sz = DeflateEncoder::new(Vec::new(), Compression::default());
+        sz.write_all(&raw_solid).unwrap();
+        let s_exe = wrap_nsis_overlay(s_hdr.len() as u32, &sz.finish().unwrap());
+        let c_s = NsisContainer::open(ArchiveSource::from_bytes("mem_s.exe", s_exe)).unwrap();
+
+        for (container, id, expected) in [
+            (&c_ns, 0u64, raw_bytes.as_slice()),
+            (&c_ns, 1u64, comp_plain.as_slice()),
+            (&c_s, 0u64, solid_plain.as_slice()),
+        ] {
+            assert!(matches!(
+                container.read_entry_bytes_with_limit(id, None, 16),
+                Err(ZiprError::Codec { ref codec, .. }) if codec == "NSIS"
+            ));
+            assert!(matches!(
+                container.read_entry_bytes_with_limit(id, Some(32), 16),
+                Err(ZiprError::Codec { ref codec, .. }) if codec == "NSIS"
+            ));
+            assert_eq!(
+                container.read_entry_bytes_with_limit(id, Some(10), 16).unwrap(),
+                &expected[..10]
+            );
+            assert!(
+                container
+                    .read_entry_bytes_with_limit(id, Some(0), 16)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                container.read_entry_bytes_with_limit(id, None, 32).unwrap(),
+                expected
+            );
+            assert!(matches!(
+                container.read_entry_bytes(u64::MAX, None, None),
+                Err(ZiprError::EntryNotFound(_))
+            ));
+            assert!(matches!(
+                container.write_entry_to(
+                    u64::MAX,
+                    None,
+                    &BombLimits::default(),
+                    None,
+                    &mut io::sink()
+                ),
+                Err(ZiprError::EntryNotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn nsis_rejects_truncated_non_solid_compressed_header() {
+        let long_name = "a".repeat(120);
+        let hdr = build_nsis_header(&[(&long_name, 0)], &[]);
+        assert!(hdr.len() > 68);
+        let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&hdr).unwrap();
+        let hdr_comp = z.finish().unwrap();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&((hdr_comp.len() as u32) | FLAG_COMPRESSED).to_le_bytes());
+        payload.extend_from_slice(&hdr_comp);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+
+        // Control: exact declared header_len opens cleanly.
+        let ok_exe = wrap_nsis_overlay(hdr.len() as u32, &payload);
+        assert!(NsisContainer::open(ArchiveSource::from_bytes("ok_hdr.exe", ok_exe)).is_ok());
+
+        // Truncated: declared header_len exceeds decompressed header length (even though hdr.len() > 68).
+        let bad_exe = wrap_nsis_overlay((hdr.len() + 64) as u32, &payload);
+        assert!(NsisContainer::open(ArchiveSource::from_bytes("trunc_hdr.exe", bad_exe)).is_err());
     }
 }
