@@ -1,10 +1,16 @@
 pub mod error;
 pub mod format;
+pub mod integration;
 pub mod preview;
 pub mod vfs;
 
 pub use error::{Result, ZiprError};
 pub use format::{CodecId, FormatCategory, FormatDescriptor, FormatId, FormatSupport};
+pub use integration::{
+    ARCHIVE_EXTENSIONS, ARCHIVE_MIME_TYPES, IntegrationConfig, IntegrationOptions,
+    IntegrationReport, IntegrationStatus, ZIPR_APP_ID, ZIPR_ICON_SVG, ZIPR_VERSION,
+    apply_integration, discover_binaries, integration_status, remove_integration,
+};
 pub use preview::{PreviewKind, classify_preview, format_hex_lines, inspect_executable};
 pub use vfs::{
     AdvisingSliceReader, ArchiveContainer, ArchiveSource, ArchiveStats, BombGuard, BombLimits, ConflictPolicy, DropCacheBufWriter, OutputCacheFlusher, advise_file_dontneed, is_tight_memory_budget, should_drop_source_cache,
