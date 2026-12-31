@@ -1459,7 +1459,8 @@ mod tests {
             let res = LvmContainer::open(ArchiveSource::from_bytes(format!("bad_{i}.lvm"), img));
             assert!(
                 matches!(res, Err(ZiprError::CorruptHeader(_))),
-                "case {i} must return CorruptHeader, got {res:?}"
+                "case {i} must return CorruptHeader, got {:?}",
+                res.err()
             );
         }
 
