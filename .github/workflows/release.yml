@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RAW_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build-linux:
+    name: Build & Package (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          TAG="${RAW_TAG}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GPUI and benchmark dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig1-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libvulkan-dev \
+            libasound2-dev libssl-dev clang
+          sudo apt-get install -y p7zip-full unrar rar strace zip unzip xz-utils zstd bzip2 \
+            || sudo apt-get install -y p7zip-full strace zip unzip xz-utils zstd bzip2
+
+      - name: Build full workspace release
+        run: cargo build --release --workspace
+
+      - name: Package Linux zip, deb, and benchmark receipt
+        shell: bash
+        run: |
+          mkdir -p dist
+          zip -q -j "dist/zipr-x86_64-unknown-linux-gnu.zip" target/release/zipr target/release/zipr-gui
+          bash packaging/linux/build_deb.sh "${VERSION}" target/release/zipr target/release/zipr-gui "dist/zipr_${VERSION}_amd64.deb"
+          python3 benchmarks/run_suite.py --zipr ./target/release/zipr --json-out benchmarks/ci-results.json
+          zip -q -j "dist/benchmark-receipt.zip" benchmarks/ci-results.json
+          ls -lh dist/
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  build-macos:
+    name: Build & Package (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          TAG="${RAW_TAG}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build full workspace release
+        run: cargo build --release --workspace
+
+      - name: Package macOS DMG and zip
+        shell: bash
+        run: |
+          mkdir -p dist
+          bash packaging/macos/build_app.sh \
+            "${VERSION}" \
+            target/release/zipr \
+            target/release/zipr-gui \
+            "dist/zipR-${VERSION}-arm64.dmg" \
+            "dist/zipr-aarch64-apple-darwin.zip"
+          ls -lh dist/
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+
+  build-windows:
+    name: Build & Package (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH=$(printf 'x-access-token:%s' "${{ github.token }}" | base64 | tr -d '\r\n')
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          TAG="${RAW_TAG}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build full workspace release
+        run: cargo build --release --workspace
+
+      - name: Generate Windows icons and portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist\icons -Force | Out-Null
+          $py = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
+          & $py packaging/generate_icons.py --out-dir dist/icons
+          if ($LASTEXITCODE -ne 0) {
+            throw "generate_icons.py failed with exit code $LASTEXITCODE"
+          }
+          Compress-Archive -Force `
+            -Path target\release\zipr.exe, target\release\zipr-gui.exe, dist\icons\zipr.ico `
+            -DestinationPath dist\zipr-x86_64-pc-windows-msvc.zip
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows installer (.exe)
+        shell: pwsh
+        run: |
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found at $iscc"
+          }
+          & $iscc `
+            "/DAppVersion=$env:VERSION" `
+            "/DBinDir=$PWD\target\release" `
+            "/DIconFile=$PWD\dist\icons\zipr.ico" `
+            "/DOutDir=$PWD\dist" `
+            packaging\windows\zipr.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          Get-ChildItem dist\ -File | Select-Object Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${RAW_TAG}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          files=( *.zip *.deb *.dmg *.exe )
+          if (( ${#files[@]} == 0 )); then
+            echo "Error: no release artifacts found" >&2
+            exit 1
+          fi
+          mapfile -t sorted < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          sha256sum "${sorted[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: zipR ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

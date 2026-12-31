@@ -2,7 +2,26 @@
 
 All notable changes to **zipR** by **ARYAN007H**.
 
-## Unreleased (Post-`v0.2.0` Hardening — Dec 2026)
+## `0.2.1` (Dec 2026)
+
+### Wave 3 Stability & Parser Hardening (`#125`–`#132`)
+- **NTFS & Android Sparse (`#125` / `#117`)**: Skipped named NTFS Alternate Data Streams (ADS) and rejected truncated or inconsistent Android sparse images.
+- **XAR, WIM & NSIS (`#126` / `#124`)**: Hardened XAR path limits, WIM open-time guards and zero-length entry handling, and NSIS parser bounds.
+- **Compound TAR, Conflict Policy & Store ZIP (`#127` / `#118`)**: Drained `.tar.gz` trailers, fixed nested directory creation, enforced fallback `ConflictPolicy`, handled short-read skips, and fixed Store ZIP size accounting.
+- **AVB, Android LP, UEFI & Atomic ZIP (`#128` / `#119`)**: Fixed AVB integer overflow, Android LP OOM/ratio/preview guards, UEFI LZMA/raw size caps, and atomic ZIP writes.
+- **Compound TAR & 7z Solid Cap (`#129` / `#122`)**: Hardened compound-tar `dest_dir` handling, `.7z` verify/extract paths, and solid-block decompression caps.
+- **APFS, CramFS, EXT & UDF (`#130` / `#120`)**: Hardened against DAG/symlink OOM, cross-entry bombs, 32-bit overflow, and preview issues.
+- **RAR4 & RAR5 (`#131` / `#121`)**: Enforced solid-replay `BombGuard`, duplicate-target sequencing, RAR4 truncation/split/`LHD_LARGE` handling, and RAR5 short-LZSS/crypt/filter/preview fixes.
+- **LVM2, CHM & DMG (`#132` / `#123`)**: Bounded LVM2 recursion/runs, guarded CHM/DMG decode, and fixed base64/PMGL/RAW/cast edge cases.
+
+### Cross-Platform Native Packaging, Installers & Setup
+- Added one-command desktop & CLI integration (`zipr setup`, `--no-path`, `--status`, `--uninstall`) plus a first-run permission modal in `zipr-app`.
+- Added native installers and packaging scripts: Debian `.deb` (`packaging/linux/build_deb.sh`), macOS `arm64` `.dmg` app bundle (`packaging/macos/build_app.sh` + `Info.plist.template`), Windows `x64` Inno Setup wizard (`packaging/windows/zipr.iss`, per-user zero-UAC default), and one-command Windows PowerShell installer (`packaging/windows/install.ps1`).
+- Updated `install.sh` to install `zipR.app` directly from the macOS `.dmg` (falling back to `.zip`), clear quarantine attributes best-effort, link `zipr` into `${INSTALL_DIR}`, and invoke `zipr setup` unless `ZIPR_NO_SETUP=1`.
+- Added pure-stdlib brand icon assets (`packaging/zipr.svg`, `packaging/generate_icons.py` emitting multi-size `.ico`, `.png`, and macOS `.iconset`) and automated cross-platform release workflow (`.github/workflows/release.yml`).
+- Bumped workspace version to `0.2.1` and refreshed `README.md` and GitHub Pages (`docs/`) with native download links and Unix/Windows install tabs.
+
+### Earlier Post-`v0.2.0` Hardening (`#83`–`#116`)
 
 ### Security, Crypto & Integrity
 - Tightened `.zipr` v2 Argon2id header bounds (`m <= 128 MiB`, `t <= 8`, `p <= 4`, `m_cost_kib * t_cost <= 512 MiB-passes`), capped `.zipr` directory/chunk bombs at `64 MiB`, enforced full MAC verification, added atomic temp-file overwrites (`open_target_for_policy_atomic`), and rejected additional BiDi controls (`U+061C`, `U+200E`, `U+200F`) (#85 / #116).

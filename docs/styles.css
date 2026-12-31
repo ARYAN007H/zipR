@@ -12,6 +12,10 @@ canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y;curso
 .under p{font-size:clamp(20px,3vw,30px);max-width:30ch;margin:14px auto 12px}
 .under .sub-stat{font-size:clamp(17px,2.2vw,23px);max-width:44ch;margin:0 auto 22px;opacity:.96;line-height:1.45}
 .under .hl{display:inline-block;padding:3px 11px;margin-left:5px;border-radius:7px;background:var(--brass);color:var(--ink);font-weight:800}
+.inst-tabs{display:inline-flex;gap:6px;margin:0 auto 10px;padding:4px;background:#0a0f2b;border:1px solid #e8b55a55;border-radius:99px}
+.inst-tabs button{border:0;padding:6px 14px;border-radius:99px;font:600 13px 'Bricolage Grotesque',sans-serif;color:#f1f3ffcc;background:transparent}
+.inst-tabs button:hover{transform:none;background:#26398c99;color:var(--cloth)}
+.inst-tabs button[aria-selected=true]{background:var(--brass);color:var(--ink)}
 .inst{display:flex;align-items:center;justify-content:space-between;gap:10px;width:min(680px,92vw);margin:0 auto 8px;padding:7px 7px 7px 14px;background:#0a0f2b;border:1.5px solid #e8b55a73;border-radius:12px;box-shadow:0 14px 32px -18px #000}
 .inst code{font:13px/1.4 'Martian Mono',monospace;color:var(--brass);overflow-x:auto;white-space:nowrap;text-align:left;padding:4px 0;scrollbar-width:none}
 .inst code::-webkit-scrollbar{display:none}
@@ -46,6 +50,10 @@ section.s{padding:14vh 6vw}
 .cmd:hover{background:var(--denim)}
 .dl{display:flex;justify-content:space-between;gap:16px;font-size:clamp(30px,6vw,84px);font-weight:800;font-stretch:75%;text-decoration:none;border-top:3px solid var(--ink);padding:18px 0;transition:font-stretch .4s,padding .4s,background .3s}
 .dl:hover,.dl:focus-visible{font-stretch:100%;background:var(--brass);padding-inline:20px}
+.dl-zips{border-top:3px solid var(--ink);padding-top:18px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;font:13px 'Martian Mono',monospace}
+.dl-zips span{font-weight:700;opacity:.75}
+.dl-zips a{padding:6px 12px;border:1.5px solid var(--ink);border-radius:99px;text-decoration:none;font-weight:600;transition:background .25s,color .25s}
+.dl-zips a:hover,.dl-zips a:focus-visible{background:var(--ink);color:var(--cloth)}
 footer{padding:40px 6vw;border-top:14px dotted var(--brass);background:var(--ink);color:var(--cloth)}
 @media(max-width:640px){.cmd{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}

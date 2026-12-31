@@ -3,12 +3,55 @@
 High-speed, parallel archive engine and desktop workbench built in **Rust + GPUI** by **ARYAN007H**.
 
 <p align="center">
-  <img src="./docs/assets/zipr-terminal-demo.gif" alt="zipR v0.2.0 terminal workflow: pack with Zstd dictionary, list, zero-disk verify, preview, and extract" width="760" />
+  <img src="./docs/assets/zipr-terminal-demo.gif" alt="zipR v0.2.1 terminal workflow: pack with Zstd dictionary, list, zero-disk verify, preview, and extract" width="760" />
 </p>
 
 <p align="center">
-  <img src="./docs/assets/zipr-bench-demo.gif" alt="zipR v0.2.0 live SIMD codec benchmark and 59-format matrix" width="760" />
+  <img src="./docs/assets/zipr-bench-demo.gif" alt="zipR v0.2.1 live SIMD codec benchmark and 59-format matrix" width="760" />
 </p>
+
+## Install (`v0.2.1`)
+
+### One-command install (SHA-256 verified, installs CLI + GUI)
+
+**Linux (`x86_64`) & macOS (`arm64`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh
+```
+
+- On macOS, installs `zipR.app` from the `.dmg` into `/Applications` (or `~/Applications`), links `zipr` into `~/.local/bin`, and clears quarantine metadata best-effort (falling back to `.zip` if needed).
+- Supports `ZIPR_VERSION=v0.2.1`, `ZIPR_INSTALL_DIR=/custom/bin`, and `ZIPR_NO_SETUP=1`.
+
+**Windows (`x86_64`, PowerShell, zero UAC):**
+
+```powershell
+irm https://raw.githubusercontent.com/ARYAN007H/zipR/main/packaging/windows/install.ps1 | iex
+```
+
+- Extracts to `%LOCALAPPDATA%\Programs\zipR`, creates a Start Menu shortcut, verifies SHA-256, and runs `zipr.exe setup` (unless `$env:ZIPR_NO_SETUP = '1'`).
+- Supports `$env:ZIPR_VERSION = 'v0.2.1'` and `$env:ZIPR_INSTALL_DIR`.
+
+### Native installers & portable downloads
+
+Download directly from the [`v0.2.1` GitHub Release](https://github.com/ARYAN007H/zipR/releases/tag/v0.2.1):
+
+| Platform | Native installer | Portable archive |
+| --- | --- | --- |
+| **Linux (`x86_64`)** | `zipr_0.2.1_amd64.deb` | `zipr-x86_64-unknown-linux-gnu.zip` |
+| **macOS (`arm64`)** | `zipR-0.2.1-arm64.dmg` | `zipr-aarch64-apple-darwin.zip` |
+| **Windows (`x86_64`)** | `zipR-0.2.1-x64-setup.exe` | `zipr-x86_64-pc-windows-msvc.zip` |
+
+Verify every download against `SHA256SUMS.txt` on the release page.
+
+### One-command desktop & shell integration
+
+```bash
+zipr setup               # Register file associations, context menu, and PATH
+zipr setup --no-path     # Register desktop integration without modifying PATH
+zipr setup --status      # Inspect current registration state
+zipr setup --uninstall   # Cleanly remove desktop integration and PATH entry
+```
 
 ## Architecture
 

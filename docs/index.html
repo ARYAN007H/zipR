@@ -5,7 +5,7 @@
 <link rel="stylesheet" href="./styles.css" /></head><body>
 <div id="rail" aria-hidden="true"><i></i></div><button id="kb">Jump (Ctrl K)</button>
 <dialog id="pal"><input id="q" placeholder="Where to?" aria-label="Search sections"><div id="res"></div></dialog><header id="hero"><div class="stick">
-<div class="under"><div><b>5.6×</b><p>faster than 7-Zip extracting a 1 GiB .zip (3× on 400-file .zip).</p><p class="sub-stat">Solid archive tail seek (.zipr index vs .7z): <span class="hl">927× faster</span></p><div class="inst"><code id="icmd">curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh</code><button type="button" id="icopy">Copy</button></div><p class="inst-note">Linux x86_64 &amp; macOS arm64 · SHA-256 verified · installs CLI + GUI</p><a class="go" href="#get">Download zipR 0.2.0</a></div></div>
+<div class="under"><div><b>5.6×</b><p>faster than 7-Zip extracting a 1 GiB .zip (3× on 400-file .zip).</p><p class="sub-stat">Solid archive tail seek (.zipr index vs .7z): <span class="hl">927× faster</span></p><div class="inst-tabs" role="tablist" aria-label="Install platform"><button type="button" role="tab" id="itab-unix" aria-selected="true" data-os="unix">Linux / macOS</button><button type="button" role="tab" id="itab-win" aria-selected="false" data-os="win">Windows</button></div><div class="inst"><code id="icmd">curl -fsSL https://raw.githubusercontent.com/ARYAN007H/zipR/main/install.sh | sh</code><button type="button" id="icopy">Copy</button></div><p class="inst-note" id="inote">Linux x86_64 &amp; macOS arm64 · SHA-256 verified · installs CLI + GUI</p><a class="go" href="#get">Download zipR 0.2.1</a></div></div>
 <canvas id="c" role="img" aria-label="zipR, a parallel archive engine. A zipper opens as you scroll."></canvas>
 <button id="cue">Unzip</button></div></header>
 <main>
@@ -25,7 +25,7 @@
 <section class="s" id="press"><h2>Crush a<br>file</h2><p class="lead">Drop any file on the press. This demo uses your browser’s Deflate, not zipR, and the file never leaves this tab.</p>
 <div class="row"><button id="pick">Choose a file</button><button id="self">Crush this page</button><input type="file" id="file" hidden></div>
 <div id="bed"><div id="ram"></div><div id="blk">Your file goes here</div></div><p id="out" aria-live="polite"></p></section>
-<section class="s" id="get"><h2>Take it home</h2><div id="dls"></div><p class="dl-meta"><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/SHA256SUMS.txt">Check the SHA-256 sums</a><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.0/benchmark-receipt.zip">Download benchmark receipt (CI #51789246569)</a></p></section>
+<section class="s" id="get"><h2>Take it home</h2><div id="dls"></div><div id="dl-zips" class="dl-zips" aria-label="Portable zip archives"></div><p class="dl-meta"><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.1/SHA256SUMS.txt">Check the SHA-256 sums</a><a href="https://github.com/ARYAN007H/zipR/releases/download/v0.2.1/benchmark-receipt.zip">Download benchmark receipt</a></p></section>
 </main>
 <footer>Built in Rust by ARYAN007H. <a href="https://github.com/ARYAN007H/zipR">View the source on GitHub</a></footer>
 <script src="./app.js" defer></script></body></html>
